@@ -18,7 +18,7 @@ const GAS_URL_KEY = "BAUHAUS_CRAFT_GAS_URL_V1";
 const THEME_KEY = "BAUHAUS_CRAFT_THEME_V1";
 const LAYOUT_KEY = "BAUHAUS_CRAFT_LAYOUT_V1";
 
-const DEFAULT_GAS_API_URL = "";
+const DEFAULT_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
 let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
 const CURRENT_APP_VERSION = "2026.11.30.v3";
 
@@ -710,11 +710,26 @@ async function callGasApi(payloadObj, timeoutMs = 28000) {
   try {
     const res = await fetch(GAS_API_URL, {
       method: "POST",
+      redirect: "follow",
       headers: { "Content-Type": "text/plain;charset=utf-8" },
       body: JSON.stringify(payloadObj),
       signal: ctrl.signal
     });
-    return JSON.parse(await res.text());
+    const text = await res.text();
+    if (res.status === 401 || res.status === 403 || /^\s*<(!doctype\s+)?html/i.test(text)) {
+      throw new Error("Google bloqueó el acceso (401/Login). En Apps Script ve a Implementar → Gestionar implementaciones → Editar (✏️), pon 'Ejecutar como: Yo' y 'Quién tiene acceso: Cualquier persona' (no 'Solo yo' ni 'Cualquier usuario con cuenta de Google').");
+    }
+    try {
+      return JSON.parse(text);
+    } catch (parseErr) {
+      throw new Error("Respuesta no válida del servidor (verifica que la URL termine en /exec y hayas ejecutado setup()).");
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") throw new Error("Tiempo de espera agotado al contactar Google Sheets.");
+    if (String(err && err.message || "").toLowerCase().includes("failed to fetch")) {
+      throw new Error("No se pudo conectar (CORS/Red). Verifica en Apps Script que 'Quién tiene acceso' sea exactamente 'Cualquier persona' (Anyone) y que la URL termine en /exec.");
+    }
+    throw err;
   } finally { clearTimeout(timer); }
 }
 
@@ -4464,12 +4479,31 @@ function saveCorrelativoSetting() {
 async function saveAndTestGasUrl() {
   const raw = (document.getElementById("gas-url-input")?.value || "").trim();
   if (!raw) { GAS_API_URL = ""; localStorage.removeItem(GAS_URL_KEY); updateCloudSyncBadge("local", "Modo Borrador"); openCloudSyncModal(); return; }
+  if (!raw.includes("script.google.com/macros/s/") || !raw.endsWith("/exec")) {
+    Swal.fire({ icon: "warning", title: "URL incompleta", text: "La URL debe ser la de Aplicación Web de Google Apps Script terminada en /exec.", confirmButtonColor: "#542b5e" });
+    return;
+  }
   GAS_API_URL = raw; localStorage.setItem(GAS_URL_KEY, raw);
+  updateCloudSyncBadge("syncing", "Conectando...");
   try {
     const res = await callGasApi({ action: "ping" }, 15000);
-    if (res && res.success) { showToast("✅ ¡Conectado a Google Sheets y Drive!", "ok"); await pullFromCloud(false); openCloudSyncModal(); }
-    else throw new Error("Respuesta inválida");
-  } catch (err) { showToast("Error de conexión: " + err.message, "error"); }
+    if (res && res.success) {
+      updateCloudSyncBadge("online", "Sheets Conectado");
+      showToast("✅ ¡Conectado a Google Sheets y Drive!", "ok");
+      await pullFromCloud(false);
+      openCloudSyncModal();
+    } else {
+      throw new Error((res && res.error) || "Respuesta inválida del script");
+    }
+  } catch (err) {
+    updateCloudSyncBadge("error", "Error Nube");
+    Swal.fire({
+      icon: "error",
+      title: "No se pudo conectar a Google Sheets",
+      html: `<p style="font-size:13px; text-align:left; line-height:1.5;">${escapeHtml(err.message || String(err))}</p>`,
+      confirmButtonColor: "#542b5e"
+    });
+  }
 }
 
 function openRecycleBinModal() {
