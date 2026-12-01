@@ -1,0 +1,4576 @@
+/**
+ * ============================================================================
+ * BAUHAUS CRAFT — SISTEMA INTERNO DE PRODUCCIÓN, INVENTARIO Y FINANZAS (v3)
+ * Papelería Creativa: Madera · Vinil · Cartulinas · Encuadernados · Láminas · Displays
+ * - 3 Propuestas Visuales en Vivo (1. Módulos | 2. Kanban | 3. Barra Lateral)
+ * - Correlativo #001 + Apartado Anulados + Multi-Ítem (Por Cantidad vs Unificado)
+ * - Cronómetro Exacto al Segundo + Descuento Automático de Inventario + Lista de Compras
+ * - Videos/Fotos/Enlaces de Referencia + Pegado Mágico + Bauhaus-Bot (Voz y Texto)
+ * - Finanzas Completas (Cajas, Transferencias, CxC Partida Doble, CxP Proveedores, Cierre)
+ * ============================================================================
+ */
+
+const STORAGE_KEY = "BAUHAUS_CRAFT_DB_V1";
+const SESSION_KEY = "BAUHAUS_CRAFT_SESSION_V1";
+const DIRTY_FLAG_KEY = "BAUHAUS_CRAFT_DIRTY_V1";
+const CLOUD_REV_KEY = "BAUHAUS_CRAFT_CLOUD_REV_V1";
+const GAS_URL_KEY = "BAUHAUS_CRAFT_GAS_URL_V1";
+const THEME_KEY = "BAUHAUS_CRAFT_THEME_V1";
+const LAYOUT_KEY = "BAUHAUS_CRAFT_LAYOUT_V1";
+
+const DEFAULT_GAS_API_URL = "";
+let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
+const CURRENT_APP_VERSION = "2026.11.30.v3";
+
+const DEFAULT_CATEGORIES = [
+  "Madera y MDF",
+  "Vinil Adhesivo y Textil",
+  "Cartulinas y Papelería",
+  "Encuadernados",
+  "Láminas e Impresión",
+  "Displays y Exhibidores",
+  "Empaque y Otros"
+];
+
+const DEFAULT_THEMES = [
+  "Personalizado",
+  "Floral / Botánico",
+  "Infantil / Cumpleaños",
+  "Corporativo / Marca",
+  "Escolar / Graduación",
+  "Boda / Bautizo / Baby Shower",
+  "Temporada / Festividad"
+];
+
+const DEFAULT_MATERIAL_UNITS = ["hoja", "pliego", "metro", "cm", "unidad", "pieza", "lámina", "paquete", "rollo", "ml"];
+
+const DELIVERY_TIME_BLOCKS = [
+  "Por acordar",
+  "Mañana (8:00 AM - 12:00 PM)",
+  "Tarde (1:00 PM - 6:00 PM)",
+  "8:00 AM", "8:30 AM", "9:00 AM", "9:30 AM", "10:00 AM", "10:30 AM", "11:00 AM", "11:30 AM",
+  "12:00 PM", "12:30 PM", "1:00 PM", "1:30 PM", "2:00 PM", "2:30 PM", "3:00 PM", "3:30 PM",
+  "4:00 PM", "4:30 PM", "5:00 PM", "5:30 PM", "6:00 PM"
+];
+
+const COUNTRY_CODES = [
+  { code: "58", label: "🇻🇪 +58 (Venezuela)" },
+  { code: "1",  label: "🇺🇸 +1 (EE.UU. / Canadá)" },
+  { code: "57", label: "🇨🇴 +57 (Colombia)" },
+  { code: "507", label: "🇵🇦 +507 (Panamá)" },
+  { code: "34", label: "🇪🇸 +34 (España)" },
+  { code: "56", label: "🇨🇱 +56 (Chile)" },
+  { code: "51", label: "🇵🇪 +51 (Perú)" },
+  { code: "54", label: "🇦🇷 +54 (Argentina)" },
+  { code: "52", label: "🇲🇽 +52 (México)" }
+];
+
+const DEFAULT_WA_TEMPLATES = {
+  cotizacion: "✨ *BAUHAUS CRAFT — Cotización* 💜\nHola *{cliente}*, te enviamos la cotización de tu solicitud *#{codigo}*:\n\n🎨 *Detalle:*\n{items}\n\n📅 *Entrega estimada:* {entrega}\n💵 *Total:* {total} ({total_bs})\n\nQuedamos atentas a tu aprobación para iniciar tu diseño y producción.",
+  confirmacion: "✨ *BAUHAUS CRAFT — Pedido Confirmado* 💜\nHola *{cliente}*, tu orden *#{codigo}* ya está registrada:\n\n🎨 *Trabajos:*\n{items}\n\n📅 *Entrega:* {entrega}\n💵 *Total:* {total} | ✅ *Abonado:* {abonado} | ⏳ *Resta:* {saldo}\n\n¡Gracias por confiar en Bauhaus Craft!",
+  listo: "📦💜 *¡Tu pedido está LISTO! — BAUHAUS CRAFT*\nHola *{cliente}*, tu orden *#{codigo}* ({trabajo}) ya está lista para entrega.\n\n💵 *Saldo pendiente:* {saldo} ({saldo_bs})\nAvísanos cuando vengas a retirar o coordinemos entrega. ¡Te va a encantar!"
+};
+
+const ORDER_STATES = [
+  { key: "cotizacion", label: "1. Cotización", color: "#7c3aed", badge: "badge--plum", icon: "fa-file-invoice" },
+  { key: "cola",       label: "2. En Cola / Diseño", color: "#d97706", badge: "badge--warn", icon: "fa-palette" },
+  { key: "produccion", label: "3. En Producción", color: "#0284c7", badge: "badge--info", icon: "fa-scissors" },
+  { key: "revision",   label: "4. Revisión y Foto", color: "#92365e", badge: "badge--berry", icon: "fa-camera" },
+  { key: "listo",      label: "5. Listo p/ Entregar", color: "#059669", badge: "badge--ok", icon: "fa-gift" },
+  { key: "entregado",  label: "6. Entregado", color: "#475569", badge: "badge--muted", icon: "fa-check-double" },
+  { key: "anulado",    label: "Anulado", color: "#dc2626", badge: "badge--danger", icon: "fa-ban" }
+];
+
+let appLayout = localStorage.getItem(LAYOUT_KEY) || "modules";
+let db = null;
+let currentUser = null;
+let activeTab = "inicio";
+let globalSearchQuery = "";
+let globalDateFrom = "";
+let globalDateTo = "";
+let ordersViewMode = "cards"; // 'cards' | 'kanban' | 'table'
+let ordersStateFilter = "activos";
+let ordersCategoryFilter = "todas";
+let ordersAssigneeFilter = "todos";
+let myTrayFilter = "activos";
+let materialsSubTab = "catalogo"; // 'catalogo' | 'alertas' | 'compras' | 'kardex'
+let materialsCategoryFilter = "todas";
+let financesSubTab = "diario"; // 'diario' | 'cobrar' | 'pagar' | 'rentabilidad'
+let cloudSyncStatus = GAS_API_URL ? "online" : "local";
+let lastCloudSyncTime = GAS_API_URL ? "Conectado" : "Modo borrador local";
+let lastKnownCloudRevision = Number(localStorage.getItem(CLOUD_REV_KEY) || "0") || 0;
+let hasUnsyncedLocalChanges = Boolean(localStorage.getItem(DIRTY_FLAG_KEY));
+let cloudPushInFlight = false;
+let cloudPushPending = false;
+let cloudPushDebounceTimer = null;
+let lastSyncedTabHashes = {};
+let lastCloudSyncError = "";
+let liveTickerInterval = null;
+let cloudPollInterval = null;
+let deferredInstallPrompt = null;
+let voiceRecognizer = null;
+let isBotListening = false;
+
+// Estados temporales para modales
+let tempOrderItems = [];
+let tempOrderBom = [];
+let tempOrderRefPhotos = [];
+let tempOrderVideosLinks = [];
+let tempTemplateBom = [];
+let tempPaymentLines = [];
+
+/* ============================================================================
+   1. UTILIDADES GENERALES, TELÉFONOS, FECHAS Y CRONÓMETRO EXACTO AL SEGUNDO
+   ============================================================================ */
+function escapeHtml(str) {
+  return String(str === undefined || str === null ? "" : str)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function safeJsonParse(raw, fallback) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  if (typeof raw === "object") return raw;
+  try { return JSON.parse(String(raw)); } catch (e) { return fallback; }
+}
+
+function round2(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+
+function fmtUsd(n) {
+  return "$" + (Number(n) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function fmtBs(usd, rate) {
+  const r = Number(rate || (db && db.config && db.config.tasaBcv) || 0);
+  if (!r) return "Bs. 0,00";
+  return "Bs. " + ((Number(usd) || 0) * r).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function formatOrderCode(num) {
+  const n = Math.max(1, parseInt(String(num || "1"), 10) || 1);
+  return String(n).padStart(3, "0");
+}
+
+function getTodayISO() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function getLocalDateTimeISO() {
+  const d = new Date();
+  return `${getTodayISO()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+function formatShortDate(str) {
+  if (!str) return "—";
+  const d = String(str).slice(0, 10).split("-");
+  return d.length === 3 ? `${d[2]}/${d[1]}/${d[0].slice(-2)}` : str;
+}
+
+function normalizePhoneWithCode(rawPhone, defaultCode = "58") {
+  const raw = String(rawPhone || "").trim();
+  if (!raw) return "";
+  const digits = raw.replace(/\D/g, "");
+  if (!digits) return "";
+  const cc = String(defaultCode || (db && db.config && db.config.codigoPaisDefault) || "58").replace(/\D/g, "") || "58";
+  if (raw.startsWith("+")) return digits;
+  if (digits.startsWith("00")) return digits.slice(2);
+  if (digits.startsWith(cc) && digits.length >= cc.length + 9) return digits;
+  if (digits.startsWith("0")) return cc + digits.slice(1);
+  if (digits.length === 10) return cc + digits;
+  return digits;
+}
+
+function formatDisplayPhone(rawPhone) {
+  const clean = normalizePhoneWithCode(rawPhone);
+  if (!clean) return "";
+  if (clean.startsWith("58") && clean.length === 12) {
+    return `+58 ${clean.slice(2, 5)}-${clean.slice(5)}`;
+  }
+  return "+" + clean;
+}
+
+function getWorkCategories() {
+  return (db && db.config && Array.isArray(db.config.categorias_trabajo) && db.config.categorias_trabajo.length)
+    ? db.config.categorias_trabajo : DEFAULT_CATEGORIES;
+}
+
+function getWorkThemes() {
+  return (db && db.config && Array.isArray(db.config.tematicas) && db.config.tematicas.length)
+    ? db.config.tematicas : DEFAULT_THEMES;
+}
+
+function getMaterialUnits() {
+  return (db && db.config && Array.isArray(db.config.unidades_material) && db.config.unidades_material.length)
+    ? db.config.unidades_material : DEFAULT_MATERIAL_UNITS;
+}
+
+function getWhatsAppTemplates() {
+  return { ...DEFAULT_WA_TEMPLATES, ...((db && db.config && db.config.wa_templates) || {}) };
+}
+
+function matchesGlobalDateRange(dateStr) {
+  if (!globalDateFrom && !globalDateTo) return true;
+  const d = String(dateStr || "").slice(0, 10);
+  if (!d) return true;
+  if (globalDateFrom && d < globalDateFrom) return false;
+  if (globalDateTo && d > globalDateTo) return false;
+  return true;
+}
+
+function applyGlobalDateFilter() {
+  globalDateFrom = document.getElementById("global-date-from")?.value || "";
+  globalDateTo = document.getElementById("global-date-to")?.value || "";
+  renderApp();
+}
+
+function setGlobalDatePreset(preset) {
+  const today = getTodayISO();
+  if (preset === "hoy") {
+    globalDateFrom = today;
+    globalDateTo = today;
+  } else if (preset === "semana") {
+    const now = new Date();
+    const day = now.getDay();
+    const diffMon = day === 0 ? -6 : 1 - day;
+    const mon = new Date(now.getTime() + diffMon * 86400000);
+    const sun = new Date(mon.getTime() + 6 * 86400000);
+    globalDateFrom = `${mon.getFullYear()}-${String(mon.getMonth() + 1).padStart(2, "0")}-${String(mon.getDate()).padStart(2, "0")}`;
+    globalDateTo = `${sun.getFullYear()}-${String(sun.getMonth() + 1).padStart(2, "0")}-${String(sun.getDate()).padStart(2, "0")}`;
+  } else if (preset === "mes") {
+    globalDateFrom = today.slice(0, 7) + "-01";
+    globalDateTo = today;
+  } else {
+    globalDateFrom = "";
+    globalDateTo = "";
+  }
+  const fEl = document.getElementById("global-date-from");
+  const tEl = document.getElementById("global-date-to");
+  if (fEl) fEl.value = globalDateFrom;
+  if (tEl) tEl.value = globalDateTo;
+  renderApp();
+}
+
+function getOrderUrgency(o) {
+  if (!o || o.estado === "entregado" || o.estado === "anulado" || !o.fecha_entrega) {
+    return { level: "ok", cardClass: "", rowClass: "", badgeHtml: "" };
+  }
+  const today = getTodayISO();
+  const dEnt = new Date(String(o.fecha_entrega).slice(0, 10) + "T12:00:00");
+  const dHoy = new Date(today + "T12:00:00");
+  const diffDays = Math.round((dEnt - dHoy) / 86400000);
+
+  if (diffDays < 0) {
+    return {
+      level: "overdue",
+      cardClass: "order-card--overdue",
+      rowClass: "row-overdue",
+      badgeHtml: `<span class="badge badge--danger badge--blink"><i class="fas fa-bell"></i> VENCIDA (${Math.abs(diffDays)}d)</span>`
+    };
+  }
+  if (diffDays === 0) {
+    return {
+      level: "today",
+      cardClass: "order-card--due-soon",
+      rowClass: "row-due-soon",
+      badgeHtml: `<span class="badge badge--warn badge--blink"><i class="fas fa-clock"></i> ENTREGA HOY</span>`
+    };
+  }
+  if (diffDays === 1) {
+    return {
+      level: "soon",
+      cardClass: "order-card--due-soon",
+      rowClass: "row-due-soon",
+      badgeHtml: `<span class="badge badge--warn"><i class="fas fa-hourglass-half"></i> MAÑANA</span>`
+    };
+  }
+  return { level: "ok", cardClass: "", rowClass: "", badgeHtml: "" };
+}
+
+function formatDurationMin(totalMin) {
+  const m = Math.max(0, Math.round(Number(totalMin) || 0));
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return h === 0 ? `${rem}m` : `${h}h ${String(rem).padStart(2, "0")}m`;
+}
+
+function formatExactSeconds(totalSec) {
+  const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${m}m ${rem}s`;
+  if (m > 0) return `${m}m ${rem}s`;
+  return `${rem}s`;
+}
+
+function getOrderBaseSeconds(order) {
+  if (!order) return 0;
+  if (order.tiempo_real_seg !== undefined && order.tiempo_real_seg !== null && order.tiempo_real_seg !== "") {
+    return Math.max(0, Math.floor(Number(order.tiempo_real_seg) || 0));
+  }
+  return Math.max(0, Math.round((Number(order.tiempo_real_min) || 0) * 60));
+}
+
+function getOrderLiveSeconds(order) {
+  if (!order) return 0;
+  const baseSec = getOrderBaseSeconds(order);
+  if (order.inicio_activo_ts) {
+    const startMs = Number(order.inicio_activo_ts) || 0;
+    if (startMs > 0) return baseSec + Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+  }
+  return baseSec;
+}
+
+function getOrderLiveMinutes(order) { return getOrderLiveSeconds(order) / 60; }
+
+function pauseOrderTimerSilently(order) {
+  if (!order || !order.inicio_activo_ts) return 0;
+  const startMs = Number(order.inicio_activo_ts) || 0;
+  const elapsedSec = startMs > 0 ? Math.max(0, Math.floor((Date.now() - startMs) / 1000)) : 0;
+  const nextSec = getOrderBaseSeconds(order) + elapsedSec;
+  order.tiempo_real_seg = nextSec;
+  order.tiempo_real_min = round2(nextSec / 60);
+  order.inicio_activo_ts = null;
+  return elapsedSec;
+}
+
+function formatTimerClock(order) {
+  const totalSec = getOrderLiveSeconds(order);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function isManager(user) { const u = user || currentUser; return Boolean(u && (u.rol === "admin" || u.rol === "jefe")); }
+function isAdmin(user) { const u = user || currentUser; return Boolean(u && u.rol === "admin"); }
+function getStateMeta(key) { return ORDER_STATES.find((s) => s.key === key) || ORDER_STATES[0]; }
+function getUserById(uid) { return (db && db.usuarios || []).find((u) => u.id_usuario === uid) || null; }
+function getMaterialById(mid) { return (db && db.materiales || []).find((m) => m.id_material === mid) || null; }
+function getOrderById(oid) { return (db && db.ordenes || []).find((o) => o.id_orden === oid) || null; }
+
+function getBankAccounts() {
+  return (db && db.config && Array.isArray(db.config.bancos_cuentas) && db.config.bancos_cuentas.length)
+    ? db.config.bancos_cuentas : getInitialDatabase().config.bancos_cuentas;
+}
+
+function getAccountBalance(accId) {
+  const acc = getBankAccounts().find((a) => a.id === accId);
+  let bal = acc ? Number(acc.saldo_inicial || 0) : 0;
+  (db.finanzas || []).forEach((m) => {
+    if (m.cuenta_id !== accId) return;
+    const amt = Number(m.monto_usd) || 0;
+    if (m.tipo === "ingreso") bal += amt;
+    else if (m.tipo === "egreso") bal -= amt;
+  });
+  return round2(bal);
+}
+
+function showToast(msg, type = "ok") {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = `bc-toast toast--${type}`;
+  el.classList.remove("hidden");
+  clearTimeout(window.__bcToastTimer);
+  window.__bcToastTimer = setTimeout(() => el.classList.add("hidden"), 3400);
+}
+
+function isAnyModalOpen() {
+  const root = document.getElementById("modal-root");
+  return Boolean(root && root.children.length > 0);
+}
+function closeModal() { const root = document.getElementById("modal-root"); if (root) root.innerHTML = ""; }
+function openModalHtml(html) { const root = document.getElementById("modal-root"); if (root) root.innerHTML = html; }
+
+function getUserInitials(name) {
+  const p = String(name || "BC").trim().split(/\s+/);
+  return ((p[0] || "B")[0] + (p[1] ? p[1][0] : "")).toUpperCase();
+}
+
+function normalizeText(str) {
+  return String(str || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+}
+
+function getCleanDriveImageUrl(url) {
+  if (!url) return "";
+  if (url.startsWith("data:")) return url;
+  const m = url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (m && m[1] && !url.includes("/preview")) return `https://drive.google.com/thumbnail?id=${m[1]}&sz=w1200`;
+  return url;
+}
+
+function compressImageFile(file, maxW = 1080, quality = 0.76) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = () => {
+        let w = img.width, h = img.height;
+        if (w > maxW) { h = Math.round((h * maxW) / w); w = maxW; }
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+        let dataUrl = canvas.toDataURL("image/jpeg", quality);
+        if (!GAS_API_URL && dataUrl.length > 90000) dataUrl = canvas.toDataURL("image/jpeg", 0.55);
+        resolve(dataUrl);
+      };
+      img.onerror = reject;
+      img.src = ev.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+function readVideoFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    if (file.size > 15 * 1024 * 1024) {
+      reject(new Error("El video supera 15 MB. Sube un clip más corto o pega su enlace de TikTok/Drive."));
+      return;
+    }
+    const r = new FileReader();
+    r.onload = (ev) => resolve(ev.target.result);
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
+
+async function uploadMediaSmart(base64DataUrl, subfolder = "referencia", prefix = "media", ext = "jpg") {
+  if (!GAS_API_URL) return { url: base64DataUrl, storedInDrive: false };
+  try {
+    const res = await callGasApi({
+      action: "upload_media",
+      base64: base64DataUrl,
+      subfolder: subfolder,
+      fileName: `${prefix}_${Date.now()}.${ext}`
+    }, 35000);
+    if (res && res.success && res.data && res.data.url) {
+      return { url: res.data.url, storedInDrive: true, isVideo: Boolean(res.data.isVideo) };
+    }
+  } catch (e) {}
+  return { url: base64DataUrl, storedInDrive: false };
+}
+
+/* ============================================================================
+   2. BASE DE DATOS INICIAL (PERFILES + CORRELATIVO #001 + CATÁLOGO DE TRABAJOS)
+   ============================================================================ */
+function getInitialDatabase() {
+  const today = getTodayISO();
+  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  const in3Days = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+
+  return {
+    config: {
+      empresa_nombre: "Bauhaus Craft",
+      empresa_lema: "Papelería Creativa · Madera · Vinil · Encuadernados · Displays",
+      codigoPaisDefault: "58",
+      tasaBcv: 55.00,
+      correlativoOrden: 4,
+      drivePhotosUrl: "",
+      bitacora_lecturas: {},
+      categorias_trabajo: [...DEFAULT_CATEGORIES],
+      tematicas: [...DEFAULT_THEMES],
+      unidades_material: [...DEFAULT_MATERIAL_UNITS],
+      wa_templates: { ...DEFAULT_WA_TEMPLATES },
+      bancos_cuentas: [
+        { id: "CTA-EFEC-USD", nombre: "Caja Efectivo USD", moneda: "USD", saldo_inicial: 120.00 },
+        { id: "CTA-PM-BS",    nombre: "Pago Móvil / Banco Bs", moneda: "VES", saldo_inicial: 85.00 },
+        { id: "CTA-ZELLE",    nombre: "Zelle / Divisas Digital", moneda: "USD", saldo_inicial: 60.00 },
+        { id: "CTA-BINANCE",  nombre: "Binance USDT", moneda: "USD", saldo_inicial: 0.00 }
+      ]
+    },
+    usuarios: [
+      { id_usuario: "USR-MOISES", nombre: "Moises Gonzalez", rol: "admin", rol_label: "Administrador", especialidad: "Administración del Sistema, Perfiles y Respaldos", pin: "240804", telefono: "", activo: true, fecha_ingreso: today },
+      { id_usuario: "USR-ANTONELA", nombre: "Antonela García", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Dirección Creativa, Órdenes, Inventario y Finanzas", pin: "123456", telefono: "", activo: true, fecha_ingreso: today },
+      { id_usuario: "USR-MILENA", nombre: "Milena Rísquez", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Dirección Operativa, Producción, Costos y Entregas", pin: "111111", telefono: "", activo: true, fecha_ingreso: today },
+      { id_usuario: "USR-VALENTINA", nombre: "Valentina", rol: "colaborador", rol_label: "Colaboradora Taller", especialidad: "Diseño, Corte, Armado y Producción Creativa", pin: "222222", telefono: "", activo: true, fecha_ingreso: today }
+    ],
+    clientes: [
+      { id_cliente: "CLI-DEMO-2", nombre: "Café Aroma Local (Demo)", telefono: "+58 424-5559834", direccion: "Zona Norte", fecha_registro: today },
+      { id_cliente: "CLI-DEMO-1", nombre: "Camila Fernández (Demo)", telefono: "+58 414-5551201", direccion: "Maracaibo", fecha_registro: today }
+    ],
+    materiales: [
+      { id_material: "MAT-MDF-3MM", codigo: "MDF-01", nombre: "Lámina MDF 3mm (60×40 cm)", categoria: "Madera y MDF", unidad: "lámina", stock_actual: 18, stock_minimo: 5, costo_unitario: 2.20, presentacion_compra: "Plancha 60×40 cm", proveedor: "Maderas del Zulia", ubicacion: "Estante A1", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-MDF-BASE", codigo: "MDF-02", nombre: "Base MDF Ranurada p/ Display", categoria: "Madera y MDF", unidad: "unidad", stock_actual: 14, stock_minimo: 6, costo_unitario: 1.15, presentacion_compra: "Unidad cortada", proveedor: "Corte Láser Local", ubicacion: "Estante A2", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-VIN-ADH", codigo: "VIN-01", nombre: "Vinil Adhesivo Permanente", categoria: "Vinil Adhesivo y Textil", unidad: "metro", stock_actual: 9.5, stock_minimo: 3, costo_unitario: 2.80, presentacion_compra: "Rollo 5m ($14)", proveedor: "Importadora Vinil", ubicacion: "Rack Viniles", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-VIN-MET", codigo: "VIN-02", nombre: "Vinil Metalizado Dorado / Plata", categoria: "Vinil Adhesivo y Textil", unidad: "metro", stock_actual: 2.4, stock_minimo: 3, costo_unitario: 3.60, presentacion_compra: "Rollo 5m ($18)", proveedor: "Importadora Vinil", ubicacion: "Rack Viniles", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-VIN-TRANS", codigo: "VIN-03", nombre: "Papel Transfer Transparente", categoria: "Vinil Adhesivo y Textil", unidad: "metro", stock_actual: 12, stock_minimo: 4, costo_unitario: 1.50, presentacion_compra: "Rollo 10m ($15)", proveedor: "Importadora Vinil", ubicacion: "Rack Viniles", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-CART-OPA", codigo: "CAR-01", nombre: "Cartulina Opalina Lisa 240g", categoria: "Cartulinas y Papelería", unidad: "hoja", stock_actual: 140, stock_minimo: 40, costo_unitario: 0.16, presentacion_compra: "Paq 50 hojas ($8)", proveedor: "Papelería Centro", ubicacion: "Gaveta B1", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-CART-ESC", codigo: "CAR-02", nombre: "Cartulina Escarchada / Glitter", categoria: "Cartulinas y Papelería", unidad: "hoja", stock_actual: 45, stock_minimo: 15, costo_unitario: 0.45, presentacion_compra: "Paq 20 hojas ($9)", proveedor: "Papelería Centro", ubicacion: "Gaveta B2", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-CART-ESP", codigo: "CAR-03", nombre: "Cartulina Metalizada Espejo 250g", categoria: "Cartulinas y Papelería", unidad: "hoja", stock_actual: 32, stock_minimo: 12, costo_unitario: 0.55, presentacion_compra: "Paq 20 hojas ($11)", proveedor: "Papelería Centro", ubicacion: "Gaveta B2", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-PAP-FOTO", codigo: "PAP-01", nombre: "Papel Fotográfico Glossy 180g", categoria: "Láminas e Impresión", unidad: "hoja", stock_actual: 85, stock_minimo: 25, costo_unitario: 0.22, presentacion_compra: "Paq 50 hojas ($11)", proveedor: "Papelería Centro", ubicacion: "Gaveta C1", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-PAP-STICK", codigo: "PAP-02", nombre: "Papel Fotográfico Adhesivo", categoria: "Láminas e Impresión", unidad: "hoja", stock_actual: 60, stock_minimo: 20, costo_unitario: 0.30, presentacion_compra: "Paq 50 hojas ($15)", proveedor: "Papelería Centro", ubicacion: "Gaveta C1", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-ENC-CART", codigo: "ENC-01", nombre: "Cartón Gris 2mm Tapas (A5)", categoria: "Encuadernados", unidad: "pieza", stock_actual: 28, stock_minimo: 10, costo_unitario: 0.70, presentacion_compra: "Pliego", proveedor: "Distribuidora Gráfica", ubicacion: "Estante D1", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-ENC-ANIL", codigo: "ENC-02", nombre: "Anillo Doble Cero 5/8\"", categoria: "Encuadernados", unidad: "unidad", stock_actual: 35, stock_minimo: 12, costo_unitario: 0.65, presentacion_compra: "Caja 50 und", proveedor: "Distribuidora Gráfica", ubicacion: "Estante D2", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-ENC-BOND", codigo: "ENC-03", nombre: "Block 80 Hojas Bond 90g (A5)", categoria: "Encuadernados", unidad: "paquete", stock_actual: 22, stock_minimo: 8, costo_unitario: 1.40, presentacion_compra: "Resma", proveedor: "Papelería Centro", ubicacion: "Estante D1", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-ENC-LAM", codigo: "ENC-04", nombre: "Laminado Mate / Brillante", categoria: "Encuadernados", unidad: "metro", stock_actual: 15, stock_minimo: 4, costo_unitario: 1.25, presentacion_compra: "Rollo 10m ($12.50)", proveedor: "Distribuidora Gráfica", ubicacion: "Rack Viniles", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-ACR-2MM", codigo: "DIS-01", nombre: "Lámina Acrílico 2mm (A5)", categoria: "Displays y Exhibidores", unidad: "lámina", stock_actual: 11, stock_minimo: 5, costo_unitario: 2.60, presentacion_compra: "Lámina A5", proveedor: "Acrílicos Pro", ubicacion: "Estante A3", activo: true, notas: "", ultima_actualizacion: today },
+      { id_material: "MAT-EMP-FOAM", codigo: "EMP-01", nombre: "Cinta Doble Faz / Foami 3D + Empaque", categoria: "Empaque y Otros", unidad: "unidad", stock_actual: 50, stock_minimo: 15, costo_unitario: 0.40, presentacion_compra: "Kit", proveedor: "Mercería Local", ubicacion: "Caja Insumos", activo: true, notas: "", ultima_actualizacion: today }
+    ],
+    movimientos_materiales: [],
+    lista_compras: [
+      { id_compra: "CMP-DEMO-1", material_id: "MAT-VIN-MET", nombre: "Vinil Metalizado Dorado / Plata", categoria: "Vinil Adhesivo y Textil", unidad: "metro", cantidad: 5, costo_estimado_unit: 3.60, costo_estimado_total: 18.00, proveedor: "Importadora Vinil", prioridad: "alta", comprado: false, notas: "Stock bajo mínimo (Demo)", fecha_agregado: today }
+    ],
+    plantillas_productos: [
+      { id_plantilla: "TPL-DEMO-1", nombre: "Topper 3D Multicapa", categoria: "Cartulinas y Papelería", por_cantidad: false, unidad_etiqueta: "trabajo", precio_sugerido: 12.00, medidas_default: "18 × 22 cm", descripcion_base: "Cake Topper personalizado en 4 capas con cartulina espejo, escarchada e impresión glossy.", activo: true, materiales_base: [{ material_id: "MAT-CART-ESP", cantidad: 1 }, { material_id: "MAT-CART-ESC", cantidad: 1 }, { material_id: "MAT-PAP-FOTO", cantidad: 1 }, { material_id: "MAT-EMP-FOAM", cantidad: 1 }] },
+      { id_plantilla: "TPL-DEMO-2", nombre: "Agenda Encuadernada A5", categoria: "Encuadernados", por_cantidad: false, unidad_etiqueta: "agenda", precio_sugerido: 18.00, medidas_default: "15 × 21 cm", descripcion_base: "Tapa dura cartón gris 2mm forrada laminada, 80 hojas bond 90g y anillo doble cero.", activo: true, materiales_base: [{ material_id: "MAT-ENC-CART", cantidad: 2 }, { material_id: "MAT-PAP-STICK", cantidad: 2 }, { material_id: "MAT-ENC-LAM", cantidad: 0.45 }, { material_id: "MAT-ENC-BOND", cantidad: 1 }, { material_id: "MAT-ENC-ANIL", cantidad: 1 }] },
+      { id_plantilla: "TPL-DEMO-3", nombre: "Display Acrílico + Base MDF", categoria: "Displays y Exhibidores", por_cantidad: false, unidad_etiqueta: "display", precio_sugerido: 22.00, medidas_default: "15 × 21 cm", descripcion_base: "Display QR o hablador en acrílico 2mm con base MDF ranurada y vinil metalizado.", activo: true, materiales_base: [{ material_id: "MAT-ACR-2MM", cantidad: 1 }, { material_id: "MAT-MDF-BASE", cantidad: 1 }, { material_id: "MAT-VIN-MET", cantidad: 0.35 }, { material_id: "MAT-VIN-TRANS", cantidad: 0.35 }] },
+      { id_plantilla: "TPL-DEMO-4", nombre: "Tríptico Impreso Personalizado", categoria: "Láminas e Impresión", por_cantidad: true, unidad_etiqueta: "tríptico", precio_sugerido: 1.50, medidas_default: "Carta doblada", descripcion_base: "Impresión full color doble cara en papel fotográfico/opalina.", activo: true, materiales_base: [{ material_id: "MAT-PAP-FOTO", cantidad: 1 }] },
+      { id_plantilla: "TPL-DEMO-5", nombre: "Caja Temática / Cotillón", categoria: "Cartulinas y Papelería", por_cantidad: true, unidad_etiqueta: "caja", precio_sugerido: 2.20, medidas_default: "10 × 10 × 14 cm", descripcion_base: "Caja personalizada en cartulina opalina 240g con aplique 3D.", activo: true, materiales_base: [{ material_id: "MAT-CART-OPA", cantidad: 1.2 }, { material_id: "MAT-PAP-FOTO", cantidad: 0.35 }] },
+      { id_plantilla: "TPL-DEMO-6", nombre: "Etiquetas / Stickers Troquelados", categoria: "Láminas e Impresión", por_cantidad: true, unidad_etiqueta: "planilla", precio_sugerido: 2.50, medidas_default: "Hoja carta", descripcion_base: "Hoja de stickers impresos y troquelados en papel adhesivo.", activo: true, materiales_base: [{ material_id: "MAT-PAP-STICK", cantidad: 1 }] }
+    ],
+    ordenes: [
+      {
+        id_orden: "ORD-DEMO-1", codigo_orden: "001", cliente_id: "CLI-DEMO-1", nombre_cliente: "Camila Fernández (Demo)", telefono_cliente: "+58 414-5551201",
+        titulo_trabajo: "Agenda A5 + Topper 3D Floral", categoria: "Encuadernados", tematica: "Floral / Botánico",
+        descripcion: "Agenda A5 portada floral lila con nombre en vinil dorado + 1 Topper 3D a juego.",
+        items: [
+          { id: "IT-1", nombre: "Agenda Encuadernada A5", por_cantidad: false, cantidad: 1, precio_unit: 18.00, subtotal: 18.00 },
+          { id: "IT-2", nombre: "Topper 3D Multicapa", por_cantidad: false, cantidad: 1, precio_unit: 12.00, subtotal: 12.00 }
+        ],
+        fecha_ingreso: today, fecha_toma_pedido: today, fecha_entrega: tomorrow, hora_entrega: "3:00 PM",
+        prioridad: "alta", estado: "produccion", responsable_id: "USR-VALENTINA", responsable_nombre: "Valentina",
+        precio_venta: 30.00, monto_abonado: 15.00, saldo_pendiente: 15.00, costo_materiales: 6.42, utilidad_estimada: 23.58,
+        tiempo_real_min: 32, tiempo_real_seg: 1920, inicio_activo_ts: null,
+        materiales_usados: [
+          { material_id: "MAT-ENC-CART", nombre: "Cartón Gris 2mm Tapas (A5)", unidad: "pieza", cantidad: 2, merma: 0, costo_unitario: 0.70, subtotal: 1.40, descontado_qty: 2 },
+          { material_id: "MAT-PAP-STICK", nombre: "Papel Fotográfico Adhesivo", unidad: "hoja", cantidad: 2, merma: 0, costo_unitario: 0.30, subtotal: 0.60, descontado_qty: 2 },
+          { material_id: "MAT-ENC-LAM", nombre: "Laminado Mate / Brillante", unidad: "metro", cantidad: 0.45, merma: 0.05, costo_unitario: 1.25, subtotal: 0.63, descontado_qty: 0.5 },
+          { material_id: "MAT-ENC-BOND", nombre: "Block 80 Hojas Bond 90g (A5)", unidad: "paquete", cantidad: 1, merma: 0, costo_unitario: 1.40, subtotal: 1.40, descontado_qty: 1 },
+          { material_id: "MAT-ENC-ANIL", nombre: "Anillo Doble Cero 5/8\"", unidad: "unidad", cantidad: 1, merma: 0, costo_unitario: 0.65, subtotal: 0.65, descontado_qty: 1 },
+          { material_id: "MAT-CART-ESP", nombre: "Cartulina Metalizada Espejo 250g", unidad: "hoja", cantidad: 1, merma: 0, costo_unitario: 0.55, subtotal: 0.55, descontado_qty: 1 },
+          { material_id: "MAT-CART-ESC", nombre: "Cartulina Escarchada / Glitter", unidad: "hoja", cantidad: 1, merma: 0, costo_unitario: 0.45, subtotal: 0.45, descontado_qty: 1 },
+          { material_id: "MAT-EMP-FOAM", nombre: "Cinta Doble Faz / Foami 3D + Empaque", unidad: "unidad", cantidad: 1.85, merma: 0, costo_unitario: 0.40, subtotal: 0.74, descontado_qty: 1.85 }
+        ],
+        fotos_referencia: [], videos_enlaces: [], fotos_finales: [], comprobantes: [], tiempo_sesiones: [], notas: "", ultima_actualizacion: getLocalDateTimeISO()
+      },
+      {
+        id_orden: "ORD-DEMO-2", codigo_orden: "002", cliente_id: "CLI-DEMO-2", nombre_cliente: "Café Aroma Local (Demo)", telefono_cliente: "+58 424-5559834",
+        titulo_trabajo: "Display Acrílico + 10 Trípticos Menú", categoria: "Displays y Exhibidores", tematica: "Corporativo / Marca",
+        descripcion: "1 Display QR en acrílico dorado + 10 trípticos impresos con menú de café.",
+        items: [
+          { id: "IT-3", nombre: "Display Acrílico + Base MDF", por_cantidad: false, cantidad: 1, precio_unit: 22.00, subtotal: 22.00 },
+          { id: "IT-4", nombre: "Tríptico Impreso Personalizado", por_cantidad: true, cantidad: 10, precio_unit: 1.50, subtotal: 15.00 }
+        ],
+        fecha_ingreso: today, fecha_toma_pedido: today, fecha_entrega: in3Days, hora_entrega: "Mañana (8:00 AM - 12:00 PM)",
+        prioridad: "normal", estado: "cotizacion", responsable_id: "USR-ANTONELA", responsable_nombre: "Antonela García",
+        precio_venta: 37.00, monto_abonado: 0, saldo_pendiente: 37.00, costo_materiales: 7.74, utilidad_estimada: 29.26,
+        tiempo_real_min: 0, tiempo_real_seg: 0, inicio_activo_ts: null,
+        materiales_usados: [
+          { material_id: "MAT-ACR-2MM", nombre: "Lámina Acrílico 2mm (A5)", unidad: "lámina", cantidad: 1, merma: 0, costo_unitario: 2.60, subtotal: 2.60, descontado_qty: 1 },
+          { material_id: "MAT-MDF-BASE", nombre: "Base MDF Ranurada p/ Display", unidad: "unidad", cantidad: 1, merma: 0, costo_unitario: 1.15, subtotal: 1.15, descontado_qty: 1 },
+          { material_id: "MAT-VIN-MET", nombre: "Vinil Metalizado Dorado / Plata", unidad: "metro", cantidad: 0.35, merma: 0, costo_unitario: 3.60, subtotal: 1.26, descontado_qty: 0.35 },
+          { material_id: "MAT-VIN-TRANS", nombre: "Papel Transfer Transparente", unidad: "metro", cantidad: 0.35, merma: 0, costo_unitario: 1.50, subtotal: 0.53, descontado_qty: 0.35 },
+          { material_id: "MAT-PAP-FOTO", nombre: "Papel Fotográfico Glossy 180g", unidad: "hoja", cantidad: 10, merma: 0, costo_unitario: 0.22, subtotal: 2.20, descontado_qty: 10 }
+        ],
+        fotos_referencia: [], videos_enlaces: [], fotos_finales: [], comprobantes: [], tiempo_sesiones: [], notas: "", ultima_actualizacion: getLocalDateTimeISO()
+      },
+      {
+        id_orden: "ORD-DEMO-3", codigo_orden: "003", cliente_id: "CLI-DEMO-1", nombre_cliente: "Camila Fernández (Demo)", telefono_cliente: "+58 414-5551201",
+        titulo_trabajo: "12 Cajas Temáticas Primavera", categoria: "Cartulinas y Papelería", tematica: "Infantil / Cumpleaños",
+        descripcion: "12 cotillones en cartulina opalina con flores 3D.",
+        items: [{ id: "IT-5", nombre: "Caja Temática / Cotillón", por_cantidad: true, cantidad: 12, precio_unit: 2.20, subtotal: 26.40 }],
+        fecha_ingreso: today, fecha_toma_pedido: today, fecha_entrega: today, hora_entrega: "4:00 PM",
+        prioridad: "normal", estado: "listo", responsable_id: "USR-MILENA", responsable_nombre: "Milena Rísquez",
+        precio_venta: 26.40, monto_abonado: 26.40, saldo_pendiente: 0, costo_materiales: 4.82, utilidad_estimada: 21.58,
+        tiempo_real_min: 68, tiempo_real_seg: 4080, inicio_activo_ts: null,
+        materiales_usados: [
+          { material_id: "MAT-CART-OPA", nombre: "Cartulina Opalina Lisa 240g", unidad: "hoja", cantidad: 14, merma: 1, costo_unitario: 0.16, subtotal: 2.40, descontado_qty: 15 },
+          { material_id: "MAT-PAP-FOTO", nombre: "Papel Fotográfico Glossy 180g", unidad: "hoja", cantidad: 4, merma: 0, costo_unitario: 0.22, subtotal: 0.88, descontado_qty: 4 },
+          { material_id: "MAT-CART-ESC", nombre: "Cartulina Escarchada / Glitter", unidad: "hoja", cantidad: 2, merma: 0, costo_unitario: 0.45, subtotal: 0.90, descontado_qty: 2 },
+          { material_id: "MAT-EMP-FOAM", nombre: "Cinta Doble Faz / Foami 3D + Empaque", unidad: "unidad", cantidad: 1.6, merma: 0, costo_unitario: 0.40, subtotal: 0.64, descontado_qty: 1.6 }
+        ],
+        fotos_referencia: [], videos_enlaces: [], fotos_finales: [], comprobantes: [], tiempo_sesiones: [], notas: "", ultima_actualizacion: getLocalDateTimeISO()
+      }
+    ],
+    bitacora: [
+      { id_mensaje: "BIT-DEMO-1", orden_id: "ORD-DEMO-1", codigo_orden: "001", autor_id: "USR-ANTONELA", autor_nombre: "Antonela García", autor_rol: "jefe", tipo_evento: "nota", mensaje: "Arte aprobado por el cliente. Pasado a producción con Valentina.", foto_adjunta_url: "", fecha_hora: getLocalDateTimeISO() }
+    ],
+    finanzas: [
+      { id_movimiento: "FIN-DEMO-1", fecha_hora: getLocalDateTimeISO(), tipo: "ingreso", categoria: "Abono de Pedido", concepto: "Abono 50% Orden #001 — Camila Fernández", orden_id: "ORD-DEMO-1", codigo_orden: "001", monto_usd: 15.00, monto_bs: 825.00, tasa_bcv: 55.00, metodo_pago: "pago_movil", cuenta_id: "CTA-PM-BS", cuenta_nombre: "Pago Móvil / Banco Bs", referencia: "482910", comprobante_foto: "", registrado_por: "Antonela García" },
+      { id_movimiento: "FIN-DEMO-2", fecha_hora: getLocalDateTimeISO(), tipo: "ingreso", categoria: "Liquidación de Pedido", concepto: "Pago completo Orden #003 — Camila Fernández", orden_id: "ORD-DEMO-3", codigo_orden: "003", monto_usd: 26.40, monto_bs: 0, tasa_bcv: 55.00, metodo_pago: "efectivo_usd", cuenta_id: "CTA-EFEC-USD", cuenta_nombre: "Caja Efectivo USD", referencia: "Efectivo", comprobante_foto: "", registrado_por: "Milena Rísquez" },
+      { id_movimiento: "FIN-DEMO-3", fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: "Compra de Materiales", concepto: "Reposición Cartulina Opalina y Anillos", orden_id: "", codigo_orden: "", monto_usd: 18.50, monto_bs: 1017.50, tasa_bcv: 55.00, metodo_pago: "pago_movil", cuenta_id: "CTA-PM-BS", cuenta_nombre: "Pago Móvil / Banco Bs", referencia: "992104", comprobante_foto: "", registrado_por: "Milena Rísquez" }
+    ],
+    cuentas_por_pagar: [
+      { id_cxp: "CXP-DEMO-1", proveedor: "Importadora Vinil (Demo)", concepto: "Factura rollos de vinil adhesivo y transfer", monto_total: 42.00, monto_abonado: 20.00, saldo_pendiente: 22.00, estado: "parcial", fecha_registro: today, fecha_vencimiento: in3Days, abonos: [{ fecha: today, monto: 20.00, cuenta: "Caja Efectivo USD", nota: "Abono inicial" }] }
+    ],
+    papelera_respaldo: []
+  };
+}
+
+function loadDatabase() {
+  const saved = safeJsonParse(localStorage.getItem(STORAGE_KEY), null);
+  const init = getInitialDatabase();
+  if (!saved || typeof saved !== "object") {
+    db = init;
+    saveDatabase(false);
+    return;
+  }
+  db = {
+    config: { ...init.config, ...(saved.config || {}) },
+    usuarios: Array.isArray(saved.usuarios) && saved.usuarios.length ? saved.usuarios : init.usuarios,
+    clientes: Array.isArray(saved.clientes) ? saved.clientes : [],
+    materiales: Array.isArray(saved.materiales) ? saved.materiales : init.materiales,
+    movimientos_materiales: Array.isArray(saved.movimientos_materiales) ? saved.movimientos_materiales : [],
+    lista_compras: Array.isArray(saved.lista_compras) ? saved.lista_compras : init.lista_compras,
+    plantillas_productos: Array.isArray(saved.plantillas_productos) ? saved.plantillas_productos : init.plantillas_productos,
+    ordenes: Array.isArray(saved.ordenes) ? saved.ordenes : [],
+    bitacora: Array.isArray(saved.bitacora) ? saved.bitacora : [],
+    finanzas: Array.isArray(saved.finanzas) ? saved.finanzas : [],
+    cuentas_por_pagar: Array.isArray(saved.cuentas_por_pagar) ? saved.cuentas_por_pagar : init.cuentas_por_pagar,
+    papelera_respaldo: Array.isArray(saved.papelera_respaldo) ? saved.papelera_respaldo : []
+  };
+  if (!Array.isArray(db.config.bancos_cuentas) || !db.config.bancos_cuentas.length) db.config.bancos_cuentas = init.config.bancos_cuentas;
+  if (!db.config.bitacora_lecturas || typeof db.config.bitacora_lecturas !== "object") db.config.bitacora_lecturas = {};
+  if (!Array.isArray(db.config.categorias_trabajo) || !db.config.categorias_trabajo.length) db.config.categorias_trabajo = [...DEFAULT_CATEGORIES];
+  if (!Array.isArray(db.config.tematicas) || !db.config.tematicas.length) db.config.tematicas = [...DEFAULT_THEMES];
+  if (!Array.isArray(db.config.unidades_material) || !db.config.unidades_material.length) db.config.unidades_material = [...DEFAULT_MATERIAL_UNITS];
+  if (!db.config.wa_templates) db.config.wa_templates = { ...DEFAULT_WA_TEMPLATES };
+  if (Number(db.config.correlativoOrden) >= 1000 && db.ordenes.every((o) => String(o.id_orden || "").includes("DEMO"))) {
+    db.config.correlativoOrden = db.ordenes.length + 1;
+  }
+  db.ordenes.forEach((o) => normalizeOrder(o));
+}
+
+function normalizeOrder(o) {
+  if (!o) return;
+  if (o.tiempo_real_seg === undefined || o.tiempo_real_seg === null || o.tiempo_real_seg === "") {
+    o.tiempo_real_seg = Math.max(0, Math.round((Number(o.tiempo_real_min) || 0) * 60));
+  } else {
+    o.tiempo_real_seg = Math.max(0, Math.floor(Number(o.tiempo_real_seg) || 0));
+  }
+  o.tiempo_real_min = round2(o.tiempo_real_seg / 60);
+  if (!o.fecha_toma_pedido) o.fecha_toma_pedido = (o.fecha_ingreso || getTodayISO()).slice(0, 10);
+  if (!o.hora_entrega) o.hora_entrega = "Por acordar";
+  if (!o.tematica) o.tematica = "";
+  o.items = Array.isArray(o.items) ? o.items : safeJsonParse(o.items_json, []);
+  if (o.items.length === 0 && o.titulo_trabajo) {
+    o.items = [{ id: "IT-0", nombre: o.titulo_trabajo, por_cantidad: false, cantidad: Number(o.cantidad) || 1, precio_unit: Number(o.precio_venta) || 0, subtotal: Number(o.precio_venta) || 0 }];
+  }
+  o.materiales_usados = Array.isArray(o.materiales_usados) ? o.materiales_usados : safeJsonParse(o.materiales_json, []);
+  o.fotos_referencia = Array.isArray(o.fotos_referencia) ? o.fotos_referencia : safeJsonParse(o.fotos_referencia_json, []);
+  o.videos_enlaces = Array.isArray(o.videos_enlaces) ? o.videos_enlaces : safeJsonParse(o.videos_enlaces_json, []);
+  o.fotos_finales = Array.isArray(o.fotos_finales) ? o.fotos_finales : safeJsonParse(o.fotos_finales_json, []);
+  o.comprobantes = Array.isArray(o.comprobantes) ? o.comprobantes : safeJsonParse(o.comprobantes_json, []);
+  o.tiempo_sesiones = Array.isArray(o.tiempo_sesiones) ? o.tiempo_sesiones : safeJsonParse(o.tiempo_sesiones_json, []);
+  recalcOrderFinancials(o);
+}
+
+function recalcOrderFinancials(o) {
+  if (!o) return;
+  const matCost = (o.materiales_usados || []).reduce((acc, m) => {
+    const qtyTotal = (Number(m.cantidad) || 0) + (Number(m.merma) || 0);
+    m.subtotal = round2(qtyTotal * (Number(m.costo_unitario) || 0));
+    return acc + m.subtotal;
+  }, 0);
+  o.costo_materiales = round2(matCost);
+  o.precio_venta = round2(o.precio_venta);
+  o.monto_abonado = round2(o.monto_abonado);
+  o.saldo_pendiente = o.estado === "anulado" ? 0 : Math.max(0, round2(o.precio_venta - o.monto_abonado));
+  o.utilidad_estimada = round2(o.precio_venta - o.costo_materiales);
+}
+
+function saveDatabase(triggerCloud = true, reason = "Actualización") {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {
+    showToast("Almacenamiento local lleno. Conecta Google Drive para guardar fotos y videos.", "warn");
+  }
+  if (triggerCloud && GAS_API_URL) {
+    hasUnsyncedLocalChanges = true;
+    localStorage.setItem(DIRTY_FLAG_KEY, String(Date.now()));
+    updateCloudSyncBadge("pending", "Pendiente de subir...");
+    queueCloudPush(reason);
+  }
+}
+
+function archiveToRecycleBin(tipo, idEntidad, etiqueta, datosObj, motivo = "") {
+  if (!db) return;
+  if (!Array.isArray(db.papelera_respaldo)) db.papelera_respaldo = [];
+  db.papelera_respaldo.unshift({
+    id_eliminado: "DEL-" + Date.now() + "-" + Math.random().toString(36).slice(2, 5).toUpperCase(),
+    fecha_eliminacion: getLocalDateTimeISO(),
+    tipo_entidad: tipo,
+    id_entidad: String(idEntidad || ""),
+    etiqueta: String(etiqueta || idEntidad || "Elemento"),
+    eliminado_por: currentUser ? currentUser.nombre : "Sistema",
+    motivo: motivo || "Eliminado desde Bauhaus Craft",
+    datos: JSON.parse(JSON.stringify(datosObj || {}))
+  });
+  if (db.papelera_respaldo.length > 200) db.papelera_respaldo = db.papelera_respaldo.slice(0, 200);
+}
+
+/* ============================================================================
+   3. MOTOR TURBO DELTA SYNC (GOOGLE SHEETS & DRIVE)
+   ============================================================================ */
+async function callGasApi(payloadObj, timeoutMs = 28000) {
+  if (!GAS_API_URL) throw new Error("URL de Google Apps Script no configurada.");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(GAS_API_URL, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payloadObj),
+      signal: ctrl.signal
+    });
+    return JSON.parse(await res.text());
+  } finally { clearTimeout(timer); }
+}
+
+function serializeDbForSheets() {
+  return {
+    clientes: db.clientes || [],
+    ordenes: (db.ordenes || []).map((o) => ({
+      ...o,
+      items_json: JSON.stringify(o.items || []),
+      materiales_json: JSON.stringify(o.materiales_usados || []),
+      fotos_referencia_json: JSON.stringify(o.fotos_referencia || []),
+      videos_enlaces_json: JSON.stringify(o.videos_enlaces || []),
+      fotos_finales_json: JSON.stringify(o.fotos_finales || []),
+      comprobantes_json: JSON.stringify(o.comprobantes || []),
+      tiempo_sesiones_json: JSON.stringify(o.tiempo_sesiones || [])
+    })),
+    materiales: db.materiales || [],
+    movimientos_materiales: db.movimientos_materiales || [],
+    lista_compras: db.lista_compras || [],
+    plantillas_productos: (db.plantillas_productos || []).map((p) => ({
+      ...p,
+      materiales_base_json: JSON.stringify(p.materiales_base || [])
+    })),
+    cuentas_por_pagar: (db.cuentas_por_pagar || []).map((c) => ({
+      ...c,
+      abonos_json: JSON.stringify(c.abonos || [])
+    })),
+    bitacora: db.bitacora || [],
+    usuarios: db.usuarios || [],
+    finanzas: db.finanzas || [],
+    config_sistema: [{ clave: "config", valor_json: JSON.stringify(db.config || {}), ultima_actualizacion: getLocalDateTimeISO() }],
+    papelera_respaldo: (db.papelera_respaldo || []).map((p) => ({
+      ...p,
+      datos_json: typeof p.datos_json === "string" ? p.datos_json : JSON.stringify(p.datos || {})
+    }))
+  };
+}
+
+function hydrateDbFromSheets(remote) {
+  if (!remote || typeof remote !== "object") return;
+  const init = getInitialDatabase();
+  if ((!remote.usuarios || !remote.usuarios.length) && (!remote.ordenes || !remote.ordenes.length)) return;
+
+  if (Array.isArray(remote.config_sistema)) {
+    const cfgRow = remote.config_sistema.find((r) => String(r.clave || "") === "config");
+    if (cfgRow && cfgRow.valor_json) {
+      const parsed = safeJsonParse(cfgRow.valor_json, null);
+      if (parsed) db.config = { ...init.config, ...parsed };
+    }
+  }
+  if (Array.isArray(remote.usuarios) && remote.usuarios.length) {
+    db.usuarios = remote.usuarios.map((u) => ({ ...u, pin: String(u.pin || "123456").trim(), activo: u.activo !== false && String(u.activo).toLowerCase() !== "false" }));
+  }
+  if (Array.isArray(remote.clientes)) db.clientes = remote.clientes;
+  if (Array.isArray(remote.materiales)) {
+    db.materiales = remote.materiales.map((m) => ({ ...m, stock_actual: Number(m.stock_actual) || 0, stock_minimo: Number(m.stock_minimo) || 0, costo_unitario: Number(m.costo_unitario) || 0, activo: m.activo !== false && String(m.activo).toLowerCase() !== "false" }));
+  }
+  if (Array.isArray(remote.movimientos_materiales)) db.movimientos_materiales = remote.movimientos_materiales;
+  if (Array.isArray(remote.lista_compras)) {
+    db.lista_compras = remote.lista_compras.map((c) => ({ ...c, cantidad: Number(c.cantidad) || 1, costo_estimado_unit: Number(c.costo_estimado_unit) || 0, costo_estimado_total: Number(c.costo_estimado_total) || 0, comprado: c.comprado === true || String(c.comprado).toLowerCase() === "true" }));
+  }
+  if (Array.isArray(remote.plantillas_productos)) {
+    db.plantillas_productos = remote.plantillas_productos.map((p) => ({
+      ...p,
+      por_cantidad: p.por_cantidad === true || String(p.por_cantidad).toLowerCase() === "true",
+      precio_sugerido: Number(p.precio_sugerido) || 0,
+      materiales_base: safeJsonParse(p.materiales_base_json, p.materiales_base || []),
+      activo: p.activo !== false && String(p.activo).toLowerCase() !== "false"
+    }));
+  }
+  if (Array.isArray(remote.cuentas_por_pagar)) {
+    db.cuentas_por_pagar = remote.cuentas_por_pagar.map((c) => ({
+      ...c,
+      monto_total: Number(c.monto_total) || 0,
+      monto_abonado: Number(c.monto_abonado) || 0,
+      saldo_pendiente: Number(c.saldo_pendiente) || 0,
+      abonos: safeJsonParse(c.abonos_json, c.abonos || [])
+    }));
+  }
+  if (Array.isArray(remote.ordenes)) {
+    db.ordenes = remote.ordenes.map((o) => {
+      const clean = {
+        ...o,
+        precio_venta: Number(o.precio_venta) || 0,
+        monto_abonado: Number(o.monto_abonado) || 0,
+        saldo_pendiente: Number(o.saldo_pendiente) || 0,
+        costo_materiales: Number(o.costo_materiales) || 0,
+        tiempo_real_min: Number(o.tiempo_real_min) || 0,
+        tiempo_real_seg: o.tiempo_real_seg !== undefined && o.tiempo_real_seg !== "" ? Number(o.tiempo_real_seg) : Math.round((Number(o.tiempo_real_min) || 0) * 60),
+        inicio_activo_ts: o.inicio_activo_ts ? Number(o.inicio_activo_ts) : null
+      };
+      normalizeOrder(clean);
+      return clean;
+    });
+  }
+  if (Array.isArray(remote.bitacora)) db.bitacora = remote.bitacora;
+  if (Array.isArray(remote.finanzas)) {
+    db.finanzas = remote.finanzas.map((f) => ({ ...f, monto_usd: Number(f.monto_usd) || 0, monto_bs: Number(f.monto_bs) || 0, tasa_bcv: Number(f.tasa_bcv) || 0 }));
+  }
+  if (Array.isArray(remote.papelera_respaldo)) {
+    db.papelera_respaldo = remote.papelera_respaldo.map((p) => ({ ...p, datos: safeJsonParse(p.datos_json, p.datos || {}) }));
+  }
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+}
+
+function quickStrHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(16);
+}
+
+function queueCloudPush(reason = "Actualización") {
+  if (!GAS_API_URL) return;
+  clearTimeout(cloudPushDebounceTimer);
+  cloudPushDebounceTimer = setTimeout(() => flushCloudPush(false, reason), 900);
+}
+
+async function flushCloudPush(forceFull = false, reason = "Actualización") {
+  if (!GAS_API_URL) return;
+  if (cloudPushInFlight) { cloudPushPending = true; return; }
+  cloudPushInFlight = true;
+  updateCloudSyncBadge("syncing", "Guardando en Sheets...");
+  try {
+    const fullSerialized = serializeDbForSheets();
+    const deltaPayload = {};
+    const changedTabs = [];
+    Object.keys(fullSerialized).forEach((k) => {
+      const h = quickStrHash(JSON.stringify(fullSerialized[k]));
+      if (forceFull || lastSyncedTabHashes[k] !== h) { deltaPayload[k] = fullSerialized[k]; changedTabs.push(k); }
+    });
+    if (!changedTabs.length && !forceFull) {
+      hasUnsyncedLocalChanges = false;
+      localStorage.removeItem(DIRTY_FLAG_KEY);
+      updateCloudSyncBadge("online", "Sheets Conectado");
+      return;
+    }
+    const res = await callGasApi({
+      action: "push_state", payload: deltaPayload, partial: !forceFull, changedTabs,
+      baseRevision: lastKnownCloudRevision, force: forceFull, reason,
+      actor: currentUser ? currentUser.nombre : "Sistema"
+    });
+    if (res && res.success && res.data) {
+      if (res.data.busy) { setTimeout(() => flushCloudPush(forceFull, reason), 4000); return; }
+      if (res.data.conflict && res.data.serverState) {
+        lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
+        localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
+        await flushCloudPush(true, reason + " (resuelto)");
+        return;
+      }
+      lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
+      localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
+      Object.keys(fullSerialized).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(fullSerialized[k])); });
+      hasUnsyncedLocalChanges = false;
+      localStorage.removeItem(DIRTY_FLAG_KEY);
+      lastCloudSyncTime = new Date().toLocaleTimeString("es-VE", { hour: "2-digit", minute: "2-digit" });
+      lastCloudSyncError = "";
+      updateCloudSyncBadge("online", `Sheets · ${lastCloudSyncTime}`);
+    } else throw new Error((res && res.error) || "Error en Sheets");
+  } catch (err) {
+    lastCloudSyncError = String(err.message || err);
+    updateCloudSyncBadge("error", "Error Nube");
+  } finally {
+    cloudPushInFlight = false;
+    if (cloudPushPending) { cloudPushPending = false; setTimeout(() => flushCloudPush(false, "Cola"), 600); }
+  }
+}
+
+async function pullFromCloud(silent = true) {
+  if (!GAS_API_URL || cloudPushInFlight || hasUnsyncedLocalChanges) return;
+  if (silent && isAnyModalOpen()) return;
+  try {
+    const res = await callGasApi({ action: "sync_all", sinceRev: lastKnownCloudRevision > 0 ? lastKnownCloudRevision : undefined }, 20000);
+    if (res && res.success && res.data) {
+      if (res.data.unchanged || res.data.busy) { updateCloudSyncBadge("online", "Sheets Conectado"); return; }
+      if ((!res.data.ordenes || !res.data.ordenes.length) && (!res.data.usuarios || !res.data.usuarios.length)) {
+        await flushCloudPush(true, "Inicialización Bauhaus Craft");
+        return;
+      }
+      hydrateDbFromSheets(res.data);
+      lastKnownCloudRevision = Number(res.data.revision) || 0;
+      localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
+      const ser = serializeDbForSheets();
+      Object.keys(ser).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(ser[k])); });
+      lastCloudSyncTime = new Date().toLocaleTimeString("es-VE", { hour: "2-digit", minute: "2-digit" });
+      updateCloudSyncBadge("online", `Sheets · ${lastCloudSyncTime}`);
+      if (currentUser && !isAnyModalOpen()) renderApp();
+    }
+  } catch (err) {
+    if (!silent) showToast("Error leyendo Sheets: " + err.message, "error");
+  }
+}
+
+function updateCloudSyncBadge(status, label) {
+  cloudSyncStatus = status;
+  const pill = document.getElementById("btn-sidebar-cloud-sync");
+  const text = document.getElementById("cloud-sync-badge-label");
+  const floatPill = document.getElementById("cloud-sync-floating-pill");
+  if (pill) pill.className = "sidebar-sync-pill " + (status === "online" ? "status-online" : status === "pending" || status === "syncing" ? "status-pending" : status === "error" ? "status-error" : "");
+  if (text) text.textContent = label;
+  if (floatPill) {
+    if (status === "pending" || status === "error") {
+      floatPill.textContent = status === "error" ? "⚠️ Error nube" : "☁️ Guardando...";
+      floatPill.classList.remove("hidden");
+    } else floatPill.classList.add("hidden");
+  }
+}
+
+async function syncNowManual() {
+  if (!GAS_API_URL) { openCloudSyncModal(); return; }
+  showToast("Sincronizando con Google Sheets...", "ok");
+  if (hasUnsyncedLocalChanges) await flushCloudPush(false, "Sync manual");
+  else await pullFromCloud(false);
+  fetchLiveBcvRate(true);
+}
+
+async function fetchLiveBcvRate(silent = true) {
+  try {
+    const res = await fetch("https://ve.dolarapi.com/v1/dolares/oficial");
+    if (!res.ok) return;
+    const data = await res.json();
+    const val = Number(data && (data.promedio || data.venta));
+    if (val > 10) {
+      db.config.tasaBcv = round2(val);
+      saveDatabase(false);
+      updateTopbarRateLabel();
+      if (!silent) showToast(`Tasa BCV actualizada: Bs. ${db.config.tasaBcv.toFixed(2)}`, "ok");
+    }
+  } catch (e) {}
+}
+
+function updateTopbarRateLabel() {
+  const el = document.getElementById("topbar-bcv-label");
+  if (el && db && db.config) el.textContent = "Bs. " + Number(db.config.tasaBcv || 0).toFixed(2);
+}
+
+/* ============================================================================
+   4. TEMA, LAYOUTS (3 PROPUESTAS), LOGIN Y NAVEGACIÓN
+   ============================================================================ */
+function applyTheme(themeName) {
+  const t = themeName || localStorage.getItem(THEME_KEY) || "light";
+  document.documentElement.setAttribute("data-theme", t);
+  localStorage.setItem(THEME_KEY, t);
+  const icon = document.getElementById("theme-icon");
+  const sIcon = document.getElementById("sidebar-theme-icon");
+  const sLabel = document.getElementById("sidebar-theme-label");
+  if (icon) icon.className = t === "dark" ? "fas fa-sun" : "fas fa-moon";
+  if (sIcon) sIcon.className = t === "dark" ? "fas fa-sun" : "fas fa-moon";
+  if (sLabel) sLabel.textContent = t === "dark" ? "Claro" : "Oscuro";
+}
+
+function toggleTheme() {
+  applyTheme((document.documentElement.getAttribute("data-theme") || "light") === "dark" ? "light" : "dark");
+}
+
+function applyAppLayout(mode) {
+  const next = ["modules", "kanban", "sidebar"].includes(mode) ? mode : "modules";
+  appLayout = next;
+  document.documentElement.setAttribute("data-layout", next);
+  localStorage.setItem(LAYOUT_KEY, next);
+  document.querySelectorAll("[data-layout-opt]").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-layout-opt") === next);
+  });
+}
+
+function setAppLayout(mode) {
+  applyAppLayout(mode);
+  ordersViewMode = mode === "kanban" ? "kanban" : (ordersViewMode === "kanban" ? "cards" : ordersViewMode);
+  if (currentUser) { renderNavBars(); renderApp(); }
+  const names = { modules: "Propuesta 1: Atelier Módulos", kanban: "Propuesta 2: Estudio Kanban", sidebar: "Propuesta 3: Barra Lateral" };
+  showToast(`🎨 ${names[appLayout]}`, "ok");
+}
+
+function toggleSidebarMenu(forceState) {
+  const sb = document.getElementById("bc-sidebar");
+  const bd = document.getElementById("sidebar-mobile-backdrop");
+  if (!sb) return;
+  const open = typeof forceState === "boolean" ? forceState : !sb.classList.contains("mobile-open");
+  sb.classList.toggle("mobile-open", open);
+  if (bd) bd.classList.toggle("active", open);
+}
+
+function toggleSidebarCollapse() {
+  const sb = document.getElementById("bc-sidebar");
+  if (sb) sb.classList.toggle("collapsed");
+}
+
+function renderLoginScreen() {
+  document.getElementById("login-view").classList.remove("hidden");
+  document.getElementById("workspace").classList.add("hidden");
+  document.getElementById("bc-bot-fab")?.classList.add("hidden");
+  document.getElementById("bc-bot-window")?.classList.add("hidden");
+
+  const activeUsers = (db.usuarios || []).filter((u) => u.activo !== false);
+  const dl = document.getElementById("login-users-datalist");
+  const quick = document.getElementById("login-quick-profiles");
+  if (dl) dl.innerHTML = activeUsers.map((u) => `<option value="${escapeHtml(u.nombre)}"></option>`).join("");
+  if (quick) {
+    quick.innerHTML = activeUsers.map((u) => `
+      <button type="button" class="quick-profile-chip" onclick="prefillLoginUser('${escapeHtml(u.nombre)}')">
+        <div class="quick-profile-avatar">${escapeHtml(getUserInitials(u.nombre))}</div>
+        <div class="quick-profile-meta"><strong>${escapeHtml(u.nombre)}</strong><small>${escapeHtml(u.rol_label || u.rol)}</small></div>
+      </button>
+    `).join("");
+  }
+  const savedSess = safeJsonParse(localStorage.getItem(SESSION_KEY), null);
+  const banner = document.getElementById("login-resume-banner");
+  const rName = document.getElementById("login-resume-name");
+  if (savedSess && savedSess.id_usuario) {
+    const found = activeUsers.find((u) => u.id_usuario === savedSess.id_usuario);
+    if (found && banner && rName) { rName.textContent = found.nombre; banner.classList.remove("hidden"); }
+  } else if (banner) banner.classList.add("hidden");
+}
+
+function prefillLoginUser(name) {
+  const inp = document.getElementById("login-username-input");
+  const pin = document.getElementById("login-pin-input");
+  if (inp) inp.value = name;
+  if (pin) { pin.value = ""; pin.focus(); }
+}
+
+function toggleLoginPinVisibility() {
+  const pin = document.getElementById("login-pin-input");
+  const ic = document.getElementById("login-pin-eye-icon");
+  const tx = document.getElementById("login-pin-eye-text");
+  if (!pin) return;
+  const isPwd = pin.type === "password";
+  pin.type = isPwd ? "text" : "password";
+  if (ic) ic.className = isPwd ? "fas fa-eye-slash" : "fas fa-eye";
+  if (tx) tx.textContent = isPwd ? "Ocultar" : "Ver";
+}
+
+function handleManualLogin(e) {
+  if (e) e.preventDefault();
+  const normIn = normalizeText(document.getElementById("login-username-input")?.value || "");
+  const rawPin = (document.getElementById("login-pin-input")?.value || "").trim();
+  const remember = document.getElementById("login-remember-me")?.checked;
+  const user = (db.usuarios || []).find((u) => u.activo !== false && (normalizeText(u.nombre) === normIn || normalizeText(u.nombre).startsWith(normIn)));
+  if (!user) { Swal.fire({ icon: "error", title: "Usuario no encontrado", text: "Verifica el nombre o elige un perfil rápido." }); return; }
+  if (String(user.pin || "").trim() !== rawPin) { Swal.fire({ icon: "error", title: "PIN incorrecto", text: `PIN incorrecto para ${user.nombre}.` }); return; }
+  enterWorkspace(user, remember);
+}
+
+function resumePreviousSession() {
+  const saved = safeJsonParse(localStorage.getItem(SESSION_KEY), null);
+  const user = saved && (db.usuarios || []).find((u) => u.id_usuario === saved.id_usuario && u.activo !== false);
+  if (user) enterWorkspace(user, true);
+}
+
+function enterWorkspace(user, persist = true) {
+  currentUser = user;
+  if (persist) localStorage.setItem(SESSION_KEY, JSON.stringify({ id_usuario: user.id_usuario, ts: Date.now() }));
+  document.getElementById("login-view").classList.add("hidden");
+  document.getElementById("workspace").classList.remove("hidden");
+  document.getElementById("bc-bot-fab")?.classList.remove("hidden");
+
+  document.getElementById("active-user-label").textContent = user.nombre;
+  document.getElementById("sidebar-user-name").textContent = user.nombre;
+  document.getElementById("sidebar-user-role").textContent = user.rol_label || user.rol;
+
+  activeTab = isManager(user) ? "inicio" : "mi_bandeja";
+  updateTopbarRateLabel();
+  updateCloudSyncBadge(GAS_API_URL ? "online" : "local", GAS_API_URL ? "Sheets Conectado" : "Modo Borrador (Conectar)");
+
+  renderNavBars();
+  renderApp();
+  startLiveTicker();
+  if (GAS_API_URL) pullFromCloud(true);
+  fetchLiveBcvRate(true);
+}
+
+function logout() {
+  currentUser = null;
+  localStorage.removeItem(SESSION_KEY);
+  clearInterval(liveTickerInterval);
+  renderLoginScreen();
+}
+
+function getAllowedTabsForUser(user) {
+  const myCount = (db.ordenes || []).filter((o) => o.responsable_id === user.id_usuario && o.estado !== "entregado" && o.estado !== "anulado").length;
+  const activeOrders = (db.ordenes || []).filter((o) => o.estado !== "entregado" && o.estado !== "anulado").length;
+  const lowStockCount = (db.materiales || []).filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo)).length;
+
+  const tabs = [];
+  if (isManager(user)) {
+    const hLabel = appLayout === "modules" ? "Módulos" : appLayout === "kanban" ? "Estudio" : "Inicio";
+    const hIcon = appLayout === "modules" ? "fa-th-large" : appLayout === "kanban" ? "fa-columns" : "fa-house";
+    tabs.push({ id: "inicio", label: hLabel, icon: hIcon, section: "Operación" });
+  }
+  tabs.push({ id: "mi_bandeja", label: "Mi Bandeja", icon: "fa-inbox", badge: myCount, section: "Operación" });
+  if (isManager(user)) {
+    tabs.push({ id: "ordenes", label: "Órdenes Taller", icon: "fa-clipboard-list", badge: activeOrders, section: "Operación" });
+    tabs.push({ id: "catalogo", label: "Catálogo Trabajos", icon: "fa-tags", section: "Taller" });
+  }
+  tabs.push({ id: "materiales", label: "Inventario", icon: "fa-boxes-stacked", badge: lowStockCount, badgeWarn: lowStockCount > 0, section: "Taller" });
+  if (isManager(user)) {
+    tabs.push({ id: "finanzas", label: "Finanzas", icon: "fa-wallet", section: "Gestión" });
+    tabs.push({ id: "clientes", label: "Clientes", icon: "fa-address-book", section: "Gestión" });
+    tabs.push({ id: "equipo", label: "Equipo y Ajustes", icon: "fa-users-gear", section: "Gestión" });
+  }
+  return tabs;
+}
+
+function renderNavBars() {
+  if (!currentUser) return;
+  const tabs = getAllowedTabsForUser(currentUser);
+  const sidebar = document.getElementById("bc-tabs-bar");
+  const topTabs = document.getElementById("bc-top-tabs-bar");
+  const mobNav = document.getElementById("mobile-bottom-nav");
+
+  let lastSec = "";
+  let sbHtml = "";
+  tabs.forEach((t) => {
+    if (t.section !== lastSec) {
+      sbHtml += `<div class="sidebar-nav-section-label sidebar-text-hide">${escapeHtml(t.section)}</div>`;
+      lastSec = t.section;
+    }
+    const badgeHtml = t.badge > 0 ? `<span class="sidebar-nav-badge ${t.badgeWarn ? "sidebar-nav-badge--warn" : ""}">${t.badge}</span>` : "";
+    sbHtml += `
+      <button type="button" class="sidebar-nav-btn ${activeTab === t.id ? "active" : ""}" onclick="navigateTab('${t.id}'); toggleSidebarMenu(false);" title="${escapeHtml(t.label)}">
+        <i class="fas ${t.icon}"></i>
+        <span class="sidebar-text-hide">${escapeHtml(t.label)}</span>
+        ${badgeHtml}
+      </button>
+    `;
+  });
+  if (sidebar) sidebar.innerHTML = sbHtml;
+
+  if (topTabs) {
+    topTabs.innerHTML = tabs.map((t) => `
+      <button type="button" class="top-tab-btn ${activeTab === t.id ? "active" : ""}" onclick="navigateTab('${t.id}')">
+        <i class="fas ${t.icon}"></i>
+        <span>${escapeHtml(t.label)}</span>
+        ${t.badge > 0 ? `<span class="top-tab-badge">${t.badge}</span>` : ""}
+      </button>
+    `).join("");
+  }
+
+  if (mobNav) {
+    mobNav.innerHTML = tabs.slice(0, 5).map((t) => `
+      <button type="button" class="mobile-nav-item ${activeTab === t.id ? "active" : ""}" onclick="navigateTab('${t.id}')">
+        <i class="fas ${t.icon}"></i>
+        <span>${escapeHtml(t.label.split(" ")[0])}</span>
+      </button>
+    `).join("");
+  }
+}
+
+function navigateTab(tabId) {
+  if (!currentUser) return;
+  if (tabId === "default") tabId = isManager(currentUser) ? "inicio" : "mi_bandeja";
+  const allowed = getAllowedTabsForUser(currentUser).map((t) => t.id);
+  activeTab = allowed.includes(tabId) ? tabId : allowed[0];
+  renderNavBars();
+  renderApp();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function handleGlobalSearch(val) {
+  globalSearchQuery = String(val || "").trim();
+  document.getElementById("clear-search-btn")?.classList.toggle("hidden", !globalSearchQuery);
+  renderApp();
+}
+
+function clearGlobalSearch() {
+  globalSearchQuery = "";
+  const inp = document.getElementById("global-search-input");
+  if (inp) inp.value = "";
+  document.getElementById("clear-search-btn")?.classList.add("hidden");
+  renderApp();
+}
+
+/* ============================================================================
+   5. RENDER PRINCIPAL + ALERTAS + CRONÓMETROS EN VIVO
+   ============================================================================ */
+function startLiveTicker() {
+  clearInterval(liveTickerInterval);
+  liveTickerInterval = setInterval(() => {
+    document.querySelectorAll("[data-live-timer-order]").forEach((el) => {
+      const o = getOrderById(el.getAttribute("data-live-timer-order"));
+      if (o && o.inicio_activo_ts) el.textContent = formatTimerClock(o);
+    });
+  }, 1000);
+  clearInterval(cloudPollInterval);
+  cloudPollInterval = setInterval(() => { if (GAS_API_URL && currentUser) pullFromCloud(true); }, 20000);
+}
+
+function getSystemAlerts() {
+  const alerts = [];
+  const today = getTodayISO();
+  (db.materiales || []).filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo)).forEach((m) => {
+    alerts.push({
+      color: "#d97706", bg: "rgba(245,158,11,0.16)", icon: "fa-box-open",
+      title: `Stock bajo: ${m.nombre}`, desc: `Quedan ${m.stock_actual} ${m.unidad} (mín. ${m.stock_minimo}).`,
+      action: () => { materialsSubTab = "alertas"; navigateTab("materiales"); }
+    });
+  });
+  (db.ordenes || []).filter((o) => o.estado !== "entregado" && o.estado !== "anulado" && o.fecha_entrega && o.fecha_entrega <= today).forEach((o) => {
+    const overdue = o.fecha_entrega < today;
+    alerts.push({
+      color: overdue ? "#dc2626" : "#92365e", bg: overdue ? "rgba(220,38,38,0.14)" : "rgba(146,54,94,0.14)", icon: "fa-clock",
+      title: `${overdue ? "Vencida" : "Entrega HOY"}: #${o.codigo_orden}`,
+      desc: `${o.titulo_trabajo} (${o.nombre_cliente}) · ${o.hora_entrega || ""}`,
+      action: () => openOrderDetailModal(o.id_orden)
+    });
+  });
+  const reads = (db.config && db.config.bitacora_lecturas && currentUser && db.config.bitacora_lecturas[currentUser.id_usuario]) || {};
+  const unread = {};
+  (db.bitacora || []).forEach((b) => {
+    if (!b.orden_id || (currentUser && b.autor_id === currentUser.id_usuario)) return;
+    const ts = Date.parse(String(b.fecha_hora || "").replace(" ", "T")) || 0;
+    if (ts > (Number(reads[b.orden_id]) || 0)) {
+      if (!unread[b.orden_id]) unread[b.orden_id] = { count: 0, last: b };
+      unread[b.orden_id].count++; unread[b.orden_id].last = b;
+    }
+  });
+  Object.keys(unread).forEach((oid) => {
+    const o = getOrderById(oid);
+    if (!o) return;
+    alerts.push({
+      color: "#0f766e", bg: "rgba(15,118,110,0.14)", icon: "fa-comments",
+      title: `Bitácora #${o.codigo_orden} (${unread[oid].count} nuevo)`,
+      desc: `${unread[oid].last.autor_nombre}: ${String(unread[oid].last.mensaje || "").slice(0, 60)}`,
+      action: () => openBitacoraModal(oid)
+    });
+  });
+  return alerts;
+}
+
+function updateNotificationBell() {
+  const alerts = getSystemAlerts();
+  const badge = document.getElementById("notif-bell-badge");
+  if (badge) {
+    badge.textContent = alerts.length > 9 ? "9+" : String(alerts.length);
+    badge.classList.toggle("hidden", alerts.length === 0);
+  }
+}
+
+window.__cachedAlerts = [];
+function toggleNotificationsDropdown(e) {
+  if (e) e.stopPropagation();
+  const dd = document.getElementById("notif-dropdown");
+  if (!dd) return;
+  if (!dd.classList.contains("hidden")) { dd.classList.add("hidden"); return; }
+  const alerts = getSystemAlerts();
+  window.__cachedAlerts = alerts;
+  dd.innerHTML = `
+    <div class="notif-dropdown-header"><span><i class="fas fa-bell"></i> Alertas del Taller</span><span>${alerts.length}</span></div>
+    <div class="notif-dropdown-list">
+      ${alerts.length === 0
+        ? `<div style="padding:20px; text-align:center; color:var(--text-muted); font-size:12.5px;">Todo al día en Bauhaus Craft.</div>`
+        : alerts.map((a, idx) => `
+          <div class="notif-item" onclick="triggerAlertAction(${idx})">
+            <div class="notif-item-icon" style="background:${a.bg}; color:${a.color};"><i class="fas ${a.icon}"></i></div>
+            <div style="flex:1; min-width:0;"><div style="font-size:12.5px; font-weight:700;">${escapeHtml(a.title)}</div><div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(a.desc)}</div></div>
+          </div>
+        `).join("")}
+    </div>
+  `;
+  dd.classList.remove("hidden");
+}
+
+function triggerAlertAction(idx) {
+  document.getElementById("notif-dropdown")?.classList.add("hidden");
+  const item = window.__cachedAlerts[idx];
+  if (item && typeof item.action === "function") item.action();
+}
+
+document.addEventListener("click", (e) => {
+  const dd = document.getElementById("notif-dropdown");
+  if (dd && !dd.classList.contains("hidden") && !e.target.closest(".notif-bell-wrapper")) dd.classList.add("hidden");
+  const cp = document.getElementById("client-picker-dd");
+  if (cp && !cp.classList.contains("hidden") && !e.target.closest(".client-picker-wrap")) cp.classList.add("hidden");
+});
+
+function renderApp() {
+  if (!currentUser) return;
+  renderNavBars();
+  updateNotificationBell();
+  const screen = document.getElementById("screen");
+  if (!screen) return;
+
+  switch (activeTab) {
+    case "inicio":      screen.innerHTML = renderDashboardScreen(); break;
+    case "mi_bandeja":  screen.innerHTML = renderMyTrayScreen(); break;
+    case "ordenes":     screen.innerHTML = renderOrdersScreen(); break;
+    case "catalogo":    screen.innerHTML = renderCatalogWorksScreen(); break;
+    case "materiales":  screen.innerHTML = renderMaterialsScreen(); break;
+    case "finanzas":    screen.innerHTML = renderFinancesScreen(); break;
+    case "clientes":    screen.innerHTML = renderClientsScreen(); break;
+    case "equipo":      screen.innerHTML = renderTeamScreen(); break;
+    default:            screen.innerHTML = renderMyTrayScreen();
+  }
+}
+
+/* ============================================================================
+   6. INICIO / LAS 3 PROPUESTAS VISUALES (MÓDULOS · KANBAN · BARRA LATERAL)
+   ============================================================================ */
+function renderDashboardScreen() {
+  if (appLayout === "modules") return renderModulesLauncherDashboard();
+  if (appLayout === "kanban") return renderStudioKanbanDashboard();
+  return renderExecutiveSidebarDashboard();
+}
+
+function getDateFilteredOrders() {
+  return (db.ordenes || []).filter((o) => matchesGlobalDateRange(o.fecha_entrega || o.fecha_toma_pedido || o.fecha_ingreso));
+}
+
+function renderModulesLauncherDashboard() {
+  const scoped = getDateFilteredOrders();
+  const activeOrders = scoped.filter((o) => o.estado !== "entregado" && o.estado !== "anulado");
+  const myActive = activeOrders.filter((o) => o.responsable_id === currentUser.id_usuario);
+  const urgentOrders = activeOrders.filter((o) => ["overdue", "today", "soon"].includes(getOrderUrgency(o).level));
+  const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
+  const pendingShop = (db.lista_compras || []).filter((c) => !c.comprado);
+  const totalDisp = getBankAccounts().reduce((s, a) => s + Math.max(0, getAccountBalance(a.id)), 0);
+  const totalCobrar = db.ordenes.filter((o) => o.estado !== "anulado").reduce((s, o) => s + (Number(o.saldo_pendiente) || 0), 0);
+  const hasDemoOrders = db.ordenes.some((o) => String(o.id_orden || "").includes("DEMO"));
+
+  const tiles = [
+    { title: "Mi Bandeja de Trabajo", desc: "Tus pedidos asignados con cronómetro exacto al segundo, materiales y fotos/videos.", icon: "fa-inbox", bg: "linear-gradient(135deg,#b24474,#92365e)", badge: `${myActive.length} en mesa`, cta: "Abrir mi bandeja", onclick: "navigateTab('mi_bandeja')" },
+    { title: "Órdenes y Producción", desc: "Cotizaciones, multi-trabajos, entregas por horario, reasignación y pedidos anulados.", icon: "fa-clipboard-list", bg: "linear-gradient(135deg,#6e3b7a,#542b5e)", badge: `${activeOrders.length} activas`, cta: "Ver órdenes", onclick: "navigateTab('ordenes')" },
+    { title: "Catálogo de Trabajos", desc: "Define tipos de trabajo (Por Cantidad o Unificado), precios sugeridos y recetas base.", icon: "fa-tags", bg: "linear-gradient(135deg,#9333ea,#6b21a8)", badge: `${db.plantillas_productos.length} trabajos`, cta: "Gestionar catálogo", onclick: "navigateTab('catalogo')" },
+    { title: "Control de Inventario", desc: "Existencias de madera, viniles, cartulinas, descuento automático, mermas y Kardex.", icon: "fa-boxes-stacked", bg: "linear-gradient(135deg,#a66aa8,#7b4680)", badge: lowMaterials.length ? `${lowMaterials.length} bajos` : `${db.materiales.length} insumos`, badgeWarn: lowMaterials.length > 0, cta: "Abrir inventario", onclick: "materialsSubTab='catalogo'; navigateTab('materiales')" },
+    { title: "Lista de Compras", desc: "Lista de reposición automática de stock bajo, presupuesto USD/Bs y envío a WhatsApp.", icon: "fa-cart-shopping", bg: "linear-gradient(135deg,#f59e0b,#d97706)", badge: `${pendingShop.length} pendientes`, cta: "Ver compras", onclick: "materialsSubTab='compras'; navigateTab('materiales')" },
+    { title: "Finanzas y Cuentas", desc: "Cajas USD/Bs, transferencias, cuentas por cobrar (Partida Doble) y cuentas por pagar.", icon: "fa-wallet", bg: "linear-gradient(135deg,#10b981,#047857)", badge: fmtUsd(totalDisp), cta: "Abrir finanzas", onclick: "navigateTab('finanzas')" },
+    { title: "Clientes", desc: "Directorio alfabético con teléfono (+58), historial de pedidos y WhatsApp directo.", icon: "fa-address-book", bg: "linear-gradient(135deg,#0284c7,#0369a1)", badge: `${db.clientes.length} clientes`, cta: "Ver clientes", onclick: "navigateTab('clientes')" },
+    { title: "Equipo, Mensajes y Nube", desc: "Perfiles con PIN, categorías/temáticas editables, plantillas WhatsApp y Google Sheets.", icon: "fa-users-gear", bg: "linear-gradient(135deg,#475569,#1e293b)", badge: `${db.usuarios.length} perfiles`, cta: "Configurar", onclick: "navigateTab('equipo')" }
+  ];
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title"><i class="fas fa-sparkles"></i> Atelier Bauhaus Craft — ¡Hola, ${escapeHtml(currentUser.nombre.split(" ")[0])}!</h1>
+        <p class="page-subtitle">Centro de Módulos · ${globalDateFrom || globalDateTo ? `Filtro fechas: ${globalDateFrom || "Inicio"} → ${globalDateTo || "Hoy"}` : "Mostrando todas las fechas"}</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Mensajes WA</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías / Temáticas</button>
+        <button type="button" class="btn btn--berry" onclick="openOrderModal()"><i class="fas fa-plus-circle"></i> Nueva Orden</button>
+      </div>
+    </div>
+
+    ${hasDemoOrders ? `
+      <div class="alert-banner alert-banner--info">
+        <div><strong><i class="fas fa-wand-magic-sparkles" style="color:var(--text-accent);"></i> Modo Borrador con Ejemplos:</strong> Cuando aprueben la app para uso real, borra los ejemplos en 1 clic (conservando perfiles e inventario).</div>
+        <button type="button" class="btn btn--outline btn--sm" onclick="confirmResetDemoData()"><i class="fas fa-broom"></i> Poner en Cero</button>
+      </div>
+    ` : ""}
+
+    ${urgentOrders.length > 0 ? `
+      <div class="card" style="margin-bottom:16px; padding:14px 16px;">
+        <div class="card-header" style="margin-bottom:10px;">
+          <h2 class="card-title"><i class="fas fa-fire" style="color:#dc2626;"></i> Entregas Urgentes / Prontas (${urgentOrders.length})</h2>
+          <span class="mono" style="font-size:12px; color:var(--text-muted);">Por cobrar total: <strong style="color:var(--text-accent);">${fmtUsd(totalCobrar)}</strong></span>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(290px, 1fr)); gap:10px;">
+          ${urgentOrders.map((o) => {
+            const urg = getOrderUrgency(o);
+            return `
+              <div class="${urg.rowClass}" style="padding:10px 12px; border-radius:12px; background:var(--bg-subtle); border:1.5px solid var(--border-subtle); display:flex; align-items:center; justify-content:space-between; gap:10px; cursor:pointer;" onclick="openOrderDetailModal('${o.id_orden}')">
+                <div style="min-width:0;">
+                  <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;"><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span>${urg.badgeHtml}</div>
+                  <div style="font-weight:700; font-size:13px; margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(o.titulo_trabajo)}</div>
+                  <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(o.nombre_cliente)} · Entrega: <strong>${formatShortDate(o.fecha_entrega)}</strong> (${escapeHtml(o.hora_entrega || "Por acordar")})</div>
+                </div>
+                <div class="mono" style="font-weight:800; color:var(--text-brand); flex-shrink:0;">${fmtUsd(o.precio_venta)}</div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    ` : ""}
+
+    <div class="modules-launcher-grid">
+      ${tiles.map((t) => `
+        <button type="button" class="module-tile" onclick="${t.onclick}">
+          <div class="module-tile-top">
+            <div class="module-tile-icon" style="background:${t.bg};"><i class="fas ${t.icon}"></i></div>
+            <span class="badge ${t.badgeWarn ? "badge--warn badge--blink" : "badge--plum"}">${escapeHtml(t.badge)}</span>
+          </div>
+          <h3>${escapeHtml(t.title)}</h3>
+          <p>${escapeHtml(t.desc)}</p>
+          <div class="module-tile-footer"><span>${escapeHtml(t.cta)}</span><i class="fas fa-arrow-right"></i></div>
+        </button>
+      `).join("")}
+    </div>
+  `;
+}
+
+function renderStudioKanbanDashboard() {
+  const scoped = getDateFilteredOrders();
+  const activeOrders = scoped.filter((o) => o.estado !== "entregado" && o.estado !== "anulado");
+  const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
+  const totalDisp = getBankAccounts().reduce((s, a) => s + Math.max(0, getAccountBalance(a.id)), 0);
+  const totalPending = db.ordenes.filter((o) => o.estado !== "anulado").reduce((s, o) => s + (Number(o.saldo_pendiente) || 0), 0);
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title"><i class="fas fa-columns"></i> Estudio Kanban — Tablero en Vivo</h1>
+        <p class="page-subtitle">Mueve pedidos adelante o atrás entre fases · Entregados y Anulados visibles al final</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías / Temáticas</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="materialsSubTab='compras'; navigateTab('materiales')"><i class="fas fa-cart-shopping"></i> Compras (${(db.lista_compras || []).filter((c) => !c.comprado).length})</button>
+        <button type="button" class="btn btn--berry" onclick="openOrderModal()"><i class="fas fa-plus-circle"></i> Nueva Orden</button>
+      </div>
+    </div>
+
+    <div class="kpi-grid" style="margin-bottom:16px;">
+      <div class="kpi-card" style="--kpi-accent:#542b5e; padding:12px 15px;"><div class="kpi-icon" style="width:40px; height:40px;"><i class="fas fa-scissors"></i></div><div><div class="kpi-label">En Taller</div><div class="kpi-value" style="font-size:1.2rem;">${activeOrders.length}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#059669; padding:12px 15px; cursor:pointer;" onclick="navigateTab('finanzas')"><div class="kpi-icon" style="width:40px; height:40px;"><i class="fas fa-vault"></i></div><div><div class="kpi-label">Cajas</div><div class="kpi-value" style="font-size:1.2rem;">${fmtUsd(totalDisp)}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#92365e; padding:12px 15px; cursor:pointer;" onclick="financesSubTab='cobrar'; navigateTab('finanzas')"><div class="kpi-icon" style="width:40px; height:40px;"><i class="fas fa-hand-holding-dollar"></i></div><div><div class="kpi-label">Por Cobrar</div><div class="kpi-value" style="font-size:1.2rem;">${fmtUsd(totalPending)}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#d97706; padding:12px 15px; cursor:pointer;" onclick="materialsSubTab='alertas'; navigateTab('materiales')"><div class="kpi-icon" style="width:40px; height:40px;"><i class="fas fa-triangle-exclamation"></i></div><div><div class="kpi-label">Stock Bajo</div><div class="kpi-value" style="font-size:1.2rem;">${lowMaterials.length}</div></div></div>
+    </div>
+
+    ${renderOrdersKanbanBoard(scoped)}
+  `;
+}
+
+function renderOrdersKanbanBoard(ordersPool) {
+  const stages = ORDER_STATES.filter((s) => s.key !== "entregado" && s.key !== "anulado");
+  const delivered = ordersPool.filter((o) => o.estado === "entregado");
+  const cancelled = ordersPool.filter((o) => o.estado === "anulado");
+
+  return `
+    <div class="kanban-board">
+      ${stages.map((st, sIdx) => {
+        const colOrders = ordersPool.filter((o) => o.estado === st.key);
+        const isLastActive = st.key === "listo";
+        return `
+          <div class="kanban-col">
+            <div class="kanban-col-head" style="border-top:3px solid ${st.color}; border-radius:16px 16px 0 0;">
+              <span><i class="fas ${st.icon}" style="color:${st.color}; margin-right:6px;"></i>${escapeHtml(st.label)}</span>
+              <span class="badge ${st.badge}">${colOrders.length}</span>
+            </div>
+            <div class="kanban-col-body">
+              ${colOrders.length === 0
+                ? `<div style="text-align:center; padding:22px 10px; font-size:12px; color:var(--text-muted);">Sin órdenes aquí</div>`
+                : colOrders.map((o) => {
+                  const urg = getOrderUrgency(o);
+                  const isRunning = Boolean(o.inicio_activo_ts);
+                  return `
+                    <div class="kanban-card ${urg.cardClass} ${isRunning ? "order-card--running" : ""}">
+                      <div style="display:flex; justify-content:space-between; align-items:center; gap:5px; flex-wrap:wrap;">
+                        <span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span>
+                        ${urg.badgeHtml}
+                        ${o.prioridad === "alta" ? `<span class="badge badge--danger"><i class="fas fa-fire"></i></span>` : ""}
+                      </div>
+                      <div style="font-weight:800; font-size:13px; cursor:pointer; line-height:1.25;" onclick="openOrderDetailModal('${o.id_orden}')">${escapeHtml(o.titulo_trabajo)}</div>
+                      <div style="font-size:11.5px; color:var(--text-muted);">
+                        <div><i class="fas fa-user"></i> ${escapeHtml(o.nombre_cliente)}</div>
+                        <div><i class="fas fa-user-pen"></i> ${escapeHtml(o.responsable_nombre || "Sin asignar")}</div>
+                        <div><i class="fas fa-calendar-check"></i> ${formatShortDate(o.fecha_entrega)} · <strong>${escapeHtml(o.hora_entrega || "Por acordar")}</strong></div>
+                      </div>
+                      <div style="display:flex; justify-content:space-between; align-items:center; padding-top:6px; border-top:1px dashed var(--border-subtle);">
+                        <span class="mono" style="font-weight:800; font-size:12.5px; color:var(--text-brand);">${fmtUsd(o.precio_venta)}</span>
+                        <span class="timer-live-pill ${isRunning ? "is-running" : ""}" style="font-size:11px; padding:2px 8px;" data-live-timer-order="${o.id_orden}">${formatTimerClock(o)}</span>
+                      </div>
+                      <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap;">
+                        ${sIdx > 0 ? `<button type="button" class="btn btn--outline btn--xs" onclick="moveOrderStageStep('${o.id_orden}', -1)" title="Devolver a fase anterior"><i class="fas fa-arrow-left"></i></button>` : ""}
+                        <button type="button" class="btn ${isRunning ? "btn--warning" : "btn--plum"} btn--xs" onclick="toggleOrderTimer('${o.id_orden}')" title="${isRunning ? "Pausar" : "Iniciar"}"><i class="fas ${isRunning ? "fa-pause" : "fa-play"}"></i></button>
+                        <button type="button" class="btn btn--outline btn--xs" onclick="openOrderPhotosModal('${o.id_orden}')" title="Fotos / Videos"><i class="fas fa-camera"></i></button>
+                        <button type="button" class="btn ${isLastActive ? "btn--berry" : "btn--success"} btn--xs" style="margin-left:auto;" onclick="${isLastActive ? `confirmDeliverOrder('${o.id_orden}')` : `moveOrderStageStep('${o.id_orden}', 1)`}">
+                          ${isLastActive ? `<i class="fas fa-check-double"></i> Entregar` : `Avanzar <i class="fas fa-arrow-right"></i>`}
+                        </button>
+                      </div>
+                    </div>
+                  `;
+                }).join("")}
+            </div>
+          </div>
+        `;
+      }).join("")}
+    </div>
+
+    <!-- CAJÓN DESPLEGABLE DE ENTREGADOS Y ANULADOS (NINGUNA ORDEN SE PIERDE) -->
+    <details class="kanban-drawer-card">
+      <summary>
+        <span><i class="fas fa-check-double" style="color:#059669; margin-right:7px;"></i> 6. Entregados (${delivered.length}) &amp; <i class="fas fa-ban" style="color:#dc2626; margin:0 5px;"></i> Anulados (${cancelled.length})</span>
+        <span style="font-size:11.5px; color:var(--text-muted);">Clic para desplegar</span>
+      </summary>
+      <div style="padding:14px; display:flex; flex-direction:column; gap:12px;">
+        ${delivered.length > 0 ? `
+          <div>
+            <strong style="font-size:12.5px; color:#059669;">✅ Entregados (${delivered.length})</strong>
+            <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(260px, 1fr)); gap:8px; margin-top:6px;">
+              ${delivered.map((o) => `
+                <div style="padding:9px 11px; border-radius:10px; background:var(--bg-subtle); border:1px solid var(--border-subtle); display:flex; justify-content:space-between; align-items:center; gap:8px; cursor:pointer;" onclick="openOrderDetailModal('${o.id_orden}')">
+                  <div style="min-width:0;"><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span> <strong style="font-size:12.5px;">${escapeHtml(o.titulo_trabajo)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(o.nombre_cliente)} · ${formatShortDate(o.fecha_entrega)}</div></div>
+                  <button type="button" class="btn btn--outline btn--xs" onclick="event.stopPropagation(); moveOrderStageStep('${o.id_orden}', -1)" title="Devolver a Listo p/ Entregar"><i class="fas fa-rotate-left"></i></button>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        ` : ""}
+        ${cancelled.length > 0 ? `
+          <div>
+            <strong style="font-size:12.5px; color:#dc2626;">🚫 Pedidos Anulados (${cancelled.length}) — Correlativo conservado</strong>
+            <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(260px, 1fr)); gap:8px; margin-top:6px;">
+              ${cancelled.map((o) => `
+                <div style="padding:9px 11px; border-radius:10px; background:rgba(220,38,38,0.08); border:1px solid rgba(220,38,38,0.28); cursor:pointer;" onclick="openOrderDetailModal('${o.id_orden}')">
+                  <div><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span> <strong style="font-size:12.5px;">${escapeHtml(o.titulo_trabajo)}</strong></div>
+                  <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">Motivo: <strong>${escapeHtml(o.motivo_anulacion || "Sin especificar")}</strong></div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        ` : ""}
+        ${delivered.length === 0 && cancelled.length === 0 ? `<div style="font-size:12.5px; color:var(--text-muted); text-align:center;">Sin órdenes entregadas ni anuladas en este rango.</div>` : ""}
+      </div>
+    </details>
+  `;
+}
+
+function renderExecutiveSidebarDashboard() {
+  const scoped = getDateFilteredOrders();
+  const activeOrders = scoped.filter((o) => o.estado !== "entregado" && o.estado !== "anulado");
+  const dueToday = activeOrders.filter((o) => o.fecha_entrega && o.fecha_entrega <= getTodayISO());
+  const runningOrders = activeOrders.filter((o) => Boolean(o.inicio_activo_ts));
+  const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
+  const totalPendingCobro = db.ordenes.filter((o) => o.estado !== "anulado").reduce((s, o) => s + (Number(o.saldo_pendiente) || 0), 0);
+  const totalDisponible = getBankAccounts().reduce((s, a) => s + Math.max(0, getAccountBalance(a.id)), 0);
+  const totalMatValor = db.materiales.reduce((s, m) => s + (Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0), 0);
+
+  const teamLoadHtml = db.usuarios.filter((u) => u.activo !== false).map((u) => {
+    const mine = activeOrders.filter((o) => o.responsable_id === u.id_usuario);
+    return `
+      <div style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; border-radius:12px; background:var(--bg-subtle); border:1px solid var(--border-subtle);">
+        <div style="display:flex; align-items:center; gap:10px;">
+          <div class="quick-profile-avatar" style="width:36px; height:36px; font-size:13px;">${escapeHtml(getUserInitials(u.nombre))}</div>
+          <div><div style="font-weight:700; font-size:13.5px;">${escapeHtml(u.nombre)}</div><div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(u.rol_label || u.rol)}</div></div>
+        </div>
+        <span class="badge ${mine.length ? "badge--plum" : "badge--muted"}">${mine.length} orden${mine.length === 1 ? "" : "es"}</span>
+      </div>
+    `;
+  }).join("");
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title"><i class="fas fa-sparkles"></i> ¡Hola, ${escapeHtml(currentUser.nombre.split(" ")[0])}!</h1>
+        <p class="page-subtitle">Resumen de Bauhaus Craft · ${globalDateFrom || globalDateTo ? `${globalDateFrom || "Inicio"} → ${globalDateTo || "Hoy"}` : "Todas las fechas"}</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn btn--berry" onclick="openOrderModal()"><i class="fas fa-plus-circle"></i> Nueva Orden</button>
+        <button type="button" class="btn btn--plum" onclick="openMaterialRestockModal()"><i class="fas fa-cart-plus"></i> Comprar Material</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Mensajes WA</button>
+      </div>
+    </div>
+
+    ${lowMaterials.length > 0 ? `
+      <div class="alert-banner alert-banner--warn">
+        <div><strong><i class="fas fa-triangle-exclamation" style="color:#d97706;"></i> Stock Bajo:</strong> Hay <strong>${lowMaterials.length} material(es)</strong> por debajo del mínimo.</div>
+        <button type="button" class="btn btn--warning btn--sm" onclick="materialsSubTab='compras'; navigateTab('materiales');">Ver Lista de Compras</button>
+      </div>
+    ` : ""}
+
+    <div class="kpi-grid">
+      <div class="kpi-card" style="--kpi-accent:#542b5e; cursor:pointer;" onclick="navigateTab('ordenes')"><div class="kpi-icon"><i class="fas fa-clipboard-list"></i></div><div><div class="kpi-label">Órdenes Activas</div><div class="kpi-value">${activeOrders.length}</div><div class="kpi-sub">${dueToday.length} hoy/vencidas · ${runningOrders.length} activas</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#059669; cursor:pointer;" onclick="navigateTab('finanzas')"><div class="kpi-icon"><i class="fas fa-vault"></i></div><div><div class="kpi-label">Disponibilidad Cajas</div><div class="kpi-value">${fmtUsd(totalDisponible)}</div><div class="kpi-sub">${fmtBs(totalDisponible)}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#92365e; cursor:pointer;" onclick="financesSubTab='cobrar'; navigateTab('finanzas')"><div class="kpi-icon"><i class="fas fa-hand-holding-dollar"></i></div><div><div class="kpi-label">Por Cobrar</div><div class="kpi-value">${fmtUsd(totalPendingCobro)}</div><div class="kpi-sub">Saldos de clientes</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#a66aa8; cursor:pointer;" onclick="navigateTab('materiales')"><div class="kpi-icon"><i class="fas fa-boxes-stacked"></i></div><div><div class="kpi-label">Valor Inventario</div><div class="kpi-value">${fmtUsd(totalMatValor)}</div><div class="kpi-sub">${db.materiales.length} insumos</div></div></div>
+    </div>
+
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px,1fr)); gap:18px;">
+      <div class="card">
+        <div class="card-header"><h2 class="card-title"><i class="fas fa-clock"></i> Próximas Entregas</h2><button type="button" class="btn btn--outline btn--xs" onclick="navigateTab('ordenes')">Ver todas</button></div>
+        <div style="display:flex; flex-direction:column; gap:9px;">
+          ${activeOrders.length === 0 ? `<p style="color:var(--text-muted); font-size:13px; text-align:center; padding:20px 0;">Sin órdenes activas en este rango.</p>` :
+            activeOrders.slice().sort((a, b) => String(a.fecha_entrega || "9999").localeCompare(String(b.fecha_entrega || "9999"))).slice(0, 6).map((o) => {
+              const st = getStateMeta(o.estado);
+              const urg = getOrderUrgency(o);
+              const marginPct = o.precio_venta > 0 ? Math.round((o.utilidad_estimada / o.precio_venta) * 100) : 0;
+              return `
+                <div class="${urg.rowClass}" style="padding:11px 13px; border-radius:12px; background:var(--bg-subtle); border:1.5px solid var(--border-subtle); display:flex; align-items:center; justify-content:space-between; gap:10px; cursor:pointer;" onclick="openOrderDetailModal('${o.id_orden}')">
+                  <div style="min-width:0;">
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;"><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span><span class="badge ${st.badge}">${escapeHtml(st.label)}</span>${urg.badgeHtml}</div>
+                    <div style="font-weight:700; font-size:13.5px; margin-top:4px;">${escapeHtml(o.titulo_trabajo)}</div>
+                    <div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(o.nombre_cliente)} · Entrega: <strong>${formatShortDate(o.fecha_entrega)}</strong> (${escapeHtml(o.hora_entrega || "Por acordar")})</div>
+                  </div>
+                  <div style="text-align:right; flex-shrink:0;">
+                    <div class="mono" style="font-weight:800; color:var(--text-brand);">${fmtUsd(o.precio_venta)}</div>
+                    <div style="font-size:11px; color:#10b981; font-weight:700;">Margen ${marginPct}%</div>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h2 class="card-title"><i class="fas fa-users"></i> Carga por Equipo</h2><button type="button" class="btn btn--outline btn--xs" onclick="navigateTab('equipo')">Gestionar</button></div>
+        <div style="display:flex; flex-direction:column; gap:8px;">${teamLoadHtml}</div>
+      </div>
+    </div>
+  `;
+}
+
+/* ============================================================================
+   7. MI BANDEJA Y ÓRDENES DEL TALLER (CON ANULADOS Y FILTROS)
+   ============================================================================ */
+function renderMyTrayScreen() {
+  const q = normalizeText(globalSearchQuery);
+  const myOrders = getDateFilteredOrders().filter((o) => {
+    if (o.responsable_id !== currentUser.id_usuario || o.estado === "anulado") return false;
+    if (myTrayFilter === "activos" && o.estado === "entregado") return false;
+    if (myTrayFilter === "terminados" && o.estado !== "entregado" && o.estado !== "listo") return false;
+    if (q && !normalizeText(`${o.codigo_orden} ${o.titulo_trabajo} ${o.nombre_cliente} ${o.categoria} ${o.tematica}`).includes(q)) return false;
+    return true;
+  }).sort((a, b) => (b.inicio_activo_ts ? 1 : 0) - (a.inicio_activo_ts ? 1 : 0) || String(a.fecha_entrega || "9999").localeCompare(String(b.fecha_entrega || "9999")));
+
+  const activeCnt = db.ordenes.filter((o) => o.responsable_id === currentUser.id_usuario && o.estado !== "entregado" && o.estado !== "anulado").length;
+  const doneCnt = db.ordenes.filter((o) => o.responsable_id === currentUser.id_usuario && (o.estado === "listo" || o.estado === "entregado")).length;
+
+  return `
+    <div class="page-header">
+      <div><h1 class="page-title"><i class="fas fa-inbox"></i> Mi Bandeja de Trabajo</h1><p class="page-subtitle">Pedidos asignados a <strong>${escapeHtml(currentUser.nombre)}</strong></p></div>
+      <div class="page-actions"><button type="button" class="btn btn--berry" onclick="openOrderModal()"><i class="fas fa-plus-circle"></i> Nueva Orden</button></div>
+    </div>
+    <div class="filter-bar">
+      <button type="button" class="pill-tab ${myTrayFilter === "activos" ? "active" : ""}" onclick="myTrayFilter='activos'; renderApp();">Pendientes (${activeCnt})</button>
+      <button type="button" class="pill-tab ${myTrayFilter === "terminados" ? "active" : ""}" onclick="myTrayFilter='terminados'; renderApp();">Listos / Entregados (${doneCnt})</button>
+    </div>
+    ${myOrders.length === 0
+      ? `<div class="card" style="text-align:center; padding:40px 20px; color:var(--text-muted);">No tienes órdenes en esta vista.</div>`
+      : `<div class="orders-grid">${myOrders.map((o) => renderOrderCard(o, true)).join("")}</div>`}
+  `;
+}
+
+function renderOrdersScreen() {
+  const q = normalizeText(globalSearchQuery);
+  const scoped = getDateFilteredOrders();
+  const filtered = scoped.filter((o) => {
+    if (ordersStateFilter === "activos" && (o.estado === "entregado" || o.estado === "anulado")) return false;
+    if (ordersStateFilter !== "activos" && ordersStateFilter !== "todas" && o.estado !== ordersStateFilter) return false;
+    if (ordersCategoryFilter !== "todas" && o.categoria !== ordersCategoryFilter) return false;
+    if (ordersAssigneeFilter !== "todos" && o.responsable_id !== ordersAssigneeFilter) return false;
+    if (q && !normalizeText(`${o.codigo_orden} ${o.titulo_trabajo} ${o.nombre_cliente} ${o.telefono_cliente} ${o.categoria} ${o.tematica} ${o.responsable_nombre} ${o.descripcion}`).includes(q)) return false;
+    return true;
+  }).sort((a, b) => Number(b.codigo_orden || 0) - Number(a.codigo_orden || 0));
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title"><i class="fas fa-clipboard-list"></i> Órdenes y Producción</h1>
+        <p class="page-subtitle">Control completo por fechas, estados, materiales automáticos y correlativos</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías / Temáticas</button>
+        <div class="layout-switcher-pills">
+          <button type="button" class="layout-pill-btn ${ordersViewMode === "cards" ? "active" : ""}" onclick="ordersViewMode='cards'; renderApp();"><i class="fas fa-grip"></i> Tarjetas</button>
+          <button type="button" class="layout-pill-btn ${ordersViewMode === "kanban" ? "active" : ""}" onclick="ordersViewMode='kanban'; renderApp();"><i class="fas fa-columns"></i> Kanban</button>
+          <button type="button" class="layout-pill-btn ${ordersViewMode === "table" ? "active" : ""}" onclick="ordersViewMode='table'; renderApp();"><i class="fas fa-table"></i> Tabla</button>
+        </div>
+        <button type="button" class="btn btn--berry" onclick="openOrderModal()"><i class="fas fa-plus-circle"></i> Nueva Orden</button>
+      </div>
+    </div>
+
+    <div class="filter-bar">
+      <button type="button" class="pill-tab ${ordersStateFilter === "activos" ? "active" : ""}" onclick="ordersStateFilter='activos'; renderApp();">Activos (${scoped.filter((o) => o.estado !== "entregado" && o.estado !== "anulado").length})</button>
+      ${ORDER_STATES.map((s) => `<button type="button" class="pill-tab ${ordersStateFilter === s.key ? "active" : ""}" onclick="ordersStateFilter='${s.key}'; renderApp();">${s.key === "anulado" ? "🚫 " : ""}${escapeHtml(s.label)} (${scoped.filter((o) => o.estado === s.key).length})</button>`).join("")}
+      <button type="button" class="pill-tab ${ordersStateFilter === "todas" ? "active" : ""}" onclick="ordersStateFilter='todas'; renderApp();">Todas (${scoped.length})</button>
+    </div>
+
+    <div class="filter-bar" style="margin-top:-6px;">
+      <select class="form-select" style="width:auto; min-width:185px;" onchange="ordersCategoryFilter=this.value; renderApp();">
+        <option value="todas">Todas las categorías</option>
+        ${getWorkCategories().map((c) => `<option value="${escapeHtml(c)}" ${ordersCategoryFilter === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
+      </select>
+      <select class="form-select" style="width:auto; min-width:185px;" onchange="ordersAssigneeFilter=this.value; renderApp();">
+        <option value="todos">Todo el equipo</option>
+        ${db.usuarios.filter((u) => u.activo !== false).map((u) => `<option value="${u.id_usuario}" ${ordersAssigneeFilter === u.id_usuario ? "selected" : ""}>${escapeHtml(u.nombre)}</option>`).join("")}
+      </select>
+    </div>
+
+    ${ordersViewMode === "kanban"
+      ? renderOrdersKanbanBoard(scoped.filter((o) => (ordersCategoryFilter === "todas" || o.categoria === ordersCategoryFilter) && (ordersAssigneeFilter === "todos" || o.responsable_id === ordersAssigneeFilter)))
+      : filtered.length === 0
+        ? `<div class="card" style="text-align:center; padding:38px 20px; color:var(--text-muted);">No hay órdenes que coincidan con el filtro actual.</div>`
+        : ordersViewMode === "cards"
+          ? `<div class="orders-grid">${filtered.map((o) => renderOrderCard(o, false)).join("")}</div>`
+          : renderOrdersTable(filtered)}
+  `;
+}
+
+function renderOrderCard(o, isTrayView = false) {
+  const st = getStateMeta(o.estado);
+  const urg = getOrderUrgency(o);
+  const isRunning = Boolean(o.inicio_activo_ts);
+  const isUnstarted = (o.estado === "cola" || o.estado === "produccion") && !isRunning && getOrderBaseSeconds(o) === 0;
+  const matCount = (o.materiales_usados || []).length;
+  const mediaCount = (o.fotos_referencia || []).length + (o.fotos_finales || []).length + (o.videos_enlaces || []).length;
+  const showMoney = isManager(currentUser);
+  const marginPct = o.precio_venta > 0 ? Math.round((o.utilidad_estimada / o.precio_venta) * 100) : 0;
+  const borderClass = o.estado === "anulado" ? "" : (urg.cardClass || (isRunning ? "order-card--running" : isUnstarted ? "order-card--unstarted" : ""));
+
+  return `
+    <article class="order-card ${borderClass}" style="${o.estado === "anulado" ? "opacity:0.75; border-color:rgba(220,38,38,0.45);" : ""}">
+      <div class="order-card-top">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span>
+          <span class="badge ${st.badge}"><i class="fas ${st.icon}"></i> ${escapeHtml(st.label)}</span>
+          ${urg.badgeHtml}
+          ${o.prioridad === "alta" && o.estado !== "anulado" ? `<span class="badge badge--danger"><i class="fas fa-fire"></i> Urgente</span>` : ""}
+          ${isUnstarted && isTrayView ? `<span class="badge badge--warn">⚡ SIN INICIAR</span>` : ""}
+        </div>
+        ${o.estado !== "anulado" ? `
+          <span class="timer-live-pill ${isRunning ? "is-running" : ""}" data-live-timer-order="${o.id_orden}">
+            <i class="fas ${isRunning ? "fa-circle-play" : "fa-stopwatch"}"></i> ${formatTimerClock(o)}
+          </span>
+        ` : ""}
+      </div>
+
+      <div>
+        <h3 class="order-card-title" style="cursor:pointer;" onclick="openOrderDetailModal('${o.id_orden}')">${escapeHtml(o.titulo_trabajo)}</h3>
+        ${o.estado === "anulado" ? `<div style="font-size:12px; color:#dc2626; font-weight:700; margin-top:4px;">Motivo anulación: ${escapeHtml(o.motivo_anulacion || "No especificado")}</div>` : ""}
+        <div class="order-meta-row" style="margin-top:5px;">
+          <span><i class="fas fa-user" style="color:var(--bc-orchid);"></i> <strong>${escapeHtml(o.nombre_cliente)}</strong></span>
+          <span><i class="fas fa-tag" style="color:var(--text-accent);"></i> ${escapeHtml(o.categoria)}${o.tematica ? ` · <em>${escapeHtml(o.tematica)}</em>` : ""}</span>
+          <span><i class="fas fa-calendar-plus"></i> Tomado: ${formatShortDate(o.fecha_toma_pedido)}</span>
+          <span><i class="fas fa-calendar-check"></i> Entrega: <strong>${formatShortDate(o.fecha_entrega)}</strong> (${escapeHtml(o.hora_entrega || "Por acordar")})</span>
+          <span><i class="fas fa-user-pen"></i> ${escapeHtml(o.responsable_nombre || "Sin asignar")}</span>
+        </div>
+      </div>
+
+      ${showMoney ? `
+        <div class="order-metrics-strip">
+          <div class="order-metric-cell"><small>Venta (${(o.items || []).length} ítems)</small><strong>${fmtUsd(o.precio_venta)}</strong></div>
+          <div class="order-metric-cell"><small>Materiales (${matCount})</small><strong style="color:#d97706;">${fmtUsd(o.costo_materiales)}</strong></div>
+          <div class="order-metric-cell"><small>Utilidad (${marginPct}%)</small><strong style="color:#10b981;">${fmtUsd(o.utilidad_estimada)}</strong></div>
+        </div>
+      ` : `
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <span class="badge badge--plum"><i class="fas fa-boxes-stacked"></i> ${matCount} materiales</span>
+          <span class="badge badge--muted"><i class="fas fa-photo-film"></i> ${mediaCount} archivos/links</span>
+        </div>
+      `}
+
+      <div class="order-card-actions">
+        ${o.estado !== "entregado" && o.estado !== "anulado" ? `
+          <button type="button" class="btn ${isRunning ? "btn--warning" : "btn--plum"} btn--xs" onclick="toggleOrderTimer('${o.id_orden}')"><i class="fas ${isRunning ? "fa-pause" : "fa-play"}"></i> ${isRunning ? "Pausar" : "Iniciar"}</button>
+          <button type="button" class="btn btn--outline btn--xs" onclick="openOrderMaterialsQuickModal('${o.id_orden}')"><i class="fas fa-boxes-stacked" style="color:var(--text-accent);"></i> Materiales</button>
+          <button type="button" class="btn btn--outline btn--xs" onclick="openOrderPhotosModal('${o.id_orden}')"><i class="fas fa-photo-film" style="color:var(--bc-orchid);"></i> Ref/Fotos (${mediaCount})</button>
+          <button type="button" class="btn btn--outline btn--xs" onclick="openBitacoraModal('${o.id_orden}')"><i class="fas fa-comments"></i> Bitácora</button>
+          ${isManager(currentUser) ? `
+            <button type="button" class="btn btn--outline btn--xs" onclick="openReassignOrderModal('${o.id_orden}')"><i class="fas fa-people-arrows"></i></button>
+            ${o.saldo_pendiente > 0.01 ? `<button type="button" class="btn btn--success btn--xs" onclick="openOrderPaymentModal('${o.id_orden}')"><i class="fas fa-dollar-sign"></i> Cobrar (${fmtUsd(o.saldo_pendiente)})</button>` : ""}
+            <button type="button" class="btn btn--outline btn--xs" onclick="openWhatsAppOrderModal('${o.id_orden}')" title="Enviar WhatsApp"><i class="fab fa-whatsapp" style="color:#16a34a;"></i></button>
+            <button type="button" class="btn btn--outline btn--xs" onclick="openOrderModal('${o.id_orden}')" title="Editar"><i class="fas fa-pen"></i></button>
+          ` : `
+            <button type="button" class="btn btn--success btn--xs" onclick="moveOrderStageStep('${o.id_orden}', 1)"><i class="fas fa-forward"></i> Avanzar</button>
+          `}
+        ` : ""}
+        <button type="button" class="btn btn--outline btn--xs" onclick="openOrderDetailModal('${o.id_orden}')"><i class="fas fa-eye"></i> Detalle</button>
+      </div>
+    </article>
+  `;
+}
+
+function renderOrdersTable(orders) {
+  return `
+    <div class="card" style="padding:0; overflow:hidden;">
+      <div class="table-wrap" style="border:none;">
+        <table class="bc-table">
+          <thead>
+            <tr><th>#</th><th>Cliente &amp; Trabajo</th><th>Categoría</th><th>Responsable</th><th>Tomado / Entrega</th><th>Estado</th><th>Venta</th><th>Materiales</th><th>Saldo</th><th>Acciones</th></tr>
+          </thead>
+          <tbody>
+            ${orders.map((o) => {
+              const st = getStateMeta(o.estado);
+              const urg = getOrderUrgency(o);
+              return `
+                <tr>
+                  <td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td>
+                  <td><strong style="cursor:pointer;" onclick="openOrderDetailModal('${o.id_orden}')">${escapeHtml(o.titulo_trabajo)}</strong><div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(o.nombre_cliente)}${o.tematica ? ` · ${escapeHtml(o.tematica)}` : ""}</div></td>
+                  <td>${escapeHtml(o.categoria)}</td>
+                  <td>${escapeHtml(o.responsable_nombre || "—")}</td>
+                  <td class="mono" style="font-size:11.5px;">
+                    <div><strong>${formatShortDate(o.fecha_entrega)}</strong> · ${escapeHtml(o.hora_entrega || "")}</div>
+                    <div style="color:var(--text-muted);">Tom: ${formatShortDate(o.fecha_toma_pedido)}</div>
+                    ${urg.badgeHtml ? `<div style="margin-top:3px;">${urg.badgeHtml}</div>` : ""}
+                  </td>
+                  <td><span class="badge ${st.badge}">${escapeHtml(st.label)}</span></td>
+                  <td class="mono" style="font-weight:700;">${fmtUsd(o.precio_venta)}</td>
+                  <td class="mono" style="color:#d97706;">${fmtUsd(o.costo_materiales)}</td>
+                  <td class="mono" style="color:${o.saldo_pendiente > 0 ? "#dc2626" : "#10b981"}; font-weight:700;">${fmtUsd(o.saldo_pendiente)}</td>
+                  <td>
+                    <div style="display:flex; gap:5px;">
+                      <button type="button" class="btn btn--outline btn--xs" onclick="openOrderDetailModal('${o.id_orden}')"><i class="fas fa-eye"></i></button>
+                      <button type="button" class="btn btn--outline btn--xs" onclick="openOrderModal('${o.id_orden}')"><i class="fas fa-pen"></i></button>
+                      <button type="button" class="btn btn--outline btn--xs" onclick="openWhatsAppOrderModal('${o.id_orden}')"><i class="fab fa-whatsapp" style="color:#16a34a;"></i></button>
+                    </div>
+                  </td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+/* ============================================================================
+   8. NUEVA / EDITAR ORDEN: SELECTOR CLIENTE ALFABÉTICO, MULTI-ÍTEM, HORARIOS,
+      DESCUENTO AUTOMÁTICO DE MATERIALES, VIDEOS/LINKS Y PEGADO MÁGICO
+   ============================================================================ */
+function openOrderModal(orderId = null, prefillObj = null) {
+  const existing = orderId ? getOrderById(orderId) : null;
+  tempOrderItems = existing ? JSON.parse(JSON.stringify(existing.items || [])) : (prefillObj && prefillObj.items ? prefillObj.items : []);
+  tempOrderBom = existing ? JSON.parse(JSON.stringify(existing.materiales_usados || [])) : [];
+  tempOrderRefPhotos = existing ? [...(existing.fotos_referencia || [])] : [];
+  tempOrderVideosLinks = existing ? JSON.parse(JSON.stringify(existing.videos_enlaces || [])) : [];
+
+  const nextCode = existing ? existing.codigo_orden : formatOrderCode(db.config.correlativoOrden || 1);
+  const activeUsers = db.usuarios.filter((u) => u.activo !== false);
+  const defClient = existing ? existing.nombre_cliente : (prefillObj ? prefillObj.cliente || "" : "");
+  const defPhone = existing ? existing.telefono_cliente : (prefillObj ? prefillObj.telefono || "" : "");
+  const defTitle = existing ? existing.titulo_trabajo : (prefillObj ? prefillObj.titulo || "" : "");
+  const defTheme = existing ? (existing.tematica || "") : (prefillObj ? prefillObj.tematica || "" : "");
+  const defDelivDate = existing ? existing.fecha_entrega : (prefillObj && prefillObj.fecha_entrega ? prefillObj.fecha_entrega : getTodayISO());
+  const defDelivHour = existing ? (existing.hora_entrega || "Por acordar") : (prefillObj && prefillObj.hora_entrega ? prefillObj.hora_entrega : "Por acordar");
+  const defDesc = existing ? existing.descripcion : (prefillObj ? prefillObj.descripcion || "" : "");
+  const defPrice = existing ? existing.precio_venta : (tempOrderItems.reduce((s, it) => s + Number(it.subtotal || 0), 0));
+
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--lg">
+        <div class="modal-header">
+          <h3><i class="fas ${existing ? "fa-pen-to-square" : "fa-plus-circle"}"></i> ${existing ? `Editar Orden #${escapeHtml(existing.codigo_orden)}` : `Nueva Orden #${escapeHtml(nextCode)}`}</h3>
+          <button type="button" class="modal-close-btn" onclick="closeModal()">×</button>
+        </div>
+
+        <form id="order-form" class="modal-body" onsubmit="saveOrderFromModal(event, '${existing ? existing.id_orden : ""}', false)">
+          ${!existing ? `
+            <details class="mat-bom-box" style="padding:10px 14px;">
+              <summary style="cursor:pointer; font-weight:800; font-size:12.5px; color:var(--text-brand); list-style:none; display:flex; align-items:center; justify-content:space-between;">
+                <span><i class="fas fa-wand-magic-sparkles" style="color:var(--text-accent);"></i> ✨ Pegado Mágico (pega un mensaje de WhatsApp para auto-rellenar)</span>
+                <span style="font-size:11px; color:var(--text-muted);">Abrir</span>
+              </summary>
+              <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
+                <textarea id="magic-paste-input" class="form-textarea" style="min-height:60px; flex:1;" placeholder="Ej: Hola soy María 0414-5551234, quiero 1 display acrílico y 15 etiquetas temática floral para mañana a las 3:00 PM"></textarea>
+                <button type="button" class="btn btn--berry btn--sm" onclick="applyMagicPasteToOrderModal()" style="align-self:flex-end;"><i class="fas fa-bolt"></i> Extraer Datos</button>
+              </div>
+            </details>
+          ` : ""}
+
+          <!-- CLIENTE (SELECTOR DESPLEGABLE ALFABÉTICO REAL) + TELÉFONO +58 -->
+          <div class="form-grid">
+            <div class="form-field">
+              <label>Cliente * (Lista alfabética o escribe uno nuevo)</label>
+              <div class="client-picker-wrap">
+                <input id="ord-cliente" class="form-input" autocomplete="off" required placeholder="Toca para ver clientes A-Z o escribir..." value="${escapeHtml(defClient)}" onfocus="renderClientPickerDropdown(this.value)" oninput="renderClientPickerDropdown(this.value)" />
+                <div id="client-picker-dd" class="client-picker-dropdown hidden"></div>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label>Teléfono / WhatsApp (Código país + número)</label>
+              <div class="inline-add-field">
+                <select id="ord-phone-cc" class="form-select" style="width:128px; flex:none;">
+                  ${COUNTRY_CODES.map((c) => `<option value="${c.code}" ${c.code === (db.config.codigoPaisDefault || "58") ? "selected" : ""}>${c.label}</option>`).join("")}
+                </select>
+                <input id="ord-telefono" class="form-input" placeholder="Ej: 0414-5551234" value="${escapeHtml(defPhone)}" />
+              </div>
+            </div>
+
+            <!-- CATEGORÍA Y TEMÁTICA DESPLEGABLES CON BOTÓN + RÁPIDO -->
+            <div class="form-field">
+              <label>Categoría Principal</label>
+              <div class="inline-add-field">
+                <select id="ord-categoria" class="form-select">
+                  ${getWorkCategories().map((c) => `<option value="${escapeHtml(c)}" ${(existing && existing.categoria === c) ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
+                </select>
+                <button type="button" class="btn btn--outline btn--sm" onclick="quickAddInlineConfigItem('categorias_trabajo', 'ord-categoria', 'Nueva categoría')" title="Agregar categoría">+</button>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label>Temática / Estilo</label>
+              <div class="inline-add-field">
+                <select id="ord-tematica" class="form-select">
+                  <option value="">— Sin temática específica —</option>
+                  ${getWorkThemes().map((t) => `<option value="${escapeHtml(t)}" ${defTheme === t ? "selected" : ""}>${escapeHtml(t)}</option>`).join("")}
+                </select>
+                <button type="button" class="btn btn--outline btn--sm" onclick="quickAddInlineConfigItem('tematicas', 'ord-tematica', 'Nueva temática')" title="Agregar temática">+</button>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label>Asignado a (Bandeja)</label>
+              <select id="ord-responsable" class="form-select">
+                ${activeUsers.map((u) => `<option value="${u.id_usuario}" ${(existing ? existing.responsable_id : currentUser.id_usuario) === u.id_usuario ? "selected" : ""}>${escapeHtml(u.nombre)} (${escapeHtml(u.rol_label || u.rol)})</option>`).join("")}
+              </select>
+            </div>
+
+            <div class="form-field">
+              <label>Estado de la Orden</label>
+              <select id="ord-estado" class="form-select">
+                ${ORDER_STATES.filter((s) => s.key !== "anulado").map((s) => `<option value="${s.key}" ${(existing ? existing.estado : "cotizacion") === s.key ? "selected" : ""}>${escapeHtml(s.label)}</option>`).join("")}
+              </select>
+            </div>
+
+            <!-- FECHAS Y BLOQUE HORARIO DE ENTREGA -->
+            <div class="form-field">
+              <label>Fecha en que se tomó el pedido</label>
+              <input id="ord-toma-fecha" type="date" class="form-input mono" value="${escapeHtml(existing ? String(existing.fecha_toma_pedido || existing.fecha_ingreso).slice(0, 10) : getTodayISO())}" />
+            </div>
+
+            <div class="form-field">
+              <label>Fecha de Entrega</label>
+              <input id="ord-entrega" type="date" class="form-input mono" value="${escapeHtml(defDelivDate)}" />
+            </div>
+
+            <div class="form-field">
+              <label>Hora / Bloque de Entrega</label>
+              <select id="ord-hora-entrega" class="form-select">
+                ${DELIVERY_TIME_BLOCKS.map((h) => `<option value="${escapeHtml(h)}" ${defDelivHour === h ? "selected" : ""}>${escapeHtml(h)}</option>`).join("")}
+              </select>
+            </div>
+
+            <div class="form-field">
+              <label>Prioridad</label>
+              <select id="ord-prioridad" class="form-select">
+                <option value="normal" ${(!existing || existing.prioridad !== "alta") ? "selected" : ""}>Normal</option>
+                <option value="alta" ${(existing && existing.prioridad === "alta") ? "selected" : ""}>🔥 Alta / Urgente</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- MULTI-ÍTEM: TRABAJOS DEL PEDIDO (POR CANTIDAD VS UNIFICADO) -->
+          <div class="mat-bom-box">
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+              <div>
+                <strong style="font-size:13.5px; color:var(--text-brand);"><i class="fas fa-tags"></i> Trabajos Incluidos en esta Orden (1 o varios)</strong>
+                <div style="font-size:11.5px; color:var(--text-muted);">Ej: 1 Display (Unificado) + 15 Trípticos (Por Cantidad). Agregar del catálogo precarga materiales base.</div>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <select id="ord-add-catalog-select" class="form-select" style="width:auto; padding:6px 10px; font-size:12px;" onchange="addCatalogWorkToOrderModal(this.value); this.value='';">
+                  <option value="">+ Agregar del Catálogo...</option>
+                  ${db.plantillas_productos.filter((p) => p.activo !== false).map((p) => `<option value="${p.id_plantilla}">${escapeHtml(p.nombre)} · ${p.por_cantidad ? `Por ${p.unidad_etiqueta || "und"}` : "Unificado"} (${fmtUsd(p.precio_sugerido)})</option>`).join("")}
+                </select>
+                <button type="button" class="btn btn--plum btn--xs" onclick="addFreeWorkItemToOrderModal()"><i class="fas fa-plus"></i> Trabajo Libre</button>
+              </div>
+            </div>
+            <div id="ord-items-rows"></div>
+            <div class="form-field" style="margin-top:4px;">
+              <label>Título / Resumen de la Orden *</label>
+              <input id="ord-titulo" class="form-input" required placeholder="Se genera automático con tus trabajos o escríbelo libremente" value="${escapeHtml(defTitle)}" />
+            </div>
+          </div>
+
+          <!-- PRECIO DE VENTA + ABONO INICIAL (SIN OTROS COSTOS NI TIEMPO ESTIMADO) -->
+          <div class="form-grid">
+            <div class="form-field">
+              <label>Precio de Venta Total ($ USD)</label>
+              <input id="ord-precio" type="number" min="0" step="0.01" class="form-input mono" value="${round2(defPrice)}" oninput="updateOrderModalMarginPreview()" />
+            </div>
+            ${!existing ? `
+              <div class="form-field">
+                <label>¿Abonó el cliente? Monto Abonado ($ USD)</label>
+                <div class="inline-add-field">
+                  <input id="ord-abono-inicial" type="number" min="0" step="0.01" class="form-input mono" value="0" style="width:115px; flex:none;" />
+                  <select id="ord-abono-cuenta" class="form-select">
+                    ${getBankAccounts().map((a) => `<option value="${a.id}">${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}
+                  </select>
+                </div>
+              </div>
+            ` : `<div></div>`}
+            <div class="form-field form-field--full">
+              <label>Descripción / Detalles del Arte / Medidas</label>
+              <textarea id="ord-descripcion" class="form-textarea" placeholder="Colores, nombres exactos, medidas en cm, acabados...">${escapeHtml(defDesc)}</textarea>
+            </div>
+          </div>
+
+          <!-- MATERIALES (DESCUENTO AUTOMÁTICO AL GUARDAR) -->
+          <div class="mat-bom-box">
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+              <div>
+                <strong style="font-size:13.5px; color:var(--text-brand);"><i class="fas fa-boxes-stacked"></i> Materiales del Trabajo (Descuento Automático en Inventario)</strong>
+                <div style="font-size:11.5px; color:var(--text-muted);">Todo material agregado aquí se descuenta automáticamente del stock al guardar.</div>
+              </div>
+              <button type="button" class="btn btn--plum btn--xs" onclick="addBomRowToOrderModal()"><i class="fas fa-plus"></i> Agregar Material</button>
+            </div>
+            <div id="ord-bom-rows"></div>
+            <div id="ord-margin-preview" class="mono" style="text-align:right; font-size:13px; font-weight:800; padding-top:6px; border-top:1px dashed var(--border-color);"></div>
+          </div>
+
+          <!-- FOTOS + VIDEOS + ENLACES (TIKTOK / IG / DRIVE) -->
+          <div class="mat-bom-box">
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+              <strong style="font-size:13px; color:var(--text-brand);"><i class="fas fa-photo-film"></i> Referencias: Fotos, Videos y Enlaces (TikTok / IG / Drive)</strong>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <label class="btn btn--outline btn--xs" style="cursor:pointer;">
+                  <i class="fas fa-image"></i> Foto
+                  <input type="file" accept="image/*" multiple style="display:none;" onchange="handleTempOrderMediaUpload(this, 'image')" />
+                </label>
+                <label class="btn btn--outline btn--xs" style="cursor:pointer;">
+                  <i class="fas fa-video"></i> Video
+                  <input type="file" accept="video/*" style="display:none;" onchange="handleTempOrderMediaUpload(this, 'video')" />
+                </label>
+                <button type="button" class="btn btn--outline btn--xs" onclick="addReferenceLinkPrompt()"><i class="fas fa-link"></i> Enlace TikTok/IG</button>
+              </div>
+            </div>
+            <div id="ord-ref-media-list" class="order-thumbs-strip"></div>
+          </div>
+        </form>
+
+        <div class="modal-footer" style="justify-content:space-between;">
+          <button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            ${!existing ? `<button type="button" class="btn btn--plum" onclick="saveOrderFromModal(null, '', true)"><i class="fas fa-bolt"></i> Guardar y Pasar a Producción</button>` : ""}
+            <button type="submit" form="order-form" class="btn btn--berry"><i class="fas fa-save"></i> Guardar Orden</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `);
+
+  renderOrderModalItemsRows();
+  renderOrderModalBomRows();
+  renderTempOrderMediaPreview();
+  updateOrderModalMarginPreview();
+}
+
+function renderClientPickerDropdown(filterText = "") {
+  const dd = document.getElementById("client-picker-dd");
+  if (!dd) return;
+  const q = normalizeText(filterText);
+  const sorted = (db.clientes || [])
+    .slice()
+    .sort((a, b) => String(a.nombre || "").localeCompare(String(b.nombre || ""), "es"))
+    .filter((c) => !q || normalizeText(`${c.nombre} ${c.telefono}`).includes(q));
+
+  let html = sorted.map((c) => `
+    <div class="client-picker-item" onclick="selectClientFromDropdown('${c.id_cliente}')">
+      <div><strong>${escapeHtml(c.nombre)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(c.direccion || "")}</div></div>
+      <span class="mono" style="font-size:11.5px; color:var(--text-brand);">${escapeHtml(c.telefono || "")}</span>
+    </div>
+  `).join("");
+
+  if (filterText.trim() && !sorted.some((c) => normalizeText(c.nombre) === q)) {
+    html += `
+      <div class="client-picker-item" style="background:var(--bc-lilac-bg); font-weight:700; color:var(--text-accent);" onclick="document.getElementById('client-picker-dd').classList.add('hidden');">
+        <span><i class="fas fa-user-plus"></i> Usar nuevo cliente: "${escapeHtml(filterText.trim())}"</span>
+      </div>
+    `;
+  }
+  if (!html) html = `<div style="padding:12px; font-size:12px; color:var(--text-muted); text-align:center;">Sin clientes guardados todavía. Escribe el nombre para crearlo.</div>`;
+
+  dd.innerHTML = html;
+  dd.classList.remove("hidden");
+}
+
+function selectClientFromDropdown(cid) {
+  const c = (db.clientes || []).find((x) => x.id_cliente === cid);
+  if (!c) return;
+  const nameEl = document.getElementById("ord-cliente");
+  const telEl = document.getElementById("ord-telefono");
+  if (nameEl) nameEl.value = c.nombre;
+  if (telEl) telEl.value = c.telefono || "";
+  document.getElementById("client-picker-dd")?.classList.add("hidden");
+}
+
+function quickAddInlineConfigItem(configKey, selectId, labelTitle) {
+  Swal.fire({
+    title: labelTitle,
+    input: "text",
+    inputPlaceholder: "Escribe el nombre...",
+    showCancelButton: true,
+    confirmButtonText: "Agregar",
+    confirmButtonColor: "#92365e",
+    cancelButtonText: "Cancelar"
+  }).then((res) => {
+    if (!res.isConfirmed || !res.value || !res.value.trim()) return;
+    const val = res.value.trim();
+    if (!Array.isArray(db.config[configKey])) db.config[configKey] = [];
+    if (!db.config[configKey].some((x) => normalizeText(x) === normalizeText(val))) {
+      db.config[configKey].push(val);
+      saveDatabase(true, `Agregar ${val}`);
+    }
+    const sel = document.getElementById(selectId);
+    if (sel) {
+      const opt = document.createElement("option");
+      opt.value = val; opt.textContent = val; opt.selected = true;
+      sel.appendChild(opt);
+    }
+    showToast(`Agregado: "${val}"`, "ok");
+  });
+}
+
+function addCatalogWorkToOrderModal(tplId) {
+  if (!tplId) return;
+  const tpl = db.plantillas_productos.find((p) => p.id_plantilla === tplId);
+  if (!tpl) return;
+  tempOrderItems.push({
+    id: "IT-" + Date.now(),
+    plantilla_id: tpl.id_plantilla,
+    nombre: tpl.nombre,
+    por_cantidad: Boolean(tpl.por_cantidad),
+    unidad_etiqueta: tpl.unidad_etiqueta || "und",
+    cantidad: 1,
+    precio_unit: Number(tpl.precio_sugerido) || 0,
+    subtotal: Number(tpl.precio_sugerido) || 0
+  });
+  // Precargar sus materiales base al BOM
+  (tpl.materiales_base || []).forEach((b) => {
+    const mat = getMaterialById(b.material_id);
+    if (!mat) return;
+    const ex = tempOrderBom.find((r) => r.material_id === mat.id_material);
+    if (ex) {
+      ex.cantidad = round2((Number(ex.cantidad) || 0) + (Number(b.cantidad) || 1));
+    } else {
+      tempOrderBom.push({
+        material_id: mat.id_material, nombre: mat.nombre, unidad: mat.unidad,
+        cantidad: Number(b.cantidad) || 1, merma: 0, costo_unitario: Number(mat.costo_unitario) || 0,
+        subtotal: round2((Number(b.cantidad) || 1) * (Number(mat.costo_unitario) || 0)), descontado_qty: 0
+      });
+    }
+  });
+  syncOrderTitleAndPriceFromItems();
+  renderOrderModalItemsRows();
+  renderOrderModalBomRows();
+  updateOrderModalMarginPreview();
+}
+
+function addFreeWorkItemToOrderModal() {
+  tempOrderItems.push({
+    id: "IT-" + Date.now(),
+    nombre: "",
+    por_cantidad: false,
+    unidad_etiqueta: "und",
+    cantidad: 1,
+    precio_unit: 0,
+    subtotal: 0
+  });
+  renderOrderModalItemsRows();
+}
+
+function renderOrderModalItemsRows() {
+  const box = document.getElementById("ord-items-rows");
+  if (!box) return;
+  if (!tempOrderItems.length) {
+    box.innerHTML = `<div style="font-size:12px; color:var(--text-muted); text-align:center; padding:6px;">Elige uno o varios trabajos del Catálogo arriba o pulsa "+ Trabajo Libre".</div>`;
+    return;
+  }
+  box.innerHTML = tempOrderItems.map((it, i) => `
+    <div class="order-item-row" style="margin-top:6px;">
+      <div>
+        <input class="form-input" style="padding:6px 8px; font-size:12.5px;" placeholder="Nombre del trabajo..." value="${escapeHtml(it.nombre)}" oninput="tempOrderItems[${i}].nombre=this.value; syncOrderTitleAndPriceFromItems(false);" />
+        <label style="font-size:10.5px; color:var(--text-muted); display:inline-flex; align-items:center; gap:5px; margin-top:3px; cursor:pointer;">
+          <input type="checkbox" ${it.por_cantidad ? "checked" : ""} onchange="tempOrderItems[${i}].por_cantidad=this.checked; if(!this.checked) tempOrderItems[${i}].cantidad=1; syncOrderTitleAndPriceFromItems(); renderOrderModalItemsRows();" />
+          Por cantidad (${it.por_cantidad ? "Cant. × Precio Unit." : "Trabajo unificado"})
+        </label>
+      </div>
+      <input type="number" min="1" step="1" class="form-input mono" style="padding:6px 8px; font-size:12.5px;" ${!it.por_cantidad ? "disabled" : ""} value="${it.por_cantidad ? it.cantidad : 1}" oninput="tempOrderItems[${i}].cantidad=Math.max(1,Number(this.value)||1); syncOrderTitleAndPriceFromItems(); renderOrderModalItemsRows();" title="Cantidad" />
+      <input type="number" min="0" step="0.01" class="form-input mono" style="padding:6px 8px; font-size:12.5px;" value="${it.precio_unit}" oninput="tempOrderItems[${i}].precio_unit=Number(this.value)||0; syncOrderTitleAndPriceFromItems(); updateOrderModalMarginPreview();" title="Precio $" />
+      <div class="mono item-sub-hide-sm" style="font-weight:800; font-size:12.5px; color:var(--text-brand); text-align:right;">${fmtUsd((it.por_cantidad ? it.cantidad : 1) * (Number(it.precio_unit) || 0))}</div>
+      <button type="button" class="btn btn--danger btn--xs" style="padding:6px;" onclick="tempOrderItems.splice(${i},1); syncOrderTitleAndPriceFromItems(); renderOrderModalItemsRows();"><i class="fas fa-trash"></i></button>
+    </div>
+  `).join("");
+}
+
+function syncOrderTitleAndPriceFromItems(updatePrice = true) {
+  let total = 0;
+  const labels = [];
+  tempOrderItems.forEach((it) => {
+    const qty = it.por_cantidad ? Math.max(1, Number(it.cantidad) || 1) : 1;
+    it.subtotal = round2(qty * (Number(it.precio_unit) || 0));
+    total += it.subtotal;
+    if (it.nombre && it.nombre.trim()) {
+      labels.push(it.por_cantidad && qty > 1 ? `${qty}× ${it.nombre.trim()}` : it.nombre.trim());
+    }
+  });
+  if (updatePrice) {
+    const pEl = document.getElementById("ord-precio");
+    if (pEl && tempOrderItems.length > 0) pEl.value = round2(total);
+  }
+  const tEl = document.getElementById("ord-titulo");
+  if (tEl && labels.length > 0) tEl.value = labels.join(" + ");
+  updateOrderModalMarginPreview();
+}
+
+function renderOrderModalBomRows() {
+  const box = document.getElementById("ord-bom-rows");
+  if (!box) return;
+  if (!tempOrderBom.length) {
+    box.innerHTML = `<div style="font-size:12px; color:var(--text-muted); text-align:center; padding:6px;">Sin materiales agregados todavía.</div>`;
+    return;
+  }
+  const activeMats = db.materiales.filter((m) => m.activo !== false);
+  box.innerHTML = tempOrderBom.map((row, idx) => {
+    const sub = round2(((Number(row.cantidad) || 0) + (Number(row.merma) || 0)) * (Number(row.costo_unitario) || 0));
+    return `
+      <div class="mat-bom-row">
+        <select class="form-select" style="padding:6px 8px; font-size:12.5px;" onchange="updateTempBomItem(${idx}, 'material_id', this.value)">
+          ${activeMats.map((m) => `<option value="${m.id_material}" ${m.id_material === row.material_id ? "selected" : ""}>${escapeHtml(m.nombre)} (${m.stock_actual} ${m.unidad} · ${fmtUsd(m.costo_unitario)})</option>`).join("")}
+        </select>
+        <input type="number" min="0" step="0.05" class="form-input mono" style="padding:6px 8px; font-size:12.5px;" value="${row.cantidad}" oninput="updateTempBomItem(${idx}, 'cantidad', this.value)" title="Cantidad" />
+        <input type="number" min="0" step="0.05" class="form-input mono" style="padding:6px 8px; font-size:12.5px;" value="${row.merma || 0}" oninput="updateTempBomItem(${idx}, 'merma', this.value)" title="Merma" />
+        <div class="mono bom-subtotal-hide-sm" style="font-weight:800; font-size:12.5px; color:var(--text-brand); text-align:right;">${fmtUsd(sub)}</div>
+        <button type="button" class="btn btn--danger btn--xs" style="padding:6px;" onclick="removeTempBomItem(${idx})"><i class="fas fa-trash"></i></button>
+      </div>
+    `;
+  }).join("");
+}
+
+function addBomRowToOrderModal() {
+  const firstMat = db.materiales.find((m) => m.activo !== false);
+  if (!firstMat) { showToast("Agrega materiales primero en Inventario.", "warn"); return; }
+  tempOrderBom.push({
+    material_id: firstMat.id_material, nombre: firstMat.nombre, unidad: firstMat.unidad,
+    cantidad: 1, merma: 0, costo_unitario: Number(firstMat.costo_unitario) || 0,
+    subtotal: Number(firstMat.costo_unitario) || 0, descontado_qty: 0
+  });
+  renderOrderModalBomRows();
+  updateOrderModalMarginPreview();
+}
+
+function updateTempBomItem(idx, field, val) {
+  const row = tempOrderBom[idx];
+  if (!row) return;
+  if (field === "material_id") {
+    const m = getMaterialById(val);
+    if (m) { row.material_id = m.id_material; row.nombre = m.nombre; row.unidad = m.unidad; row.costo_unitario = Number(m.costo_unitario) || 0; }
+    renderOrderModalBomRows();
+  } else {
+    row[field] = Math.max(0, Number(val) || 0);
+  }
+  row.subtotal = round2(((Number(row.cantidad) || 0) + (Number(row.merma) || 0)) * (Number(row.costo_unitario) || 0));
+  updateOrderModalMarginPreview();
+}
+
+function removeTempBomItem(idx) {
+  tempOrderBom.splice(idx, 1);
+  renderOrderModalBomRows();
+  updateOrderModalMarginPreview();
+}
+
+function updateOrderModalMarginPreview() {
+  const el = document.getElementById("ord-margin-preview");
+  if (!el) return;
+  const precio = Number(document.getElementById("ord-precio")?.value || 0);
+  const costoMat = round2(tempOrderBom.reduce((s, r) => s + (((Number(r.cantidad) || 0) + (Number(r.merma) || 0)) * (Number(r.costo_unitario) || 0)), 0));
+  const util = round2(precio - costoMat);
+  const pct = precio > 0 ? Math.round((util / precio) * 100) : 0;
+  el.innerHTML = `Materiales: <span style="color:#d97706;">${fmtUsd(costoMat)}</span> · Utilidad: <span style="color:${util >= 0 ? "#10b981" : "#dc2626"};">${fmtUsd(util)} (${pct}%)</span>`;
+}
+
+async function handleTempOrderMediaUpload(input, type) {
+  const files = Array.from(input.files || []);
+  if (!files.length) return;
+  showToast(`Cargando ${type === "video" ? "video" : "foto(s)"}...`, "ok");
+  for (const f of files) {
+    try {
+      if (type === "video") {
+        const b64 = await readVideoFileAsDataUrl(f);
+        const ext = (f.name.split(".").pop() || "mp4").toLowerCase();
+        const up = await uploadMediaSmart(b64, "referencia", "vid", ext);
+        tempOrderVideosLinks.push({ tipo: "video", url: up.url, titulo: f.name });
+      } else {
+        const b64 = await compressImageFile(f);
+        const up = await uploadMediaSmart(b64, "referencia", "ref", "jpg");
+        tempOrderRefPhotos.push(up.url);
+      }
+    } catch (err) {
+      showToast(err.message || "Error cargando archivo.", "error");
+    }
+  }
+  input.value = "";
+  renderTempOrderMediaPreview();
+}
+
+function addReferenceLinkPrompt() {
+  Swal.fire({
+    title: "Agregar Enlace de Referencia",
+    input: "url",
+    inputLabel: "Pega enlace de TikTok, Instagram Reel, Pinterest o Drive",
+    inputPlaceholder: "https://www.tiktok.com/@...",
+    showCancelButton: true,
+    confirmButtonText: "Agregar",
+    confirmButtonColor: "#92365e",
+    cancelButtonText: "Cancelar"
+  }).then((res) => {
+    if (!res.isConfirmed || !res.value) return;
+    const url = res.value.trim();
+    const host = url.includes("tiktok") ? "TikTok" : url.includes("instagram") ? "Instagram" : url.includes("pinterest") ? "Pinterest" : "Enlace Ref.";
+    tempOrderVideosLinks.push({ tipo: "link", url, titulo: host });
+    renderTempOrderMediaPreview();
+  });
+}
+
+function renderTempOrderMediaPreview() {
+  const box = document.getElementById("ord-ref-media-list");
+  if (!box) return;
+  if (!tempOrderRefPhotos.length && !tempOrderVideosLinks.length) {
+    box.innerHTML = `<span style="font-size:12px; color:var(--text-muted);">Sin fotos, videos ni enlaces de referencia adjuntos.</span>`;
+    return;
+  }
+  const photosHtml = tempOrderRefPhotos.map((u, i) => `
+    <div style="position:relative;">
+      <img src="${escapeHtml(getCleanDriveImageUrl(u))}" class="order-thumb-mini" style="width:62px; height:62px;" onclick="openLightbox('${escapeHtml(getCleanDriveImageUrl(u))}', 'Referencia')" />
+      <button type="button" onclick="tempOrderRefPhotos.splice(${i},1); renderTempOrderMediaPreview();" style="position:absolute; top:-6px; right:-6px; width:20px; height:20px; border-radius:50%; border:none; background:#dc2626; color:#fff; cursor:pointer;">×</button>
+    </div>
+  `).join("");
+
+  const vidHtml = tempOrderVideosLinks.map((v, i) => `
+    <div style="display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border-radius:10px; background:var(--bg-card); border:1px solid var(--border-color); font-size:12px;">
+      <i class="fas ${v.tipo === "video" ? "fa-video" : "fa-link"}" style="color:var(--text-accent);"></i>
+      <a href="${escapeHtml(v.url)}" target="_blank" style="color:var(--text-brand); font-weight:700; text-decoration:none;">${escapeHtml(v.titulo || "Referencia")}</a>
+      <button type="button" onclick="tempOrderVideosLinks.splice(${i},1); renderTempOrderMediaPreview();" style="border:none; background:none; color:#dc2626; font-weight:800; cursor:pointer;">×</button>
+    </div>
+  `).join("");
+  box.innerHTML = photosHtml + vidHtml;
+}
+
+/**
+ * Descuento automático inteligente por delta:
+ * - Si se agregó un material o aumentó su cantidad -> descuenta la diferencia del stock.
+ * - Si se eliminó un material o disminuyó su cantidad al editar -> devuelve la diferencia al stock.
+ */
+function syncOrderStockAutomatically(order, prevBom = []) {
+  const prevMap = {};
+  (prevBom || []).forEach((m) => {
+    const qty = round2(m.descontado_qty !== undefined ? m.descontado_qty : ((Number(m.cantidad) || 0) + (Number(m.merma) || 0)));
+    prevMap[m.material_id] = round2((prevMap[m.material_id] || 0) + qty);
+  });
+
+  const nextMap = {};
+  (order.materiales_usados || []).forEach((m) => {
+    const qty = round2((Number(m.cantidad) || 0) + (Number(m.merma) || 0));
+    nextMap[m.material_id] = round2((nextMap[m.material_id] || 0) + qty);
+    m.descontado_qty = qty;
+  });
+
+  const allMatIds = new Set([...Object.keys(prevMap), ...Object.keys(nextMap)]);
+  allMatIds.forEach((mid) => {
+    const delta = round2((nextMap[mid] || 0) - (prevMap[mid] || 0));
+    if (Math.abs(delta) < 0.001) return;
+    const mat = getMaterialById(mid);
+    if (!mat) return;
+    mat.stock_actual = Math.max(0, round2((Number(mat.stock_actual) || 0) - delta));
+    mat.ultima_actualizacion = getTodayISO();
+    db.movimientos_materiales.unshift({
+      id_mov_mat: "MM-" + Date.now() + "-" + Math.random().toString(36).slice(2, 5).toUpperCase(),
+      fecha_hora: getLocalDateTimeISO(),
+      material_id: mat.id_material,
+      material_nombre: mat.nombre,
+      tipo: delta > 0 ? "consumo_orden" : "devolucion_orden",
+      cantidad: -delta,
+      unidad: mat.unidad,
+      costo_unitario: Number(mat.costo_unitario) || 0,
+      costo_total: round2(Math.abs(delta) * (Number(mat.costo_unitario) || 0)),
+      orden_id: order.id_orden,
+      codigo_orden: order.codigo_orden,
+      motivo: delta > 0 ? `Consumo automático Orden #${order.codigo_orden}` : `Devolución por ajuste Orden #${order.codigo_orden}`,
+      usuario_nombre: currentUser ? currentUser.nombre : "Sistema",
+      stock_resultante: mat.stock_actual
+    });
+  });
+}
+
+function saveOrderFromModal(e, existingId, forceProduction = false) {
+  if (e) e.preventDefault();
+  const clienteNombre = (document.getElementById("ord-cliente")?.value || "").trim();
+  if (!clienteNombre) { showToast("Ingresa el nombre del cliente.", "warn"); return; }
+  const cc = document.getElementById("ord-phone-cc")?.value || "58";
+  const rawTel = (document.getElementById("ord-telefono")?.value || "").trim();
+  const telefono = rawTel ? formatDisplayPhone(normalizePhoneWithCode(rawTel, cc)) : "";
+  const titulo = (document.getElementById("ord-titulo")?.value || "").trim() || (tempOrderItems.map((i) => i.nombre).filter(Boolean).join(" + ")) || "Pedido Personalizado";
+  const categoria = document.getElementById("ord-categoria").value;
+  const tematica = document.getElementById("ord-tematica")?.value || "";
+  const respId = document.getElementById("ord-responsable").value;
+  const respUser = getUserById(respId);
+  const estado = forceProduction ? "produccion" : document.getElementById("ord-estado").value;
+  const fechaToma = document.getElementById("ord-toma-fecha")?.value || getTodayISO();
+  const fechaEntrega = document.getElementById("ord-entrega")?.value || getTodayISO();
+  const horaEntrega = document.getElementById("ord-hora-entrega")?.value || "Por acordar";
+  const prioridad = document.getElementById("ord-prioridad").value;
+  const precio = round2(document.getElementById("ord-precio").value);
+  const descripcion = (document.getElementById("ord-descripcion")?.value || "").trim();
+  const abonoInicial = existingId ? 0 : round2(document.getElementById("ord-abono-inicial")?.value || 0);
+
+  let cli = db.clientes.find((c) => normalizeText(c.nombre) === normalizeText(clienteNombre));
+  if (!cli) {
+    cli = { id_cliente: "CLI-" + Date.now(), nombre: clienteNombre, telefono, direccion: "", fecha_registro: getTodayISO() };
+    db.clientes.push(cli);
+  } else if (telefono && !cli.telefono) {
+    cli.telefono = telefono;
+  }
+
+  let order = existingId ? getOrderById(existingId) : null;
+  const prevBom = order ? JSON.parse(JSON.stringify(order.materiales_usados || [])) : [];
+
+  if (order) {
+    Object.assign(order, {
+      cliente_id: cli.id_cliente, nombre_cliente: clienteNombre, telefono_cliente: telefono,
+      titulo_trabajo: titulo, categoria, tematica, responsable_id: respId,
+      responsable_nombre: respUser ? respUser.nombre : "", estado,
+      fecha_toma_pedido: fechaToma, fecha_entrega: fechaEntrega, hora_entrega: horaEntrega,
+      prioridad, precio_venta: precio, descripcion,
+      items: JSON.parse(JSON.stringify(tempOrderItems)),
+      materiales_usados: JSON.parse(JSON.stringify(tempOrderBom)),
+      fotos_referencia: [...tempOrderRefPhotos],
+      videos_enlaces: JSON.parse(JSON.stringify(tempOrderVideosLinks)),
+      ultima_actualizacion: getLocalDateTimeISO()
+    });
+  } else {
+    const num = Math.max(1, parseInt(String(db.config.correlativoOrden || 1), 10) || 1);
+    db.config.correlativoOrden = num + 1;
+    order = {
+      id_orden: "ORD-" + Date.now(),
+      codigo_orden: formatOrderCode(num),
+      cliente_id: cli.id_cliente, nombre_cliente: clienteNombre, telefono_cliente: telefono,
+      titulo_trabajo: titulo, categoria, tematica, descripcion,
+      items: JSON.parse(JSON.stringify(tempOrderItems)),
+      fecha_ingreso: fechaToma, fecha_toma_pedido: fechaToma, fecha_entrega: fechaEntrega, hora_entrega: horaEntrega,
+      prioridad, estado, responsable_id: respId, responsable_nombre: respUser ? respUser.nombre : "",
+      precio_venta: precio, monto_abonado: abonoInicial, saldo_pendiente: Math.max(0, round2(precio - abonoInicial)),
+      costo_materiales: 0, utilidad_estimada: 0, tiempo_real_min: 0, tiempo_real_seg: 0, inicio_activo_ts: null,
+      materiales_usados: JSON.parse(JSON.stringify(tempOrderBom)),
+      fotos_referencia: [...tempOrderRefPhotos],
+      videos_enlaces: JSON.parse(JSON.stringify(tempOrderVideosLinks)),
+      fotos_finales: [], comprobantes: [], tiempo_sesiones: [], notas: "", ultima_actualizacion: getLocalDateTimeISO()
+    };
+    db.ordenes.unshift(order);
+
+    if (abonoInicial > 0) {
+      const accId = document.getElementById("ord-abono-cuenta")?.value;
+      const acc = getBankAccounts().find((a) => a.id === accId) || getBankAccounts()[0];
+      db.finanzas.unshift({
+        id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "ingreso",
+        categoria: "Abono de Pedido", concepto: `Abono inicial Orden #${order.codigo_orden} — ${clienteNombre}`,
+        orden_id: order.id_orden, codigo_orden: order.codigo_orden,
+        monto_usd: abonoInicial, monto_bs: acc.moneda === "VES" ? round2(abonoInicial * (Number(db.config.tasaBcv) || 0)) : 0,
+        tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd",
+        cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: "Abono al crear orden", comprobante_foto: "", registrado_por: currentUser.nombre
+      });
+    }
+    addBitacoraSystemEntry(order, "creacion", `Orden #${order.codigo_orden} creada (${getStateMeta(estado).label}) y asignada a ${order.responsable_nombre}.`);
+  }
+
+  syncOrderStockAutomatically(order, prevBom);
+  recalcOrderFinancials(order);
+  saveDatabase(true, existingId ? `Edición #${order.codigo_orden}` : `Nueva orden #${order.codigo_orden}`);
+  closeModal();
+  renderApp();
+  showToast(existingId ? `Orden #${order.codigo_orden} actualizada.` : `Orden #${order.codigo_orden} creada con éxito.`, "ok");
+}
+
+/* --- PEGADO MÁGICO & BAUHAUS-BOT (VOZ Y TEXTO) --- */
+function parseOrderTextSmart(rawText) {
+  const txt = String(rawText || "").trim();
+  const out = { cliente: "", telefono: "", titulo: "", tematica: "", fecha_entrega: getTodayISO(), hora_entrega: "Por acordar", descripcion: txt, precio: 0, abono: 0, items: [] };
+
+  // Teléfono
+  const phoneMatch = txt.match(/(?:\+?\d{2,3}[\s-]?)?0?4\d{2}[\s-]?\d{7}/);
+  if (phoneMatch) out.telefono = phoneMatch[0].trim();
+
+  // Cliente ("para María", "soy Carlos", "cliente Ana")
+  const cliMatch = txt.match(/(?:pedido\s+para|cliente|soy|de\s+parte\s+de)\s+([A-ZÁÉÍÓÚÑa-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑa-záéíóúñ]+)?)/i);
+  if (cliMatch) out.cliente = cliMatch[1].replace(/\b(y|con|para|de|el|la)\b.*$/i, "").trim();
+
+  // Abono y Precio ("abona 15$", "adelanto $15", "$35", "35$", "35 usd")
+  const abonoMatch = txt.match(/(?:abona(?:do)?|abono|adelanto|pago\s+inicial)\s*(?:de)?\s*\$?\s*(\d+(?:[.,]\d+)?)\s*(?:\$|usd|dolares)?/i);
+  if (abonoMatch) out.abono = round2(String(abonoMatch[1]).replace(",", "."));
+
+  const cleanedForPrice = abonoMatch ? txt.replace(abonoMatch[0], " ") : txt;
+  const priceMatch = cleanedForPrice.match(/(?:\$\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*(?:\$|usd|dolares))/i);
+  if (priceMatch) out.precio = round2(String(priceMatch[1] || priceMatch[2]).replace(",", "."));
+
+  // Fecha ("mañana", "hoy", dd/mm)
+  const low = normalizeText(txt);
+  if (low.includes("manana")) {
+    out.fecha_entrega = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  } else if (low.includes("pasado")) {
+    out.fecha_entrega = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
+  }
+
+  // Bloque horario ("3 pm", "10 am", "en la mañana", "en la tarde")
+  const hrMatch = txt.match(/\b(\d{1,2})(?::(00|30))?\s*(am|pm|de la mañana|de la tarde)\b/i);
+  if (hrMatch) {
+    const h = parseInt(hrMatch[1], 10);
+    const m = hrMatch[2] || "00";
+    const ap = /pm|tarde/i.test(hrMatch[3]) ? "PM" : "AM";
+    const candidate = `${h}:${m} ${ap}`;
+    if (DELIVERY_TIME_BLOCKS.includes(candidate)) out.hora_entrega = candidate;
+  } else if (low.includes("en la manana")) {
+    out.hora_entrega = "Mañana (8:00 AM - 12:00 PM)";
+  } else if (low.includes("tarde")) {
+    out.hora_entrega = "Tarde (1:00 PM - 6:00 PM)";
+  }
+
+  // Temática detectada
+  const foundTheme = getWorkThemes().find((t) => t.split("/").some((part) => low.includes(normalizeText(part).trim())));
+  if (foundTheme) out.tematica = foundTheme;
+
+  // Coincidencias con Catálogo de Trabajos
+  (db.plantillas_productos || []).forEach((p) => {
+    const keyWord = normalizeText(p.nombre).split(/\s+/)[0];
+    if (keyWord.length >= 4 && low.includes(keyWord)) {
+      const qtyRx = new RegExp(`(\\d+)\\s*(?:x\\s*)?${keyWord}`, "i");
+      const qm = normalizeText(txt).match(qtyRx);
+      const qty = qm ? Math.max(1, parseInt(qm[1], 10)) : 1;
+      out.items.push({
+        id: "IT-" + Date.now() + Math.random().toString(36).slice(2, 4),
+        plantilla_id: p.id_plantilla, nombre: p.nombre, por_cantidad: Boolean(p.por_cantidad || qty > 1),
+        cantidad: qty, precio_unit: Number(p.precio_sugerido) || 0, subtotal: round2(qty * (Number(p.precio_sugerido) || 0))
+      });
+    }
+  });
+  out.titulo = out.items.length ? out.items.map((i) => (i.cantidad > 1 ? `${i.cantidad}× ${i.nombre}` : i.nombre)).join(" + ") : txt.slice(0, 60);
+  return out;
+}
+
+function applyMagicPasteToOrderModal() {
+  const raw = document.getElementById("magic-paste-input")?.value || "";
+  if (!raw.trim()) { showToast("Pega primero un mensaje para extraer datos.", "warn"); return; }
+  const p = parseOrderTextSmart(raw);
+  const set = (id, v) => { const el = document.getElementById(id); if (el && v) el.value = v; };
+  set("ord-cliente", p.cliente);
+  set("ord-telefono", p.telefono);
+  set("ord-titulo", p.titulo);
+  set("ord-tematica", p.tematica);
+  set("ord-entrega", p.fecha_entrega);
+  set("ord-hora-entrega", p.hora_entrega);
+  set("ord-descripcion", p.descripcion);
+  if (p.items.length) {
+    tempOrderItems = p.items;
+    syncOrderTitleAndPriceFromItems();
+    renderOrderModalItemsRows();
+  }
+  if (p.precio > 0) set("ord-precio", p.precio);
+  if (p.abono > 0) set("ord-abono-inicial", p.abono);
+  updateOrderModalMarginPreview();
+  showToast("✨ Datos extraídos del mensaje.", "ok");
+}
+
+function toggleBauhausBot(forceState) {
+  const win = document.getElementById("bc-bot-window");
+  if (!win) return;
+  const open = typeof forceState === "boolean" ? forceState : win.classList.contains("hidden");
+  win.classList.toggle("hidden", !open);
+  if (open) document.getElementById("bc-bot-input")?.focus();
+}
+
+function toggleBotVoiceDictation() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = document.getElementById("bc-bot-mic-btn");
+  if (!SR) { showToast("Tu navegador no soporta dictado por voz. Usa Chrome/Edge o pega el texto.", "warn"); return; }
+  if (isBotListening && voiceRecognizer) { voiceRecognizer.stop(); return; }
+  voiceRecognizer = new SR();
+  voiceRecognizer.lang = "es-VE";
+  voiceRecognizer.interimResults = false;
+  voiceRecognizer.onstart = () => { isBotListening = true; btn?.classList.add("mic-btn-listening"); showToast("🎙️ Escuchando... dicta el pedido", "ok"); };
+  voiceRecognizer.onend = () => { isBotListening = false; btn?.classList.remove("mic-btn-listening"); };
+  voiceRecognizer.onresult = (ev) => {
+    const transcript = ev.results && ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : "";
+    const inp = document.getElementById("bc-bot-input");
+    if (inp) inp.value = transcript;
+    processBauhausBotText();
+  };
+  voiceRecognizer.onerror = () => { isBotListening = false; btn?.classList.remove("mic-btn-listening"); showToast("No se pudo capturar el audio.", "warn"); };
+  voiceRecognizer.start();
+}
+
+function processBauhausBotText() {
+  const txt = (document.getElementById("bc-bot-input")?.value || "").trim();
+  if (!txt) return;
+  const parsed = parseOrderTextSmart(txt);
+  const resBox = document.getElementById("bc-bot-result");
+  window.__botLastParsed = parsed;
+  if (resBox) {
+    resBox.innerHTML = `
+      <div style="background:var(--bg-subtle); border:1px solid var(--border-color); padding:10px; border-radius:12px;">
+        <div style="font-weight:800; color:var(--text-brand); margin-bottom:4px;">✨ Pedido detectado:</div>
+        <div><strong>Cliente:</strong> ${escapeHtml(parsed.cliente || "Por completar")} ${parsed.telefono ? `(${escapeHtml(parsed.telefono)})` : ""}</div>
+        <div><strong>Trabajo:</strong> ${escapeHtml(parsed.titulo)}</div>
+        <div><strong>Entrega:</strong> ${formatShortDate(parsed.fecha_entrega)} · ${escapeHtml(parsed.hora_entrega)}</div>
+        <button type="button" class="btn btn--berry btn--xs" style="margin-top:8px; width:100%; justify-content:center;" onclick="toggleBauhausBot(false); openOrderModal(null, window.__botLastParsed);">
+          <i class="fas fa-arrow-up-right-from-square"></i> Abrir en Nueva Orden Pre-llenada
+        </button>
+      </div>
+    `;
+  }
+}
+
+/* ============================================================================
+   9. ACCIONES EN ÓRDENES: CRONÓMETRO EXACTO, MOVER/DEVOLVER, ENTREGAR, ANULAR
+   ============================================================================ */
+function toggleOrderTimer(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  if (o.inicio_activo_ts) {
+    const elapsedSec = pauseOrderTimerSilently(o);
+    if (elapsedSec >= 5) {
+      if (!Array.isArray(o.tiempo_sesiones)) o.tiempo_sesiones = [];
+      o.tiempo_sesiones.push({ usuario: currentUser.nombre, fecha: getLocalDateTimeISO(), segundos: elapsedSec, minutos: round2(elapsedSec / 60) });
+      addBitacoraSystemEntry(o, "tiempo", `Cronómetro pausado (+${formatExactSeconds(elapsedSec)} · Total: ${formatTimerClock(o)}).`);
+    }
+    showToast(`⏱️ Pausado (+${formatExactSeconds(elapsedSec)} · Total: ${formatTimerClock(o)})`, "ok");
+  } else {
+    o.inicio_activo_ts = Date.now();
+    if (o.estado === "cotizacion" || o.estado === "cola") o.estado = "produccion";
+    addBitacoraSystemEntry(o, "tiempo", `${currentUser.nombre} inició el trabajo (${formatTimerClock(o)}).`);
+    showToast(`▶️ Cronómetro iniciado en #${o.codigo_orden}`, "ok");
+  }
+  o.ultima_actualizacion = getLocalDateTimeISO();
+  saveDatabase(true, `Tiempo #${o.codigo_orden}`);
+  renderApp();
+}
+
+function moveOrderStageStep(orderId, delta) {
+  const o = getOrderById(orderId);
+  if (!o || o.estado === "anulado") return;
+  const flow = ORDER_STATES.filter((s) => s.key !== "anulado");
+  const idx = flow.findIndex((s) => s.key === o.estado);
+  const next = flow[Math.max(0, Math.min(flow.length - 1, idx + delta))];
+  if (!next || next.key === o.estado) return;
+
+  if (["revision", "listo", "entregado"].includes(next.key) && o.inicio_activo_ts) pauseOrderTimerSilently(o);
+  o.estado = next.key;
+  o.ultima_actualizacion = getLocalDateTimeISO();
+  addBitacoraSystemEntry(o, "estado", `${delta < 0 ? "Devuelta" : "Avanzada"} a ${next.label}.`);
+  saveDatabase(true, `Estado #${o.codigo_orden}`);
+  renderApp();
+  showToast(`Orden #${o.codigo_orden} → ${next.label}`, "ok");
+}
+
+function confirmDeliverOrder(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const warnSaldo = o.saldo_pendiente > 0.01 ? `<p style="color:#dc2626; font-weight:700; margin-top:6px;">⚠️ Esta orden tiene un saldo pendiente de ${fmtUsd(o.saldo_pendiente)}.</p>` : "";
+  Swal.fire({
+    icon: "question",
+    title: `¿Entregar Orden #${o.codigo_orden}?`,
+    html: `<p>${escapeHtml(o.titulo_trabajo)} — <strong>${escapeHtml(o.nombre_cliente)}</strong></p>${warnSaldo}<p style="font-size:12px; color:#666; margin-top:6px;">Pasará al historial de <strong>6. Entregados</strong>.</p>`,
+    showCancelButton: true,
+    showDenyButton: o.saldo_pendiente > 0.01,
+    confirmButtonText: "✅ Confirmar Entrega",
+    denyButtonText: "💵 Cobrar Saldo Primero",
+    confirmButtonColor: "#059669",
+    denyButtonColor: "#542b5e",
+    cancelButtonText: "Cancelar"
+  }).then((res) => {
+    if (res.isDenied) { openOrderPaymentModal(orderId); return; }
+    if (!res.isConfirmed) return;
+    if (o.inicio_activo_ts) pauseOrderTimerSilently(o);
+    o.estado = "entregado";
+    o.ultima_actualizacion = getLocalDateTimeISO();
+    addBitacoraSystemEntry(o, "entrega", `Orden #${o.codigo_orden} entregada al cliente por ${currentUser.nombre}.`);
+    saveDatabase(true, `Entrega #${o.codigo_orden}`);
+    closeModal();
+    renderApp();
+    showToast(`✅ Orden #${o.codigo_orden} marcada como Entregada.`, "ok");
+  });
+}
+
+function openCancelOrderModal(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  Swal.fire({
+    icon: "warning",
+    title: `Anular Pedido #${o.codigo_orden}`,
+    html: `
+      <div style="text-align:left; font-size:13px;">
+        <p style="margin-bottom:8px;">El número <strong>#${escapeHtml(o.codigo_orden)}</strong> se conservará en el apartado <strong>🚫 Anulados</strong> para auditoría (no se reutiliza).</p>
+        <label style="font-weight:700; display:block; margin-bottom:4px;">Motivo de anulación *:</label>
+        <input id="sw-cancel-reason" class="swal2-input" placeholder="Ej: Cliente canceló / No aprobó presupuesto" style="margin:0 0 10px; width:100%;" />
+        <label style="display:flex; align-items:center; gap:7px; font-weight:700; cursor:pointer;">
+          <input type="checkbox" id="sw-cancel-return-mat" checked style="width:16px; height:16px;" /> Devolver al inventario los materiales no usados
+        </label>
+      </div>
+    `,
+    showCancelButton: true,
+    confirmButtonText: "🚫 Confirmar Anulación",
+    confirmButtonColor: "#dc2626",
+    cancelButtonText: "Volver",
+    preConfirm: () => {
+      const r = document.getElementById("sw-cancel-reason")?.value.trim();
+      if (!r) { Swal.showValidationMessage("Indica el motivo de la anulación"); return false; }
+      return { reason: r, returnMat: Boolean(document.getElementById("sw-cancel-return-mat")?.checked) };
+    }
+  }).then((res) => {
+    if (!res.isConfirmed || !res.value) return;
+    if (o.inicio_activo_ts) pauseOrderTimerSilently(o);
+    if (res.value.returnMat && (o.materiales_usados || []).length) {
+      const prevBom = JSON.parse(JSON.stringify(o.materiales_usados));
+      o.materiales_usados = [];
+      syncOrderStockAutomatically(o, prevBom);
+    }
+    o.estado = "anulado";
+    o.motivo_anulacion = res.value.reason;
+    o.fecha_anulacion = getLocalDateTimeISO();
+    o.anulado_por = currentUser.nombre;
+    recalcOrderFinancials(o);
+    addBitacoraSystemEntry(o, "anulacion", `Pedido ANULADO por ${currentUser.nombre}. Motivo: ${res.value.reason}`);
+    saveDatabase(true, `Anular #${o.codigo_orden}`);
+    closeModal();
+    renderApp();
+    showToast(`🚫 Orden #${o.codigo_orden} movida a Anulados (correlativo conservado).`, "warn");
+  });
+}
+
+function openReassignOrderModal(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const activeUsers = db.usuarios.filter((u) => u.activo !== false);
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-people-arrows"></i> Reasignar Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="reassign-form" class="modal-body" onsubmit="confirmReassignOrder(event, '${o.id_orden}')">
+          <div class="form-field"><label>Nuevo Responsable *</label><select id="reas-user" class="form-select">${activeUsers.map((u) => `<option value="${u.id_usuario}" ${u.id_usuario === o.responsable_id ? "selected" : ""}>${escapeHtml(u.nombre)}</option>`).join("")}</select></div>
+          <div class="form-field"><label>Estado</label><select id="reas-state" class="form-select">${ORDER_STATES.filter((s) => s.key !== "anulado").map((s) => `<option value="${s.key}" ${s.key === o.estado ? "selected" : ""}>${escapeHtml(s.label)}</option>`).join("")}</select></div>
+          <div class="form-field"><label>Nota (opcional)</label><input id="reas-note" class="form-input" placeholder="Ej: Diseño aprobado, pasa a corte..." /></div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="reassign-form" class="btn btn--berry">Confirmar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function confirmReassignOrder(e, orderId) {
+  e.preventDefault();
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const newUid = document.getElementById("reas-user").value;
+  const newU = getUserById(newUid);
+  if (o.inicio_activo_ts && o.responsable_id !== newUid) pauseOrderTimerSilently(o);
+  const oldName = o.responsable_nombre || "Sin asignar";
+  o.responsable_id = newUid;
+  o.responsable_nombre = newU ? newU.nombre : "";
+  o.estado = document.getElementById("reas-state").value;
+  const note = document.getElementById("reas-note").value.trim();
+  addBitacoraSystemEntry(o, "reasignacion", `Reasignada de ${oldName} → ${o.responsable_nombre}.${note ? ` ${note}` : ""}`);
+  saveDatabase(true, `Reasignación #${o.codigo_orden}`);
+  closeModal();
+  renderApp();
+  showToast(`Orden #${o.codigo_orden} asignada a ${o.responsable_nombre}.`, "ok");
+}
+
+function openOrderMaterialsQuickModal(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  tempOrderBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--lg">
+        <div class="modal-header"><h3><i class="fas fa-boxes-stacked"></i> Materiales Usados — Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <div><strong>${escapeHtml(o.titulo_trabajo)}</strong><div style="font-size:12px; color:var(--text-muted);">Cada cambio ajusta automáticamente el stock en Control de Inventario.</div></div>
+            <button type="button" class="btn btn--plum btn--sm" onclick="addBomRowToOrderModal()"><i class="fas fa-plus"></i> Agregar Material</button>
+          </div>
+          <div id="ord-bom-rows"></div>
+          <input type="hidden" id="ord-precio" value="${o.precio_venta}" />
+          ${isManager(currentUser) ? `<div id="ord-margin-preview" class="mono" style="text-align:right; font-weight:800;"></div>` : ""}
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="button" class="btn btn--berry" onclick="saveQuickBomForOrder('${o.id_orden}')"><i class="fas fa-save"></i> Guardar y Descontar</button></div>
+      </div>
+    </div>
+  `);
+  renderOrderModalBomRows();
+  updateOrderModalMarginPreview();
+}
+
+function saveQuickBomForOrder(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
+  o.materiales_usados = JSON.parse(JSON.stringify(tempOrderBom));
+  syncOrderStockAutomatically(o, prevBom);
+  recalcOrderFinancials(o);
+  o.ultima_actualizacion = getLocalDateTimeISO();
+  addBitacoraSystemEntry(o, "materiales", `${currentUser.nombre} actualizó materiales (${o.materiales_usados.length} ítems · ${fmtUsd(o.costo_materiales)}).`);
+  saveDatabase(true, `Materiales #${o.codigo_orden}`);
+  closeModal();
+  renderApp();
+  showToast(`Materiales de #${o.codigo_orden} guardados y descontados.`, "ok");
+}
+
+function openOrderPhotosModal(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const refs = o.fotos_referencia || [];
+  const vids = o.videos_enlaces || [];
+  const finals = o.fotos_finales || [];
+
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-photo-film"></i> Galería Multimedia — Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          <div class="mat-bom-box">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <strong style="color:var(--text-brand);"><i class="fas fa-image"></i> 1. Referencias (Fotos, Videos y TikTok/IG)</strong>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <label class="btn btn--plum btn--xs" style="cursor:pointer;"><i class="fas fa-image"></i> Foto<input type="file" accept="image/*" multiple style="display:none;" onchange="uploadMediaDirectToOrder('${o.id_orden}', 'referencia', 'image', this)" /></label>
+                <label class="btn btn--outline btn--xs" style="cursor:pointer;"><i class="fas fa-video"></i> Video<input type="file" accept="video/*" style="display:none;" onchange="uploadMediaDirectToOrder('${o.id_orden}', 'referencia', 'video', this)" /></label>
+                <button type="button" class="btn btn--outline btn--xs" onclick="addLinkDirectToOrder('${o.id_orden}')"><i class="fas fa-link"></i> Enlace</button>
+              </div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:10px;">
+              ${refs.map((u, idx) => `
+                <div style="position:relative;">
+                  <img src="${escapeHtml(getCleanDriveImageUrl(u))}" style="width:90px; height:90px; object-fit:cover; border-radius:11px; border:1.5px solid var(--border-color); cursor:pointer;" onclick="openLightbox('${escapeHtml(getCleanDriveImageUrl(u))}', 'Referencia #${escapeHtml(o.codigo_orden)}')" />
+                  <button type="button" onclick="deleteMediaFromOrder('${o.id_orden}','referencia',${idx})" style="position:absolute; top:-6px; right:-6px; width:22px; height:22px; border-radius:50%; border:none; background:#dc2626; color:#fff; cursor:pointer;">×</button>
+                </div>
+              `).join("")}
+              ${vids.map((v, idx) => v.tipo === "video" && v.url.startsWith("data:video") ? `
+                <div style="position:relative;">
+                  <video src="${escapeHtml(v.url)}" controls style="width:160px; height:96px; border-radius:11px; background:#000;"></video>
+                  <button type="button" onclick="deleteMediaFromOrder('${o.id_orden}','video',${idx})" style="position:absolute; top:-6px; right:-6px; width:22px; height:22px; border-radius:50%; border:none; background:#dc2626; color:#fff; cursor:pointer;">×</button>
+                </div>
+              ` : `
+                <div style="display:inline-flex; align-items:center; gap:7px; padding:8px 12px; border-radius:10px; background:var(--bg-card); border:1px solid var(--border-color);">
+                  <i class="fas ${v.tipo === "video" ? "fa-video" : "fa-link"}" style="color:var(--text-accent);"></i>
+                  <a href="${escapeHtml(v.url)}" target="_blank" style="color:var(--text-brand); font-weight:700; font-size:12.5px; text-decoration:none;">${escapeHtml(v.titulo || "Abrir referencia")}</a>
+                  <button type="button" onclick="deleteMediaFromOrder('${o.id_orden}','video',${idx})" style="border:none; background:none; color:#dc2626; cursor:pointer;">×</button>
+                </div>
+              `).join("")}
+              ${!refs.length && !vids.length ? `<span style="font-size:12px; color:var(--text-muted);">Sin referencias cargadas.</span>` : ""}
+            </div>
+          </div>
+
+          <div class="mat-bom-box" style="border-color:rgba(5,150,105,0.35);">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <strong style="color:#10b981;"><i class="fas fa-camera"></i> 2. Fotos del Producto Final</strong>
+              <label class="btn btn--success btn--xs" style="cursor:pointer;"><i class="fas fa-camera"></i> Subir Foto Final<input type="file" accept="image/*" multiple style="display:none;" onchange="uploadMediaDirectToOrder('${o.id_orden}', 'final', 'image', this)" /></label>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:10px;">
+              ${finals.length === 0 ? `<span style="font-size:12px; color:var(--text-muted);">Sin foto final todavía.</span>` : finals.map((u, idx) => `
+                <div style="position:relative;">
+                  <img src="${escapeHtml(getCleanDriveImageUrl(u))}" style="width:90px; height:90px; object-fit:cover; border-radius:11px; border:2px solid #059669; cursor:pointer;" onclick="openLightbox('${escapeHtml(getCleanDriveImageUrl(u))}', 'Producto Final #${escapeHtml(o.codigo_orden)}')" />
+                  <button type="button" onclick="deleteMediaFromOrder('${o.id_orden}','final',${idx})" style="position:absolute; top:-6px; right:-6px; width:22px; height:22px; border-radius:50%; border:none; background:#dc2626; color:#fff; cursor:pointer;">×</button>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn--plum" onclick="closeModal()">Cerrar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+async function uploadMediaDirectToOrder(orderId, folder, mediaType, input) {
+  const o = getOrderById(orderId);
+  const files = Array.from(input.files || []);
+  if (!o || !files.length) return;
+  showToast("Subiendo archivo(s)...", "ok");
+  for (const f of files) {
+    try {
+      if (mediaType === "video") {
+        const b64 = await readVideoFileAsDataUrl(f);
+        const up = await uploadMediaSmart(b64, "referencia", `${o.codigo_orden}_vid`, (f.name.split(".").pop() || "mp4").toLowerCase());
+        if (!Array.isArray(o.videos_enlaces)) o.videos_enlaces = [];
+        o.videos_enlaces.push({ tipo: "video", url: up.url, titulo: f.name });
+      } else {
+        const b64 = await compressImageFile(f);
+        const up = await uploadMediaSmart(b64, folder, `${o.codigo_orden}_${folder}`, "jpg");
+        if (folder === "final") { if (!Array.isArray(o.fotos_finales)) o.fotos_finales = []; o.fotos_finales.push(up.url); }
+        else { if (!Array.isArray(o.fotos_referencia)) o.fotos_referencia = []; o.fotos_referencia.push(up.url); }
+      }
+    } catch (err) { showToast(err.message || "Error al subir.", "error"); }
+  }
+  saveDatabase(true, `Multimedia #${o.codigo_orden}`);
+  openOrderPhotosModal(orderId);
+  renderApp();
+}
+
+function addLinkDirectToOrder(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  Swal.fire({ title: "Enlace de Video / Referencia", input: "url", inputPlaceholder: "https://www.tiktok.com/...", showCancelButton: true, confirmButtonColor: "#92365e", confirmButtonText: "Guardar" }).then((r) => {
+    if (!r.isConfirmed || !r.value) return;
+    if (!Array.isArray(o.videos_enlaces)) o.videos_enlaces = [];
+    const u = r.value.trim();
+    o.videos_enlaces.push({ tipo: "link", url: u, titulo: u.includes("tiktok") ? "Video TikTok" : u.includes("instagram") ? "Reel Instagram" : "Enlace Ref." });
+    saveDatabase(true, `Enlace #${o.codigo_orden}`);
+    openOrderPhotosModal(orderId);
+    renderApp();
+  });
+}
+
+function deleteMediaFromOrder(orderId, kind, idx) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  if (kind === "final") o.fotos_finales.splice(idx, 1);
+  else if (kind === "video") o.videos_enlaces.splice(idx, 1);
+  else o.fotos_referencia.splice(idx, 1);
+  saveDatabase(true, `Eliminar multimedia #${o.codigo_orden}`);
+  openOrderPhotosModal(orderId);
+  renderApp();
+}
+
+function openLightbox(url, caption = "") {
+  Swal.fire({ imageUrl: url, imageAlt: caption, title: caption, confirmButtonText: "Cerrar", confirmButtonColor: "#542b5e", width: "auto" });
+}
+
+function openOrderDetailModal(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const st = getStateMeta(o.estado);
+  const showMoney = isManager(currentUser);
+  const marginPct = o.precio_venta > 0 ? Math.round((o.utilidad_estimada / o.precio_venta) * 100) : 0;
+
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--lg">
+        <div class="modal-header">
+          <h3><i class="fas fa-clipboard-check"></i> Orden #${escapeHtml(o.codigo_orden)} — ${escapeHtml(o.titulo_trabajo)}</h3>
+          <button type="button" class="modal-close-btn" onclick="closeModal()">×</button>
+        </div>
+        <div class="modal-body">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+              <span class="badge ${st.badge}"><i class="fas ${st.icon}"></i> ${escapeHtml(st.label)}</span>
+              <span class="badge badge--plum">${escapeHtml(o.categoria)}</span>
+              ${o.tematica ? `<span class="badge badge--berry">${escapeHtml(o.tematica)}</span>` : ""}
+              <span class="badge badge--info"><i class="fas fa-stopwatch"></i> ${formatTimerClock(o)}</span>
+            </div>
+            ${o.estado !== "anulado" ? `
+              <select class="form-select" style="width:auto; padding:6px 10px; font-size:12px;" onchange="changeOrderStateDirect('${o.id_orden}', this.value)">
+                ${ORDER_STATES.filter((s) => s.key !== "anulado").map((s) => `<option value="${s.key}" ${s.key === o.estado ? "selected" : ""}>Fase: ${escapeHtml(s.label)}</option>`).join("")}
+              </select>
+            ` : ""}
+          </div>
+
+          ${o.estado === "anulado" ? `
+            <div class="alert-banner alert-banner--warn" style="margin-bottom:0; border-color:#dc2626;">
+              <div><strong style="color:#dc2626;">🚫 PEDIDO ANULADO:</strong> ${escapeHtml(o.motivo_anulacion || "")} <small>(Por ${escapeHtml(o.anulado_por || "—")} · ${escapeHtml(o.fecha_anulacion || "")})</small></div>
+            </div>
+          ` : ""}
+
+          <div class="card" style="background:var(--bg-subtle); padding:14px;">
+            <div class="form-grid">
+              <div><small style="color:var(--text-muted);">Cliente</small><div style="font-weight:700;">${escapeHtml(o.nombre_cliente)} ${o.telefono_cliente ? `· ${escapeHtml(o.telefono_cliente)}` : ""}</div></div>
+              <div><small style="color:var(--text-muted);">Fechas</small><div class="mono" style="font-size:12.5px;">Tomado: ${formatShortDate(o.fecha_toma_pedido)} · Entrega: <strong>${formatShortDate(o.fecha_entrega)} (${escapeHtml(o.hora_entrega || "Por acordar")})</strong></div></div>
+              <div class="form-field--full"><small style="color:var(--text-muted);">Detalles</small><div style="font-size:13px;">${escapeHtml(o.descripcion || "Sin detalles adicionales.")}</div></div>
+            </div>
+          </div>
+
+          ${(o.items || []).length > 0 ? `
+            <div class="table-wrap"><table class="bc-table">
+              <thead><tr><th>Trabajo / Ítem</th><th>Modalidad</th><th>Cant.</th>${showMoney ? `<th>P. Unit</th><th>Subtotal</th>` : ""}</tr></thead>
+              <tbody>
+                ${o.items.map((it) => `<tr><td><strong>${escapeHtml(it.nombre)}</strong></td><td>${it.por_cantidad ? "Por Cantidad" : "Unificado"}</td><td class="mono">${it.por_cantidad ? it.cantidad : 1}</td>${showMoney ? `<td class="mono">${fmtUsd(it.precio_unit)}</td><td class="mono" style="font-weight:700;">${fmtUsd(it.subtotal)}</td>` : ""}</tr>`).join("")}
+              </tbody>
+            </table></div>
+          ` : ""}
+
+          ${showMoney ? `
+            <div class="kpi-grid" style="margin-bottom:0;">
+              <div class="kpi-card" style="--kpi-accent:#542b5e; padding:11px;"><div><div class="kpi-label">Venta Total</div><div class="kpi-value" style="font-size:1.1rem;">${fmtUsd(o.precio_venta)}</div><div class="kpi-sub">${fmtBs(o.precio_venta)}</div></div></div>
+              <div class="kpi-card" style="--kpi-accent:#d97706; padding:11px;"><div><div class="kpi-label">Materiales</div><div class="kpi-value" style="font-size:1.1rem;">${fmtUsd(o.costo_materiales)}</div></div></div>
+              <div class="kpi-card" style="--kpi-accent:#059669; padding:11px;"><div><div class="kpi-label">Utilidad (${marginPct}%)</div><div class="kpi-value" style="font-size:1.1rem; color:#10b981;">${fmtUsd(o.utilidad_estimada)}</div></div></div>
+              <div class="kpi-card" style="--kpi-accent:${o.saldo_pendiente > 0 ? "#dc2626" : "#059669"}; padding:11px;"><div><div class="kpi-label">Saldo Pendiente</div><div class="kpi-value" style="font-size:1.1rem;">${fmtUsd(o.saldo_pendiente)}</div><div class="kpi-sub">Abonado: ${fmtUsd(o.monto_abonado)}</div></div></div>
+            </div>
+          ` : ""}
+        </div>
+
+        <div class="modal-footer" style="justify-content:space-between;">
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn btn--outline btn--sm" onclick="openOrderPhotosModal('${o.id_orden}')"><i class="fas fa-photo-film"></i> Fotos/Videos</button>
+            <button type="button" class="btn btn--outline btn--sm" onclick="openBitacoraModal('${o.id_orden}')"><i class="fas fa-comments"></i> Bitácora</button>
+            ${showMoney ? `
+              <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppOrderModal('${o.id_orden}')"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> WhatsApp</button>
+              <button type="button" class="btn btn--outline btn--sm" onclick="printOrderBudgetPdf('${o.id_orden}')"><i class="fas fa-file-pdf" style="color:#dc2626;"></i> PDF</button>
+              ${o.estado !== "anulado" ? `<button type="button" class="btn btn--danger btn--sm" onclick="openCancelOrderModal('${o.id_orden}')"><i class="fas fa-ban"></i> Anular</button>` : ""}
+            ` : ""}
+          </div>
+          <div style="display:flex; gap:8px;">
+            ${showMoney && o.estado !== "anulado" && o.saldo_pendiente > 0.01 ? `<button type="button" class="btn btn--success btn--sm" onclick="openOrderPaymentModal('${o.id_orden}')"><i class="fas fa-dollar-sign"></i> Cobrar</button>` : ""}
+            <button type="button" class="btn btn--plum btn--sm" onclick="closeModal()">Cerrar</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `);
+}
+
+function changeOrderStateDirect(orderId, newState) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  if (["revision", "listo", "entregado"].includes(newState) && o.inicio_activo_ts) pauseOrderTimerSilently(o);
+  o.estado = newState;
+  o.ultima_actualizacion = getLocalDateTimeISO();
+  addBitacoraSystemEntry(o, "estado", `Estado cambiado a ${getStateMeta(newState).label}.`);
+  saveDatabase(true, `Estado #${o.codigo_orden}`);
+  openOrderDetailModal(orderId);
+  renderApp();
+}
+
+/* ============================================================================
+   10. CATÁLOGO DE TRABAJOS (POR CANTIDAD VS UNIFICADO + BORRAR DEMOS)
+   ============================================================================ */
+function renderCatalogWorksScreen() {
+  const list = db.plantillas_productos.filter((p) => p.activo !== false);
+  const hasDemoCatalog = list.some((p) => String(p.id_plantilla || "").includes("DEMO"));
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title"><i class="fas fa-tags"></i> Catálogo de Trabajos y Productos</h1>
+        <p class="page-subtitle">Define si cada trabajo es <strong>Por Cantidad</strong> (trípticos, etiquetas, cajas) o <strong>Unificado</strong> (topper, agenda, display) con sus materiales base</p>
+      </div>
+      <div class="page-actions">
+        ${hasDemoCatalog ? `<button type="button" class="btn btn--outline btn--sm" onclick="clearDemoCatalogWorks()"><i class="fas fa-broom"></i> Quitar Ejemplos de Prueba</button>` : ""}
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías / Temáticas</button>
+        <button type="button" class="btn btn--berry" onclick="openProductTemplateModal()"><i class="fas fa-plus-circle"></i> Nuevo Trabajo</button>
+      </div>
+    </div>
+
+    ${list.length === 0
+      ? `<div class="card" style="text-align:center; padding:40px 20px; color:var(--text-muted);">Tu catálogo está vacío. Pulsa <strong>"+ Nuevo Trabajo"</strong> para agregar los productos reales de Bauhaus Craft.</div>`
+      : `<div class="orders-grid">
+          ${list.map((p) => {
+            const bomCost = round2((p.materiales_base || []).reduce((s, b) => {
+              const m = getMaterialById(b.material_id);
+              return s + (m ? (Number(b.cantidad) || 0) * (Number(m.costo_unitario) || 0) : 0);
+            }, 0));
+            return `
+              <div class="order-card">
+                <div class="order-card-top">
+                  <span class="badge badge--plum">${escapeHtml(p.categoria)}</span>
+                  <span class="badge ${p.por_cantidad ? "badge--info" : "badge--berry"}">${p.por_cantidad ? `Por Cantidad (${escapeHtml(p.unidad_etiqueta || "und")})` : "Trabajo Unificado"}</span>
+                </div>
+                <h3 class="order-card-title">${escapeHtml(p.nombre)}</h3>
+                <p style="font-size:12.5px; color:var(--text-secondary);">${escapeHtml(p.descripcion_base || "")}</p>
+                <div class="order-metrics-strip">
+                  <div class="order-metric-cell"><small>Precio Base</small><strong>${fmtUsd(p.precio_sugerido)}</strong></div>
+                  <div class="order-metric-cell"><small>Materiales</small><strong style="color:#d97706;">${fmtUsd(bomCost)}</strong></div>
+                  <div class="order-metric-cell"><small>Margen</small><strong style="color:#10b981;">${fmtUsd(round2(p.precio_sugerido - bomCost))}</strong></div>
+                </div>
+                <div class="order-card-actions">
+                  <button type="button" class="btn btn--outline btn--xs" onclick="openProductTemplateModal('${p.id_plantilla}')"><i class="fas fa-pen"></i> Editar</button>
+                  <button type="button" class="btn btn--danger btn--xs" onclick="deleteProductTemplate('${p.id_plantilla}')"><i class="fas fa-trash"></i> Quitar</button>
+                </div>
+              </div>
+            `;
+          }).join("")}
+         </div>`}
+  `;
+}
+
+function clearDemoCatalogWorks() {
+  db.plantillas_productos = db.plantillas_productos.filter((p) => !String(p.id_plantilla || "").includes("DEMO"));
+  saveDatabase(true, "Limpiar trabajos demo del catálogo");
+  renderApp();
+  showToast("Ejemplos de prueba retirados del catálogo.", "ok");
+}
+
+function openProductTemplateModal(tplId = null) {
+  const tpl = tplId ? db.plantillas_productos.find((p) => p.id_plantilla === tplId) : null;
+  tempTemplateBom = tpl ? JSON.parse(JSON.stringify(tpl.materiales_base || [])) : [];
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--lg">
+        <div class="modal-header"><h3><i class="fas fa-tags"></i> ${tpl ? "Editar Trabajo del Catálogo" : "Nuevo Trabajo en Catálogo"}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="tpl-prod-form" class="modal-body" onsubmit="saveProductTemplateModal(event, '${tpl ? tpl.id_plantilla : ""}')">
+          <div class="form-grid">
+            <div class="form-field"><label>Nombre del Trabajo *</label><input id="tp-nombre" class="form-input" required value="${escapeHtml(tpl ? tpl.nombre : "")}" placeholder="Ej: Tríptico / Display MDF / Topper 3D" /></div>
+            <div class="form-field"><label>Categoría</label><select id="tp-cat" class="form-select">${getWorkCategories().map((c) => `<option value="${escapeHtml(c)}" ${(tpl && tpl.categoria === c) ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}</select></div>
+            <div class="form-field">
+              <label>¿Cómo se cobra / contabiliza?</label>
+              <select id="tp-por-cant" class="form-select">
+                <option value="false" ${(!tpl || !tpl.por_cantidad) ? "selected" : ""}>Trabajo Unificado (ej. 1 Topper, 1 Agenda)</option>
+                <option value="true" ${(tpl && tpl.por_cantidad) ? "selected" : ""}>Por Cantidad (ej. Trípticos, Etiquetas, Cajas)</option>
+              </select>
+            </div>
+            <div class="form-field"><label>Nombre de Unidad (si es por cantidad)</label><input id="tp-unid-lbl" class="form-input" value="${escapeHtml(tpl ? (tpl.unidad_etiqueta || "unidad") : "unidad")}" placeholder="Ej: tríptico / caja / etiqueta" /></div>
+            <div class="form-field"><label>Precio Sugerido ($ USD)</label><input id="tp-precio" type="number" min="0" step="0.01" class="form-input mono" value="${tpl ? tpl.precio_sugerido : 10}" /></div>
+            <div class="form-field"><label>Medidas Referenciales</label><input id="tp-medidas" class="form-input" value="${escapeHtml(tpl ? (tpl.medidas_default || "") : "")}" placeholder="Ej: 15 × 21 cm" /></div>
+            <div class="form-field form-field--full"><label>Descripción Base</label><textarea id="tp-desc" class="form-textarea">${escapeHtml(tpl ? (tpl.descripcion_base || "") : "")}</textarea></div>
+          </div>
+          <div class="mat-bom-box">
+            <div style="display:flex; justify-content:space-between; align-items:center;"><strong style="color:var(--text-brand);">Materiales Base (opcional)</strong><button type="button" class="btn btn--plum btn--xs" onclick="addTemplateBomRow()"><i class="fas fa-plus"></i> Agregar Insumo</button></div>
+            <div id="tpl-bom-rows"></div>
+          </div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="tpl-prod-form" class="btn btn--berry"><i class="fas fa-save"></i> Guardar Trabajo</button></div>
+      </div>
+    </div>
+  `);
+  renderTemplateBomRows();
+}
+
+function renderTemplateBomRows() {
+  const box = document.getElementById("tpl-bom-rows");
+  if (!box) return;
+  const mats = db.materiales.filter((m) => m.activo !== false);
+  box.innerHTML = !tempTemplateBom.length ? `<div style="font-size:12px; color:var(--text-muted);">Sin insumos base.</div>` : tempTemplateBom.map((r, i) => `
+    <div style="display:grid; grid-template-columns:1fr 100px 34px; gap:8px; margin-top:6px;">
+      <select class="form-select" style="padding:6px 8px; font-size:12.5px;" onchange="tempTemplateBom[${i}].material_id=this.value;">${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === r.material_id ? "selected" : ""}>${escapeHtml(m.nombre)} (${m.unidad})</option>`).join("")}</select>
+      <input type="number" min="0.05" step="0.05" class="form-input mono" style="padding:6px 8px;" value="${r.cantidad}" oninput="tempTemplateBom[${i}].cantidad=Number(this.value)||0;" />
+      <button type="button" class="btn btn--danger btn--xs" onclick="tempTemplateBom.splice(${i},1); renderTemplateBomRows();"><i class="fas fa-trash"></i></button>
+    </div>
+  `).join("");
+}
+
+function addTemplateBomRow() {
+  const first = db.materiales.find((m) => m.activo !== false);
+  if (!first) return;
+  tempTemplateBom.push({ material_id: first.id_material, cantidad: 1 });
+  renderTemplateBomRows();
+}
+
+function saveProductTemplateModal(e, tplId) {
+  e.preventDefault();
+  const obj = {
+    nombre: document.getElementById("tp-nombre").value.trim(),
+    categoria: document.getElementById("tp-cat").value,
+    por_cantidad: document.getElementById("tp-por-cant").value === "true",
+    unidad_etiqueta: document.getElementById("tp-unid-lbl").value.trim() || "unidad",
+    precio_sugerido: round2(document.getElementById("tp-precio").value),
+    medidas_default: document.getElementById("tp-medidas").value.trim(),
+    descripcion_base: document.getElementById("tp-desc").value.trim(),
+    materiales_base: JSON.parse(JSON.stringify(tempTemplateBom)),
+    activo: true
+  };
+  if (tplId) {
+    const ex = db.plantillas_productos.find((p) => p.id_plantilla === tplId);
+    if (ex) Object.assign(ex, obj);
+  } else {
+    db.plantillas_productos.unshift({ id_plantilla: "TPL-" + Date.now(), ...obj });
+  }
+  saveDatabase(true, `Catálogo ${obj.nombre}`);
+  closeModal();
+  renderApp();
+  showToast(`"${obj.nombre}" guardado en el Catálogo.`, "ok");
+}
+
+function deleteProductTemplate(tplId) {
+  const p = db.plantillas_productos.find((x) => x.id_plantilla === tplId);
+  if (!p) return;
+  archiveToRecycleBin("trabajo_catalogo", p.id_plantilla, p.nombre, p);
+  db.plantillas_productos = db.plantillas_productos.filter((x) => x.id_plantilla !== tplId);
+  saveDatabase(true, `Eliminar trabajo ${p.nombre}`);
+  renderApp();
+  showToast("Trabajo retirado del catálogo (respaldado en Papelera).", "warn");
+}
+
+/* ============================================================================
+   11. CONTROL DE INVENTARIO + LISTA DE COMPRAS + KARDEX + CONFIGURADOR LISTAS
+   ============================================================================ */
+function renderMaterialsScreen() {
+  const q = normalizeText(globalSearchQuery);
+  const lowList = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
+  const shopPending = (db.lista_compras || []).filter((c) => !c.comprado);
+  const totalInvUsd = db.materiales.reduce((s, m) => s + (Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0), 0);
+  const filteredMats = db.materiales.filter((m) => {
+    if (m.activo === false) return false;
+    if (materialsSubTab === "alertas" && Number(m.stock_actual) > Number(m.stock_minimo)) return false;
+    if (materialsCategoryFilter !== "todas" && m.categoria !== materialsCategoryFilter) return false;
+    if (q && !normalizeText(`${m.codigo} ${m.nombre} ${m.categoria} ${m.proveedor}`).includes(q)) return false;
+    return true;
+  });
+
+  return `
+    <div class="page-header">
+      <div><h1 class="page-title"><i class="fas fa-boxes-stacked"></i> Control de Inventario</h1><p class="page-subtitle">Stock de materiales, descuento automático en órdenes, lista de compras y Kardex</p></div>
+      <div class="page-actions">
+        ${isManager(currentUser) ? `
+          <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías</button>
+          <button type="button" class="btn btn--plum btn--sm" onclick="openMaterialRestockModal()"><i class="fas fa-cart-plus"></i> Comprar / Reponer</button>
+          <button type="button" class="btn btn--berry btn--sm" onclick="openMaterialModal()"><i class="fas fa-plus-circle"></i> Nuevo Material</button>
+        ` : ""}
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card" style="--kpi-accent:#542b5e;"><div class="kpi-icon"><i class="fas fa-boxes-stacked"></i></div><div><div class="kpi-label">Insumos</div><div class="kpi-value">${db.materiales.filter((m) => m.activo !== false).length}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#d97706; cursor:pointer;" onclick="materialsSubTab='alertas'; renderApp();"><div class="kpi-icon"><i class="fas fa-triangle-exclamation"></i></div><div><div class="kpi-label">Stock Bajo</div><div class="kpi-value">${lowList.length}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#f59e0b; cursor:pointer;" onclick="materialsSubTab='compras'; renderApp();"><div class="kpi-icon"><i class="fas fa-cart-shopping"></i></div><div><div class="kpi-label">Lista de Compras</div><div class="kpi-value">${shopPending.length}</div></div></div>
+      ${isManager(currentUser) ? `<div class="kpi-card" style="--kpi-accent:#059669;"><div class="kpi-icon"><i class="fas fa-dollar-sign"></i></div><div><div class="kpi-label">Valor en Stock</div><div class="kpi-value">${fmtUsd(totalInvUsd)}</div><div class="kpi-sub">${fmtBs(totalInvUsd)}</div></div></div>` : ""}
+    </div>
+
+    <div class="filter-bar">
+      <button type="button" class="pill-tab ${materialsSubTab === "catalogo" ? "active" : ""}" onclick="materialsSubTab='catalogo'; renderApp();">Inventario General</button>
+      <button type="button" class="pill-tab ${materialsSubTab === "alertas" ? "active" : ""}" onclick="materialsSubTab='alertas'; renderApp();">Stock Bajo (${lowList.length})</button>
+      <button type="button" class="pill-tab ${materialsSubTab === "compras" ? "active" : ""}" onclick="materialsSubTab='compras'; renderApp();"><i class="fas fa-cart-shopping"></i> Lista de Compras (${shopPending.length})</button>
+      <button type="button" class="pill-tab ${materialsSubTab === "kardex" ? "active" : ""}" onclick="materialsSubTab='kardex'; renderApp();">Kardex (${db.movimientos_materiales.length})</button>
+      ${(materialsSubTab === "catalogo" || materialsSubTab === "alertas") ? `
+        <select class="form-select" style="width:auto; margin-left:auto;" onchange="materialsCategoryFilter=this.value; renderApp();">
+          <option value="todas">Todas las categorías</option>
+          ${getWorkCategories().map((c) => `<option value="${escapeHtml(c)}" ${materialsCategoryFilter === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
+        </select>
+      ` : ""}
+    </div>
+
+    ${materialsSubTab === "kardex" ? renderMaterialsKardexTable() : materialsSubTab === "compras" ? renderShoppingListTab() : `
+      <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
+        <thead><tr><th>Material</th><th>Categoría</th><th>Stock</th><th>Mínimo</th>${isManager(currentUser) ? `<th>Costo Unit.</th><th>Valor</th>` : ""}<th>Ubicación</th><th>Acciones</th></tr></thead>
+        <tbody>
+          ${filteredMats.map((m) => {
+            const isLow = Number(m.stock_actual) <= Number(m.stock_minimo);
+            return `
+              <tr>
+                <td><strong>${escapeHtml(m.nombre)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(m.codigo || "")} ${m.presentacion_compra ? `· ${escapeHtml(m.presentacion_compra)}` : ""}</div></td>
+                <td><span class="badge badge--plum">${escapeHtml(m.categoria)}</span></td>
+                <td class="mono" style="font-weight:800; color:${isLow ? "#dc2626" : "#10b981"};">${m.stock_actual} ${escapeHtml(m.unidad)}</td>
+                <td class="mono" style="color:var(--text-muted);">${m.stock_minimo}</td>
+                ${isManager(currentUser) ? `<td class="mono">${fmtUsd(m.costo_unitario)}</td><td class="mono">${fmtUsd(round2(m.stock_actual * m.costo_unitario))}</td>` : ""}
+                <td style="font-size:12px;">${escapeHtml(m.ubicacion || "—")}</td>
+                <td>
+                  <div style="display:flex; gap:5px;">
+                    <button type="button" class="btn btn--warning btn--xs" onclick="addMaterialToShoppingList('${m.id_material}')" title="Agregar a Lista de Compras"><i class="fas fa-cart-plus"></i></button>
+                    ${isManager(currentUser) ? `
+                      <button type="button" class="btn btn--success btn--xs" onclick="openMaterialRestockModal('${m.id_material}')" title="Entrada / Compra"><i class="fas fa-plus"></i></button>
+                      <button type="button" class="btn btn--outline btn--xs" onclick="openMaterialAdjustModal('${m.id_material}')" title="Merma / Ajuste"><i class="fas fa-sliders"></i></button>
+                      <button type="button" class="btn btn--outline btn--xs" onclick="openMaterialModal('${m.id_material}')" title="Editar"><i class="fas fa-pen"></i></button>
+                    ` : `<button type="button" class="btn btn--outline btn--xs" onclick="openMaterialAdjustModal('${m.id_material}')">Merma</button>`}
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join("")}
+        </tbody>
+      </table></div></div>
+    `}
+  `;
+}
+
+function renderShoppingListTab() {
+  const list = db.lista_compras || [];
+  const pending = list.filter((x) => !x.comprado);
+  const bought = list.filter((x) => x.comprado);
+  const estTotal = round2(pending.reduce((s, x) => s + (Number(x.costo_estimado_total) || 0), 0));
+  return `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title"><i class="fas fa-cart-shopping" style="color:#d97706;"></i> Lista de Compras (${pending.length} pendientes)</h2>
+          <div style="font-size:12px; color:var(--text-muted);">Estimado: <strong class="mono" style="color:var(--text-brand);">${fmtUsd(estTotal)}</strong> (${fmtBs(estTotal)})</div>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn--warning btn--sm" onclick="autoPopulateShoppingListFromLowStock()"><i class="fas fa-bolt"></i> Traer Stock Bajo</button>
+          <button type="button" class="btn btn--plum btn--sm" onclick="openAddCustomShoppingItemModal()"><i class="fas fa-plus"></i> Agregar Ítem</button>
+          <button type="button" class="btn btn--success btn--sm" onclick="shareShoppingListWhatsApp()"><i class="fab fa-whatsapp"></i> Enviar / Copiar Lista</button>
+        </div>
+      </div>
+      ${!list.length ? `<p style="text-align:center; padding:26px; color:var(--text-muted); font-size:13px;">Lista vacía. Pulsa "Traer Stock Bajo" o "+ Agregar Ítem".</p>` : `
+        <div class="table-wrap"><table class="bc-table">
+          <thead><tr><th>Material / Ítem</th><th>Cantidad</th><th>Est. Total</th><th>Proveedor</th><th>Estado</th><th>Acciones</th></tr></thead>
+          <tbody>
+            ${[...pending, ...bought].map((c) => `
+              <tr style="${c.comprado ? "opacity:0.55;" : ""}">
+                <td><strong style="${c.comprado ? "text-decoration:line-through;" : ""}">${escapeHtml(c.nombre)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(c.notas || "")}</div></td>
+                <td class="mono">${c.cantidad} ${escapeHtml(c.unidad || "und")}</td>
+                <td class="mono" style="font-weight:700; color:var(--text-brand);">${fmtUsd(c.costo_estimado_total)}</td>
+                <td style="font-size:12px;">${escapeHtml(c.proveedor || "—")}</td>
+                <td><span class="badge ${c.comprado ? "badge--ok" : (c.prioridad === "alta" ? "badge--danger" : "badge--warn")}">${c.comprado ? "Comprado" : "Pendiente"}</span></td>
+                <td><div style="display:flex; gap:5px;">
+                  ${!c.comprado ? `<button type="button" class="btn btn--success btn--xs" onclick="markShoppingItemPurchasedAndRestock('${c.id_compra}')"><i class="fas fa-check"></i> Comprado</button>` : ""}
+                  <button type="button" class="btn btn--danger btn--xs" onclick="deleteShoppingItem('${c.id_compra}')"><i class="fas fa-trash"></i></button>
+                </div></td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table></div>
+      `}
+    </div>
+  `;
+}
+
+function addMaterialToShoppingList(matId) {
+  const m = getMaterialById(matId);
+  if (!m) return;
+  if (!Array.isArray(db.lista_compras)) db.lista_compras = [];
+  if (db.lista_compras.some((c) => c.material_id === matId && !c.comprado)) { showToast(`"${m.nombre}" ya está en la Lista de Compras.`, "warn"); return; }
+  const qty = Math.max(1, round2((Number(m.stock_minimo) || 5) * 2 - (Number(m.stock_actual) || 0)));
+  db.lista_compras.unshift({ id_compra: "CMP-" + Date.now(), material_id: m.id_material, nombre: m.nombre, categoria: m.categoria, unidad: m.unidad, cantidad: qty, costo_estimado_unit: Number(m.costo_unitario) || 0, costo_estimado_total: round2(qty * (Number(m.costo_unitario) || 0)), proveedor: m.proveedor || "", prioridad: Number(m.stock_actual) <= Number(m.stock_minimo) ? "alta" : "normal", comprado: false, notas: "", fecha_agregado: getTodayISO() });
+  saveDatabase(true, `Lista compras +${m.nombre}`);
+  renderApp();
+  showToast(`🛒 "${m.nombre}" enviado a Lista de Compras.`, "ok");
+}
+
+function autoPopulateShoppingListFromLowStock() {
+  if (!Array.isArray(db.lista_compras)) db.lista_compras = [];
+  let added = 0;
+  db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo)).forEach((m) => {
+    if (db.lista_compras.some((c) => c.material_id === m.id_material && !c.comprado)) return;
+    const qty = Math.max(1, round2((Number(m.stock_minimo) || 5) * 2 - (Number(m.stock_actual) || 0)));
+    db.lista_compras.unshift({ id_compra: "CMP-" + Date.now() + added, material_id: m.id_material, nombre: m.nombre, categoria: m.categoria, unidad: m.unidad, cantidad: qty, costo_estimado_unit: Number(m.costo_unitario) || 0, costo_estimado_total: round2(qty * (Number(m.costo_unitario) || 0)), proveedor: m.proveedor || "", prioridad: "alta", comprado: false, notas: `Stock actual: ${m.stock_actual}`, fecha_agregado: getTodayISO() });
+    added++;
+  });
+  saveDatabase(true, "Traer stock bajo a lista de compras");
+  renderApp();
+  showToast(added ? `⚡ ${added} material(es) agregados.` : "Todo el stock bajo ya está en la lista.", "ok");
+}
+
+function openAddCustomShoppingItemModal() {
+  const mats = db.materiales.filter((m) => m.activo !== false);
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-cart-plus"></i> Agregar a Lista de Compras</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="shop-item-form" class="modal-body" onsubmit="saveCustomShoppingItem(event)">
+          <div class="form-field"><label>Material de inventario (opcional)</label><select id="sh-mat-pick" class="form-select" onchange="prefillShoppingModalFromMat(this.value)"><option value="">— Ítem libre —</option>${mats.map((m) => `<option value="${m.id_material}">${escapeHtml(m.nombre)}</option>`).join("")}</select></div>
+          <div class="form-field"><label>Nombre *</label><input id="sh-nombre" class="form-input" required placeholder="Ej: Silicón en barra" /></div>
+          <div class="form-grid">
+            <div class="form-field"><label>Cantidad *</label><input id="sh-qty" type="number" min="0.1" step="0.1" required class="form-input mono" value="1" /></div>
+            <div class="form-field"><label>Unidad</label><select id="sh-unit" class="form-select">${getMaterialUnits().map((u) => `<option value="${escapeHtml(u)}">${escapeHtml(u)}</option>`).join("")}</select></div>
+            <div class="form-field"><label>Costo Est. Unit. ($)</label><input id="sh-cost" type="number" min="0" step="0.01" class="form-input mono" value="0" /></div>
+            <div class="form-field"><label>Prioridad</label><select id="sh-prio" class="form-select"><option value="normal">Normal</option><option value="alta">🔥 Urgente</option></select></div>
+          </div>
+          <div class="form-field"><label>Proveedor</label><input id="sh-prov" class="form-input" /></div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="shop-item-form" class="btn btn--berry">Agregar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function prefillShoppingModalFromMat(matId) {
+  const m = getMaterialById(matId);
+  if (!m) return;
+  document.getElementById("sh-nombre").value = m.nombre;
+  document.getElementById("sh-unit").value = m.unidad;
+  document.getElementById("sh-cost").value = m.costo_unitario || 0;
+  document.getElementById("sh-prov").value = m.proveedor || "";
+}
+
+function saveCustomShoppingItem(e) {
+  e.preventDefault();
+  if (!Array.isArray(db.lista_compras)) db.lista_compras = [];
+  const matId = document.getElementById("sh-mat-pick").value || "";
+  const qty = Number(document.getElementById("sh-qty").value) || 1;
+  const unitCost = round2(document.getElementById("sh-cost").value);
+  db.lista_compras.unshift({ id_compra: "CMP-" + Date.now(), material_id: matId, nombre: document.getElementById("sh-nombre").value.trim(), categoria: "Reposición", unidad: document.getElementById("sh-unit").value, cantidad: qty, costo_estimado_unit: unitCost, costo_estimado_total: round2(qty * unitCost), proveedor: document.getElementById("sh-prov").value.trim(), prioridad: document.getElementById("sh-prio").value, comprado: false, notas: "", fecha_agregado: getTodayISO() });
+  saveDatabase(true, "Nuevo ítem lista compras");
+  closeModal();
+  renderApp();
+}
+
+function markShoppingItemPurchasedAndRestock(compraId) {
+  const item = (db.lista_compras || []).find((c) => c.id_compra === compraId);
+  if (!item) return;
+  Swal.fire({
+    title: `Confirmar compra: ${item.nombre}`,
+    html: `<div style="text-align:left; font-size:13px;"><label style="font-weight:700;">Monto real pagado ($ USD):</label><input id="sw-buy-tot" type="number" min="0" step="0.01" value="${item.costo_estimado_total || 0}" class="swal2-input" style="margin:6px 0 10px; width:100%;" /><label style="display:flex; gap:7px; font-weight:700;"><input type="checkbox" id="sw-buy-fin" checked style="width:16px; height:16px;" /> Registrar egreso en Finanzas</label></div>`,
+    showCancelButton: true, confirmButtonText: "✅ Sumar Stock", confirmButtonColor: "#059669"
+  }).then((res) => {
+    if (!res.isConfirmed) return;
+    const paid = round2(document.getElementById("sw-buy-tot")?.value || item.costo_estimado_total || 0);
+    item.comprado = true; item.costo_estimado_total = paid;
+    if (item.material_id) {
+      const m = getMaterialById(item.material_id);
+      if (m) {
+        m.stock_actual = round2((Number(m.stock_actual) || 0) + (Number(item.cantidad) || 0));
+        if (paid > 0 && item.cantidad > 0) m.costo_unitario = Math.round((paid / item.cantidad) * 1000) / 1000;
+        db.movimientos_materiales.unshift({ id_mov_mat: "MM-" + Date.now(), fecha_hora: getLocalDateTimeISO(), material_id: m.id_material, material_nombre: m.nombre, tipo: "compra", cantidad: Number(item.cantidad) || 0, unidad: m.unidad, costo_unitario: m.costo_unitario, costo_total: paid, orden_id: "", codigo_orden: "", motivo: "Lista de Compras", usuario_nombre: currentUser.nombre, stock_resultante: m.stock_actual });
+      }
+    }
+    if (document.getElementById("sw-buy-fin")?.checked && paid > 0 && isManager(currentUser)) {
+      const acc = getBankAccounts()[0];
+      db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: "Compra de Materiales", concepto: `Compra: ${item.cantidad} ${item.unidad} ${item.nombre}`, orden_id: "", codigo_orden: "", monto_usd: paid, monto_bs: round2(paid * (Number(db.config.tasaBcv) || 0)), tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: item.proveedor || "Lista Compras", comprobante_foto: "", registrado_por: currentUser.nombre });
+    }
+    saveDatabase(true, `Compra ${item.nombre}`);
+    renderApp();
+    showToast(`✅ "${item.nombre}" sumado al inventario.`, "ok");
+  });
+}
+
+function deleteShoppingItem(id) {
+  db.lista_compras = (db.lista_compras || []).filter((c) => c.id_compra !== id);
+  saveDatabase(true, "Quitar ítem lista compras");
+  renderApp();
+}
+
+function shareShoppingListWhatsApp() {
+  const pending = (db.lista_compras || []).filter((c) => !c.comprado);
+  if (!pending.length) { showToast("No hay ítems pendientes.", "warn"); return; }
+  const total = round2(pending.reduce((s, c) => s + (Number(c.costo_estimado_total) || 0), 0));
+  const txt = [`🛒 *LISTA DE COMPRAS — BAUHAUS CRAFT* 💜`, `Fecha: ${formatShortDate(getTodayISO())}`, ``, ...pending.map((c, i) => `${i + 1}. ${c.prioridad === "alta" ? "🔴 " : "• "}*${c.nombre}* — ${c.cantidad} ${c.unidad}${c.costo_estimado_total > 0 ? ` (~${fmtUsd(c.costo_estimado_total)})` : ""}`), ``, `💵 *Estimado:* ${fmtUsd(total)} (${fmtBs(total)})`].join("\n");
+  copyTextToClipboard(txt);
+  window.open(`https://wa.me/?text=${encodeURIComponent(txt)}`, "_blank");
+}
+
+function renderMaterialsKardexTable() {
+  const rows = db.movimientos_materiales.filter((mv) => matchesGlobalDateRange(mv.fecha_hora)).slice(0, 120);
+  return `
+    <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
+      <thead><tr><th>Fecha</th><th>Material</th><th>Tipo</th><th>Cantidad</th><th>Costo</th><th>Motivo / Orden</th><th>Stock Final</th></tr></thead>
+      <tbody>
+        ${!rows.length ? `<tr><td colspan="7" style="text-align:center; padding:26px; color:var(--text-muted);">Sin movimientos en este rango.</td></tr>` : rows.map((mv) => `
+          <tr>
+            <td class="mono" style="font-size:11.5px;">${escapeHtml(mv.fecha_hora)}</td>
+            <td><strong>${escapeHtml(mv.material_nombre)}</strong></td>
+            <td><span class="badge ${mv.cantidad >= 0 ? "badge--ok" : "badge--berry"}">${mv.tipo === "compra" ? "Compra" : mv.tipo === "devolucion_orden" ? "Devolución" : mv.tipo === "consumo_orden" ? "Uso Orden" : "Merma"}</span></td>
+            <td class="mono" style="font-weight:800; color:${mv.cantidad >= 0 ? "#10b981" : "#dc2626"};">${mv.cantidad > 0 ? "+" : ""}${mv.cantidad} ${escapeHtml(mv.unidad)}</td>
+            <td class="mono">${fmtUsd(mv.costo_total)}</td>
+            <td style="font-size:12px;">${mv.codigo_orden ? `<span class="order-code-tag">#${escapeHtml(mv.codigo_orden)}</span> ` : ""}${escapeHtml(mv.motivo)}</td>
+            <td class="mono">${mv.stock_resultante} ${escapeHtml(mv.unidad)}</td>
+          </tr>
+        `).join("")}
+      </tbody>
+    </table></div></div>
+  `;
+}
+
+function openMaterialModal(matId = null) {
+  const m = matId ? getMaterialById(matId) : null;
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-boxes-stacked"></i> ${m ? "Editar Material" : "Nuevo Material"}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="mat-form" class="modal-body" onsubmit="saveMaterialFromModal(event, '${m ? m.id_material : ""}')">
+          <div class="form-grid">
+            <div class="form-field"><label>Nombre *</label><input id="mat-nombre" class="form-input" required value="${escapeHtml(m ? m.nombre : "")}" /></div>
+            <div class="form-field"><label>Código</label><input id="mat-codigo" class="form-input mono" value="${escapeHtml(m ? m.codigo : "")}" /></div>
+            <div class="form-field"><label>Categoría</label><select id="mat-categoria" class="form-select">${getWorkCategories().map((c) => `<option value="${escapeHtml(c)}" ${(m && m.categoria === c) ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}</select></div>
+            <div class="form-field"><label>Unidad</label><select id="mat-unidad" class="form-select">${getMaterialUnits().map((u) => `<option value="${escapeHtml(u)}" ${(m && m.unidad === u) ? "selected" : ""}>${escapeHtml(u)}</option>`).join("")}</select></div>
+            <div class="form-field"><label>Stock Actual</label><input id="mat-stock" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_actual : 0}" /></div>
+            <div class="form-field"><label>Stock Mínimo</label><input id="mat-min" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_minimo : 5}" /></div>
+          </div>
+          <div class="mat-bom-box">
+            <strong style="color:var(--text-brand); font-size:12.5px;"><i class="fas fa-calculator"></i> Calculadora de Costo Unitario</strong>
+            <div class="form-grid form-grid--3">
+              <div class="form-field"><label>Costo Paquete/Rollo ($)</label><input id="calc-pack-cost" type="number" min="0" step="0.01" class="form-input mono" oninput="calcUnitMaterialCost()" /></div>
+              <div class="form-field"><label>Trae (hojas/m)</label><input id="calc-pack-qty" type="number" min="0.01" step="0.01" class="form-input mono" oninput="calcUnitMaterialCost()" /></div>
+              <div class="form-field"><label>Costo Unitario ($) *</label><input id="mat-costo" type="number" min="0" step="0.001" required class="form-input mono" value="${m ? m.costo_unitario : 0}" /></div>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="form-field"><label>Presentación</label><input id="mat-pres" class="form-input" value="${escapeHtml(m ? m.presentacion_compra : "")}" /></div>
+            <div class="form-field"><label>Proveedor</label><input id="mat-prov" class="form-input" value="${escapeHtml(m ? m.proveedor : "")}" /></div>
+            <div class="form-field"><label>Ubicación</label><input id="mat-ubic" class="form-input" value="${escapeHtml(m ? m.ubicacion : "")}" /></div>
+            <div class="form-field"><label>Notas</label><input id="mat-notas" class="form-input" value="${escapeHtml(m ? m.notas : "")}" /></div>
+          </div>
+        </form>
+        <div class="modal-footer" style="justify-content:space-between;">
+          <div>${m ? `<button type="button" class="btn btn--danger btn--sm" onclick="deleteMaterialWithRecycle('${m.id_material}')"><i class="fas fa-trash"></i></button>` : ""}</div>
+          <div style="display:flex; gap:8px;"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="mat-form" class="btn btn--berry">Guardar</button></div>
+        </div>
+      </div>
+    </div>
+  `);
+}
+
+function calcUnitMaterialCost() {
+  const c = Number(document.getElementById("calc-pack-cost")?.value || 0);
+  const q = Number(document.getElementById("calc-pack-qty")?.value || 0);
+  if (c > 0 && q > 0) document.getElementById("mat-costo").value = (c / q).toFixed(3);
+}
+
+function saveMaterialFromModal(e, matId) {
+  e.preventDefault();
+  const data = {
+    nombre: document.getElementById("mat-nombre").value.trim(), codigo: document.getElementById("mat-codigo").value.trim().toUpperCase(),
+    categoria: document.getElementById("mat-categoria").value, unidad: document.getElementById("mat-unidad").value,
+    stock_actual: Number(document.getElementById("mat-stock").value) || 0, stock_minimo: Number(document.getElementById("mat-min").value) || 0,
+    costo_unitario: Number(document.getElementById("mat-costo").value) || 0, presentacion_compra: document.getElementById("mat-pres").value.trim(),
+    proveedor: document.getElementById("mat-prov").value.trim(), ubicacion: document.getElementById("mat-ubic").value.trim(),
+    notas: document.getElementById("mat-notas").value.trim(), activo: true, ultima_actualizacion: getTodayISO()
+  };
+  if (matId) Object.assign(getMaterialById(matId) || {}, data);
+  else db.materiales.unshift({ id_material: "MAT-" + Date.now(), ...data });
+  saveDatabase(true, `Material ${data.nombre}`);
+  closeModal();
+  renderApp();
+}
+
+function deleteMaterialWithRecycle(matId) {
+  const m = getMaterialById(matId);
+  if (!m) return;
+  archiveToRecycleBin("material", m.id_material, m.nombre, m);
+  db.materiales = db.materiales.filter((x) => x.id_material !== matId);
+  saveDatabase(true, `Eliminar material ${m.nombre}`);
+  closeModal();
+  renderApp();
+}
+
+function openMaterialRestockModal(preselectId = "") {
+  const mats = db.materiales.filter((m) => m.activo !== false);
+  const accs = getBankAccounts();
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-cart-plus"></i> Comprar / Reponer Material</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="restock-form" class="modal-body" onsubmit="confirmMaterialRestock(event)">
+          <div class="form-field"><label>Material *</label><select id="res-mat" class="form-select">${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === preselectId ? "selected" : ""}>${escapeHtml(m.nombre)} (${m.stock_actual} ${m.unidad})</option>`).join("")}</select></div>
+          <div class="form-grid">
+            <div class="form-field"><label>Cantidad *</label><input id="res-qty" type="number" min="0.05" step="0.05" required class="form-input mono" /></div>
+            <div class="form-field"><label>Total Pagado ($) *</label><input id="res-total" type="number" min="0" step="0.01" required class="form-input mono" /></div>
+          </div>
+          <label style="display:flex; gap:7px; font-size:12.5px; font-weight:700;"><input type="checkbox" id="res-to-finance" checked style="width:16px; height:16px;" /> Registrar gasto en Finanzas</label>
+          <div class="form-field"><label>Cuenta</label><select id="res-account" class="form-select">${accs.map((a) => `<option value="${a.id}">${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select></div>
+          <div class="form-field"><label>Nota / Proveedor</label><input id="res-note" class="form-input" /></div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="restock-form" class="btn btn--success">Confirmar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function confirmMaterialRestock(e) {
+  e.preventDefault();
+  const mat = getMaterialById(document.getElementById("res-mat").value);
+  const qty = Number(document.getElementById("res-qty").value) || 0;
+  const tot = round2(document.getElementById("res-total").value);
+  if (!mat || qty <= 0) return;
+  const uCost = tot > 0 ? Math.round((tot / qty) * 1000) / 1000 : mat.costo_unitario;
+  mat.stock_actual = round2((Number(mat.stock_actual) || 0) + qty);
+  if (uCost > 0) mat.costo_unitario = uCost;
+  db.movimientos_materiales.unshift({ id_mov_mat: "MM-" + Date.now(), fecha_hora: getLocalDateTimeISO(), material_id: mat.id_material, material_nombre: mat.nombre, tipo: "compra", cantidad: qty, unidad: mat.unidad, costo_unitario: uCost, costo_total: tot, orden_id: "", codigo_orden: "", motivo: document.getElementById("res-note").value.trim() || "Reposición", usuario_nombre: currentUser.nombre, stock_resultante: mat.stock_actual });
+  if (document.getElementById("res-to-finance")?.checked && tot > 0) {
+    const acc = getBankAccounts().find((a) => a.id === document.getElementById("res-account").value) || getBankAccounts()[0];
+    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: "Compra de Materiales", concepto: `Compra ${qty} ${mat.unidad} ${mat.nombre}`, orden_id: "", codigo_orden: "", monto_usd: tot, monto_bs: round2(tot * (Number(db.config.tasaBcv) || 0)), tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: document.getElementById("res-note").value.trim() || "Compra", comprobante_foto: "", registrado_por: currentUser.nombre });
+  }
+  saveDatabase(true, `Compra ${mat.nombre}`);
+  closeModal();
+  renderApp();
+  showToast(`+${qty} ${mat.unidad} agregados a ${mat.nombre}.`, "ok");
+}
+
+function openMaterialAdjustModal(matId) {
+  const m = getMaterialById(matId);
+  if (!m) return;
+  Swal.fire({
+    title: `Merma / Ajuste: ${m.nombre}`,
+    html: `<div style="text-align:left; font-size:13px;"><label style="font-weight:700;">Cantidad a descontar:</label><input id="sw-adj-q" type="number" min="0.05" step="0.05" value="1" class="swal2-input" style="margin:6px 0; width:100%;" /><label style="font-weight:700;">Motivo:</label><input id="sw-adj-r" class="swal2-input" placeholder="Ej: Error de corte" style="margin:6px 0; width:100%;" /></div>`,
+    showCancelButton: true, confirmButtonColor: "#92365e", confirmButtonText: "Descontar"
+  }).then((r) => {
+    if (!r.isConfirmed) return;
+    const q = Number(document.getElementById("sw-adj-q")?.value || 0);
+    if (q <= 0) return;
+    m.stock_actual = Math.max(0, round2((Number(m.stock_actual) || 0) - q));
+    db.movimientos_materiales.unshift({ id_mov_mat: "MM-" + Date.now(), fecha_hora: getLocalDateTimeISO(), material_id: m.id_material, material_nombre: m.nombre, tipo: "merma", cantidad: -q, unidad: m.unidad, costo_unitario: Number(m.costo_unitario) || 0, costo_total: round2(q * (Number(m.costo_unitario) || 0)), orden_id: "", codigo_orden: "", motivo: document.getElementById("sw-adj-r")?.value.trim() || "Merma", usuario_nombre: currentUser.nombre, stock_resultante: m.stock_actual });
+    saveDatabase(true, `Merma ${m.nombre}`);
+    renderApp();
+  });
+}
+
+function openCustomListsModal() {
+  const cats = getWorkCategories(), themes = getWorkThemes(), units = getMaterialUnits();
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--lg">
+        <div class="modal-header"><h3><i class="fas fa-sliders"></i> Categorías, Temáticas y Unidades Editables</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          ${[
+            { key: "categorias_trabajo", title: "Categorías / Tipos de Trabajo", list: cats, badge: "badge--plum", inp: "cfg-new-cat", ph: "Ej: Sublimación / Acrílico Láser" },
+            { key: "tematicas", title: "Temáticas y Estilos", list: themes, badge: "badge--berry", inp: "cfg-new-theme", ph: "Ej: Princesas / Safari / Navidad" },
+            { key: "unidades_material", title: "Unidades de Medida", list: units, badge: "badge--info", inp: "cfg-new-unit", ph: "Ej: caja / docena / par" }
+          ].map((sec) => `
+            <div class="mat-bom-box">
+              <strong style="color:var(--text-brand);">${sec.title} (${sec.list.length})</strong>
+              <div style="display:flex; flex-wrap:wrap; gap:6px;">
+                ${sec.list.map((v, i) => `<span class="badge ${sec.badge}" style="padding:5px 10px;">${escapeHtml(v)} <button type="button" onclick="removeCustomListItem('${sec.key}', ${i})" style="border:none; background:none; color:inherit; font-weight:800; cursor:pointer; margin-left:4px;">×</button></span>`).join("")}
+              </div>
+              <div style="display:flex; gap:8px;">
+                <input id="${sec.inp}" class="form-input" placeholder="${sec.ph}" />
+                <button type="button" class="btn btn--plum btn--sm" onclick="addCustomListItem('${sec.key}', '${sec.inp}')"><i class="fas fa-plus"></i> Agregar</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn--plum" onclick="closeModal(); renderApp();">Listo</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function addCustomListItem(key, inputId) {
+  const val = (document.getElementById(inputId)?.value || "").trim();
+  if (!val) return;
+  if (!Array.isArray(db.config[key])) db.config[key] = [];
+  if (db.config[key].some((x) => normalizeText(x) === normalizeText(val))) { showToast("Ya existe.", "warn"); return; }
+  db.config[key].push(val);
+  saveDatabase(true, `Editar lista ${key}`);
+  openCustomListsModal();
+}
+
+function removeCustomListItem(key, idx) {
+  if (!Array.isArray(db.config[key]) || db.config[key].length <= 1) { showToast("Deja al menos 1 elemento.", "warn"); return; }
+  db.config[key].splice(idx, 1);
+  saveDatabase(true, `Quitar de ${key}`);
+  openCustomListsModal();
+}
+
+/* ============================================================================
+   12. FINANZAS COMPLETAS (CAJAS + TRANSFERENCIAS + CXC + CXP + RENTABILIDAD)
+   ============================================================================ */
+function renderFinancesScreen() {
+  const accounts = getBankAccounts();
+  const totalDisp = accounts.reduce((s, a) => s + Math.max(0, getAccountBalance(a.id)), 0);
+  const movs = (db.finanzas || []).filter((m) => matchesGlobalDateRange(m.fecha_hora));
+  const ing = round2(movs.filter((m) => m.tipo === "ingreso").reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  const egr = round2(movs.filter((m) => m.tipo === "egreso").reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  const pendingOrders = db.ordenes.filter((o) => o.estado !== "anulado" && Number(o.saldo_pendiente) > 0.01);
+  const totalCobrar = round2(pendingOrders.reduce((s, o) => s + Number(o.saldo_pendiente), 0));
+  const cxpPending = (db.cuentas_por_pagar || []).filter((c) => Number(c.saldo_pendiente) > 0.01);
+  const totalPagar = round2(cxpPending.reduce((s, c) => s + Number(c.saldo_pendiente), 0));
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title"><i class="fas fa-wallet"></i> Finanzas, Cuentas y Rentabilidad</h1>
+        <p class="page-subtitle">Cajas USD/Bs (BCV: Bs. ${Number(db.config.tasaBcv || 0).toFixed(2)}) · ${globalDateFrom || globalDateTo ? `${globalDateFrom || "Inicio"} → ${globalDateTo || "Hoy"}` : "Todo el historial"}</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn btn--outline btn--sm" onclick="openManageAccountsModal()"><i class="fas fa-building-columns"></i> Cuentas</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openAccountTransferModal()"><i class="fas fa-right-left"></i> Transferir</button>
+        <button type="button" class="btn btn--success btn--sm" onclick="openFinanceMoveModal('ingreso')"><i class="fas fa-plus"></i> Ingreso</button>
+        <button type="button" class="btn btn--berry btn--sm" onclick="openFinanceMoveModal('egreso')"><i class="fas fa-minus"></i> Gasto</button>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card" style="--kpi-accent:#542b5e;"><div class="kpi-icon"><i class="fas fa-vault"></i></div><div><div class="kpi-label">Total Disponible</div><div class="kpi-value">${fmtUsd(totalDisp)}</div><div class="kpi-sub">${fmtBs(totalDisp)}</div></div></div>
+      ${accounts.map((a) => {
+        const b = getAccountBalance(a.id);
+        return `<div class="kpi-card" style="--kpi-accent:${a.moneda === "VES" ? "#0284c7" : "#059669"};"><div class="kpi-icon"><i class="fas ${a.moneda === "VES" ? "fa-mobile-screen" : "fa-dollar-sign"}"></i></div><div><div class="kpi-label">${escapeHtml(a.nombre)}</div><div class="kpi-value" style="font-size:1.2rem;">${fmtUsd(b)}</div><div class="kpi-sub">${a.moneda === "VES" ? fmtBs(b) : "Divisa USD"}</div></div></div>`;
+      }).join("")}
+    </div>
+
+    <div class="filter-bar">
+      <button type="button" class="pill-tab ${financesSubTab === "diario" ? "active" : ""}" onclick="financesSubTab='diario'; renderApp();">Libro Diario (${movs.length})</button>
+      <button type="button" class="pill-tab ${financesSubTab === "cobrar" ? "active" : ""}" onclick="financesSubTab='cobrar'; renderApp();">Por Cobrar (${pendingOrders.length} · ${fmtUsd(totalCobrar)})</button>
+      <button type="button" class="pill-tab ${financesSubTab === "pagar" ? "active" : ""}" onclick="financesSubTab='pagar'; renderApp();">Por Pagar Proveedores (${cxpPending.length} · ${fmtUsd(totalPagar)})</button>
+      <button type="button" class="pill-tab ${financesSubTab === "rentabilidad" ? "active" : ""}" onclick="financesSubTab='rentabilidad'; renderApp();">Rentabilidad por Orden</button>
+    </div>
+
+    ${financesSubTab === "diario" ? `
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px,1fr)); gap:12px; margin-bottom:14px;">
+        <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">INGRESOS PERÍODO</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#10b981;">+${fmtUsd(ing)}</div></div>
+        <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">EGRESOS PERÍODO</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#dc2626;">-${fmtUsd(egr)}</div></div>
+        <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">BALANCE NETO</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:var(--text-brand);">${fmtUsd(round2(ing - egr))}</div></div>
+      </div>
+      <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
+        <thead><tr><th>Fecha</th><th>Tipo</th><th>Concepto</th><th>Cuenta</th><th>Monto</th><th>Ref.</th><th></th></tr></thead>
+        <tbody>
+          ${!movs.length ? `<tr><td colspan="7" style="text-align:center; padding:26px; color:var(--text-muted);">Sin movimientos en este rango.</td></tr>` : movs.map((m) => `
+            <tr>
+              <td class="mono" style="font-size:11.5px;">${escapeHtml(m.fecha_hora)}</td>
+              <td><span class="badge ${m.tipo === "ingreso" ? "badge--ok" : "badge--danger"}">${m.tipo === "ingreso" ? "Ingreso" : "Egreso"}</span></td>
+              <td><strong>${escapeHtml(m.concepto)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(m.categoria)} · ${escapeHtml(m.registrado_por || "")}</div></td>
+              <td>${escapeHtml(m.cuenta_nombre || m.cuenta_id)}</td>
+              <td class="mono" style="font-weight:800; color:${m.tipo === "ingreso" ? "#10b981" : "#dc2626"};">${m.tipo === "ingreso" ? "+" : "-"}${fmtUsd(m.monto_usd)}</td>
+              <td style="font-size:12px;">${escapeHtml(m.referencia || "—")} ${m.comprobante_foto ? `<button type="button" class="btn btn--outline btn--xs" onclick="openLightbox('${escapeHtml(getCleanDriveImageUrl(m.comprobante_foto))}','Comprobante')"><i class="fas fa-image"></i></button>` : ""}</td>
+              <td><button type="button" class="btn btn--danger btn--xs" onclick="deleteFinanceMove('${m.id_movimiento}')"><i class="fas fa-trash"></i></button></td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table></div></div>
+    ` : financesSubTab === "cobrar" ? `
+      <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
+        <thead><tr><th>#</th><th>Cliente</th><th>Trabajo</th><th>Total</th><th>Abonado</th><th>Saldo</th><th>Acciones</th></tr></thead>
+        <tbody>
+          ${!pendingOrders.length ? `<tr><td colspan="7" style="text-align:center; padding:26px; color:#10b981; font-weight:700;">¡Cero saldos pendientes!</td></tr>` : pendingOrders.map((o) => `
+            <tr>
+              <td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td>
+              <td><strong>${escapeHtml(o.nombre_cliente)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(o.telefono_cliente || "")}</div></td>
+              <td>${escapeHtml(o.titulo_trabajo)}</td>
+              <td class="mono">${fmtUsd(o.precio_venta)}</td>
+              <td class="mono" style="color:#10b981;">${fmtUsd(o.monto_abonado)}</td>
+              <td class="mono" style="color:#dc2626; font-weight:800;">${fmtUsd(o.saldo_pendiente)}</td>
+              <td><div style="display:flex; gap:6px;"><button type="button" class="btn btn--success btn--xs" onclick="openOrderPaymentModal('${o.id_orden}')"><i class="fas fa-dollar-sign"></i> Cobrar</button><button type="button" class="btn btn--outline btn--xs" onclick="openWhatsAppOrderModal('${o.id_orden}')"><i class="fab fa-whatsapp" style="color:#16a34a;"></i></button></div></td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table></div></div>
+    ` : financesSubTab === "pagar" ? renderCuentasPorPagarTab() : renderProfitabilityReport()}
+  `;
+}
+
+function renderCuentasPorPagarTab() {
+  const list = db.cuentas_por_pagar || [];
+  return `
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title"><i class="fas fa-truck-loading"></i> Cuentas por Pagar / Facturas a Proveedores</h2>
+        <button type="button" class="btn btn--berry btn--sm" onclick="openNewCxpModal()"><i class="fas fa-plus"></i> Nueva Cuenta por Pagar</button>
+      </div>
+      ${!list.length ? `<p style="text-align:center; padding:24px; color:var(--text-muted); font-size:13px;">No hay cuentas por pagar pendientes.</p>` : `
+        <div class="table-wrap"><table class="bc-table">
+          <thead><tr><th>Proveedor</th><th>Concepto</th><th>Total</th><th>Abonado</th><th>Saldo</th><th>Estado</th><th>Acciones</th></tr></thead>
+          <tbody>
+            ${list.map((c) => `
+              <tr>
+                <td><strong>${escapeHtml(c.proveedor)}</strong><div style="font-size:11px; color:var(--text-muted);">Vence: ${formatShortDate(c.fecha_vencimiento)}</div></td>
+                <td>${escapeHtml(c.concepto)}</td>
+                <td class="mono">${fmtUsd(c.monto_total)}</td>
+                <td class="mono" style="color:#10b981;">${fmtUsd(c.monto_abonado)}</td>
+                <td class="mono" style="color:${c.saldo_pendiente > 0 ? "#dc2626" : "#10b981"}; font-weight:800;">${fmtUsd(c.saldo_pendiente)}</td>
+                <td><span class="badge ${c.saldo_pendiente <= 0.01 ? "badge--ok" : "badge--warn"}">${c.saldo_pendiente <= 0.01 ? "Pagada" : "Pendiente"}</span></td>
+                <td><div style="display:flex; gap:5px;">
+                  ${c.saldo_pendiente > 0.01 ? `<button type="button" class="btn btn--success btn--xs" onclick="payCxpModal('${c.id_cxp}')">Abonar</button>` : ""}
+                  <button type="button" class="btn btn--danger btn--xs" onclick="deleteCxp('${c.id_cxp}')"><i class="fas fa-trash"></i></button>
+                </div></td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table></div>
+      `}
+    </div>
+  `;
+}
+
+function openNewCxpModal() {
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-file-invoice-dollar"></i> Nueva Cuenta por Pagar</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="cxp-form" class="modal-body" onsubmit="saveNewCxp(event)">
+          <div class="form-field"><label>Proveedor / Acreedor *</label><input id="cxp-prov" class="form-input" required placeholder="Ej: Maderas del Zulia / Importadora Vinil" /></div>
+          <div class="form-field"><label>Concepto *</label><input id="cxp-conc" class="form-input" required placeholder="Ej: Factura 5 láminas MDF + viniles" /></div>
+          <div class="form-grid">
+            <div class="form-field"><label>Monto Total ($) *</label><input id="cxp-tot" type="number" min="0.01" step="0.01" required class="form-input mono" /></div>
+            <div class="form-field"><label>Fecha Vencimiento</label><input id="cxp-vence" type="date" class="form-input mono" value="${getTodayISO()}" /></div>
+          </div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="cxp-form" class="btn btn--berry">Guardar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function saveNewCxp(e) {
+  e.preventDefault();
+  if (!Array.isArray(db.cuentas_por_pagar)) db.cuentas_por_pagar = [];
+  const tot = round2(document.getElementById("cxp-tot").value);
+  db.cuentas_por_pagar.unshift({ id_cxp: "CXP-" + Date.now(), proveedor: document.getElementById("cxp-prov").value.trim(), concepto: document.getElementById("cxp-conc").value.trim(), monto_total: tot, monto_abonado: 0, saldo_pendiente: tot, estado: "pendiente", fecha_registro: getTodayISO(), fecha_vencimiento: document.getElementById("cxp-vence").value, abonos: [] });
+  saveDatabase(true, "Nueva CxP");
+  closeModal();
+  renderApp();
+}
+
+function payCxpModal(cxpId) {
+  const c = (db.cuentas_por_pagar || []).find((x) => x.id_cxp === cxpId);
+  if (!c) return;
+  const accs = getBankAccounts();
+  Swal.fire({
+    title: `Abonar a ${c.proveedor}`,
+    html: `<div style="text-align:left; font-size:13px;"><p>Saldo: <strong>${fmtUsd(c.saldo_pendiente)}</strong></p><label style="font-weight:700;">Monto a pagar ($):</label><input id="sw-cxp-amt" type="number" step="0.01" value="${c.saldo_pendiente}" class="swal2-input" style="margin:6px 0; width:100%;" /><label style="font-weight:700;">Cuenta:</label><select id="sw-cxp-acc" class="swal2-input" style="margin:6px 0; width:100%;">${accs.map((a) => `<option value="${a.id}">${escapeHtml(a.nombre)}</option>`).join("")}</select></div>`,
+    showCancelButton: true, confirmButtonColor: "#059669", confirmButtonText: "Registrar Pago"
+  }).then((res) => {
+    if (!res.isConfirmed) return;
+    const amt = round2(document.getElementById("sw-cxp-amt")?.value || 0);
+    if (amt <= 0) return;
+    const acc = accs.find((a) => a.id === document.getElementById("sw-cxp-acc")?.value) || accs[0];
+    c.monto_abonado = round2((Number(c.monto_abonado) || 0) + amt);
+    c.saldo_pendiente = Math.max(0, round2(c.monto_total - c.monto_abonado));
+    c.estado = c.saldo_pendiente <= 0.01 ? "pagada" : "parcial";
+    if (!Array.isArray(c.abonos)) c.abonos = [];
+    c.abonos.push({ fecha: getTodayISO(), monto: amt, cuenta: acc.nombre });
+    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: "Pago a Proveedor", concepto: `Abono CxP: ${c.proveedor} (${c.concepto})`, orden_id: "", codigo_orden: "", monto_usd: amt, monto_bs: acc.moneda === "VES" ? round2(amt * (Number(db.config.tasaBcv) || 0)) : 0, tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: "Pago Proveedor", comprobante_foto: "", registrado_por: currentUser.nombre });
+    saveDatabase(true, `Pago CxP ${c.proveedor}`);
+    renderApp();
+    showToast(`Pago de ${fmtUsd(amt)} asentado.`, "ok");
+  });
+}
+
+function deleteCxp(cxpId) {
+  const c = (db.cuentas_por_pagar || []).find((x) => x.id_cxp === cxpId);
+  if (!c) return;
+  archiveToRecycleBin("cxp", c.id_cxp, `${c.proveedor}: ${c.concepto}`, c);
+  db.cuentas_por_pagar = db.cuentas_por_pagar.filter((x) => x.id_cxp !== cxpId);
+  saveDatabase(true, "Eliminar CxP");
+  renderApp();
+}
+
+function openAccountTransferModal() {
+  const accs = getBankAccounts();
+  if (accs.length < 2) { showToast("Necesitas al menos 2 cuentas para transferir.", "warn"); return; }
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-right-left"></i> Transferir entre Cuentas</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="trf-form" class="modal-body" onsubmit="confirmAccountTransfer(event)">
+          <div class="form-field"><label>Desde (Sale dinero)</label><select id="trf-from" class="form-select">${accs.map((a) => `<option value="${a.id}">${escapeHtml(a.nombre)} (${fmtUsd(getAccountBalance(a.id))})</option>`).join("")}</select></div>
+          <div class="form-field"><label>Hacia (Entra dinero)</label><select id="trf-to" class="form-select">${accs.map((a, i) => `<option value="${a.id}" ${i === 1 ? "selected" : ""}>${escapeHtml(a.nombre)} (${fmtUsd(getAccountBalance(a.id))})</option>`).join("")}</select></div>
+          <div class="form-field"><label>Monto equivalente ($ USD) *</label><input id="trf-amt" type="number" min="0.01" step="0.01" required class="form-input mono" /></div>
+          <div class="form-field"><label>Nota</label><input id="trf-note" class="form-input" placeholder="Ej: Cambio de Bs a divisas" /></div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="trf-form" class="btn btn--plum">Transferir</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function confirmAccountTransfer(e) {
+  e.preventDefault();
+  const fromId = document.getElementById("trf-from").value;
+  const toId = document.getElementById("trf-to").value;
+  const amt = round2(document.getElementById("trf-amt").value);
+  if (fromId === toId || amt <= 0) { showToast("Elige dos cuentas distintas y monto mayor a 0.", "warn"); return; }
+  const accFrom = getBankAccounts().find((a) => a.id === fromId);
+  const accTo = getBankAccounts().find((a) => a.id === toId);
+  if (!accFrom || !accTo) { showToast("Selecciona cuentas válidas.", "warn"); return; }
+  if (!accFrom || !accTo) { showToast("Selecciona cuentas válidas.", "warn"); return; }
+  if (!accFrom || !accTo) { showToast("Selecciona dos cuentas válidas.", "warn"); return; }
+  const note = document.getElementById("trf-note").value.trim() || "Transferencia interna";
+  const now = getLocalDateTimeISO();
+  const rate = Number(db.config.tasaBcv) || 0;
+  db.finanzas.unshift(
+    { id_movimiento: "FIN-" + Date.now() + "B", fecha_hora: now, tipo: "ingreso", categoria: "Transferencia Interna", concepto: `Recibido de ${accFrom.nombre}: ${note}`, orden_id: "", codigo_orden: "", monto_usd: amt, monto_bs: accTo.moneda === "VES" ? round2(amt * rate) : 0, tasa_bcv: rate, metodo_pago: "transferencia", cuenta_id: accTo.id, cuenta_nombre: accTo.nombre, referencia: "Traspaso", comprobante_foto: "", registrado_por: currentUser.nombre },
+    { id_movimiento: "FIN-" + Date.now() + "A", fecha_hora: now, tipo: "egreso", categoria: "Transferencia Interna", concepto: `Enviado a ${accTo.nombre}: ${note}`, orden_id: "", codigo_orden: "", monto_usd: amt, monto_bs: accFrom.moneda === "VES" ? round2(amt * rate) : 0, tasa_bcv: rate, metodo_pago: "transferencia", cuenta_id: accFrom.id, cuenta_nombre: accFrom.nombre, referencia: "Traspaso", comprobante_foto: "", registrado_por: currentUser.nombre }
+  );
+  saveDatabase(true, "Transferencia entre cuentas");
+  closeModal();
+  renderApp();
+  showToast(`Transferencia de ${fmtUsd(amt)} realizada.`, "ok");
+}
+
+function renderProfitabilityReport() {
+  const ords = getDateFilteredOrders().filter((o) => o.estado !== "anulado");
+  const totVenta = round2(ords.reduce((s, o) => s + Number(o.precio_venta || 0), 0));
+  const totMat = round2(ords.reduce((s, o) => s + Number(o.costo_materiales || 0), 0));
+  const totUtil = round2(totVenta - totMat);
+  const avgM = totVenta > 0 ? Math.round((totUtil / totVenta) * 100) : 0;
+  return `
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px,1fr)); gap:12px; margin-bottom:14px;">
+      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">VENTAS</small><div class="mono" style="font-size:1.25rem; font-weight:800;">${fmtUsd(totVenta)}</div></div>
+      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">MATERIALES</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#d97706;">${fmtUsd(totMat)}</div></div>
+      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">UTILIDAD NETA</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#10b981;">${fmtUsd(totUtil)} (${avgM}%)</div></div>
+    </div>
+    <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
+      <thead><tr><th>#</th><th>Trabajo</th><th>Tiempo</th><th>Venta</th><th>Materiales</th><th>Utilidad</th><th>Margen</th></tr></thead>
+      <tbody>
+        ${ords.map((o) => {
+          const m = o.precio_venta > 0 ? Math.round((o.utilidad_estimada / o.precio_venta) * 100) : 0;
+          return `<tr><td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td><td><strong>${escapeHtml(o.titulo_trabajo)}</strong></td><td class="mono">${formatTimerClock(o)}</td><td class="mono">${fmtUsd(o.precio_venta)}</td><td class="mono" style="color:#d97706;">${fmtUsd(o.costo_materiales)}</td><td class="mono" style="color:#10b981; font-weight:800;">${fmtUsd(o.utilidad_estimada)}</td><td><span class="badge ${m >= 50 ? "badge--ok" : "badge--warn"}">${m}%</span></td></tr>`;
+        }).join("")}
+      </tbody>
+    </table></div></div>
+  `;
+}
+
+function openOrderPaymentModal(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const accs = getBankAccounts();
+  tempPaymentLines = [{ cuenta_id: accs[0].id, monto_usd: round2(o.saldo_pendiente), referencia: "", comprobante_foto: "" }];
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-hand-holding-dollar"></i> Cobrar / Abonar — Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          <div style="display:flex; justify-content:space-between; padding:12px; border-radius:12px; background:var(--bg-subtle);">
+            <div><strong>${escapeHtml(o.nombre_cliente)}</strong><div style="font-size:12px; color:var(--text-muted);">${escapeHtml(o.titulo_trabajo)}</div></div>
+            <div style="text-align:right;"><small style="color:var(--text-muted);">Saldo</small><div class="mono" style="font-size:1.2rem; font-weight:800; color:#dc2626;">${fmtUsd(o.saldo_pendiente)}</div></div>
+          </div>
+          <div id="payment-lines-container" style="display:flex; flex-direction:column; gap:10px;"></div>
+          <button type="button" class="btn btn--outline btn--sm" onclick="addPaymentSplitLine('${o.id_orden}')" style="align-self:flex-start;"><i class="fas fa-plus"></i> Partida Doble (USD + Bs)</button>
+          <div id="payment-split-summary" class="mono" style="text-align:right; font-weight:800;"></div>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="button" class="btn btn--success" onclick="confirmOrderPayment('${o.id_orden}')"><i class="fas fa-check"></i> Confirmar Cobro</button></div>
+      </div>
+    </div>
+  `);
+  renderPaymentLinesUI(o.saldo_pendiente);
+}
+
+function renderPaymentLinesUI(saldoTotal) {
+  const box = document.getElementById("payment-lines-container");
+  if (!box) return;
+  const accs = getBankAccounts();
+  box.innerHTML = tempPaymentLines.map((line, i) => {
+    const acc = accs.find((a) => a.id === line.cuenta_id) || accs[0];
+    return `
+      <div class="mat-bom-box" style="padding:11px;">
+        <div style="display:flex; justify-content:space-between;"><strong style="color:var(--text-brand); font-size:12px;">Pago #${i + 1}</strong>${tempPaymentLines.length > 1 ? `<button type="button" class="btn btn--danger btn--xs" onclick="tempPaymentLines.splice(${i},1); renderPaymentLinesUI(${saldoTotal});">Quitar</button>` : ""}</div>
+        <div class="form-grid">
+          <div class="form-field"><label>Cuenta</label><select class="form-select" onchange="tempPaymentLines[${i}].cuenta_id=this.value; renderPaymentLinesUI(${saldoTotal});">${accs.map((a) => `<option value="${a.id}" ${a.id === line.cuenta_id ? "selected" : ""}>${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select></div>
+          <div class="form-field"><label>Monto $ ${acc.moneda === "VES" ? `(${fmtBs(line.monto_usd)})` : ""}</label><input type="number" min="0" step="0.01" class="form-input mono" value="${line.monto_usd}" oninput="tempPaymentLines[${i}].monto_usd=Number(this.value)||0; updatePaymentSplitTotal(${saldoTotal});" /></div>
+          <div class="form-field"><label>Referencia</label><input class="form-input" value="${escapeHtml(line.referencia)}" oninput="tempPaymentLines[${i}].referencia=this.value;" /></div>
+          <div class="form-field"><label>Comprobante</label><input type="file" accept="image/*" class="form-input" style="padding:6px;" onchange="uploadPaymentLineProof(${i}, this)" /></div>
+        </div>
+      </div>
+    `;
+  }).join("");
+  updatePaymentSplitTotal(saldoTotal);
+}
+
+function addPaymentSplitLine(orderId) {
+  const o = getOrderById(orderId);
+  const accs = getBankAccounts();
+  const used = tempPaymentLines.reduce((s, l) => s + (Number(l.monto_usd) || 0), 0);
+  const rem = Math.max(0, round2((o ? o.saldo_pendiente : 0) - used));
+  const nextAcc = accs.find((a) => a.id !== tempPaymentLines[0].cuenta_id) || accs[0];
+  tempPaymentLines.push({ cuenta_id: nextAcc.id, monto_usd: rem, referencia: "", comprobante_foto: "" });
+  renderPaymentLinesUI(o ? o.saldo_pendiente : 0);
+}
+
+function updatePaymentSplitTotal(saldoTotal) {
+  const el = document.getElementById("payment-split-summary");
+  if (!el) return;
+  const tot = round2(tempPaymentLines.reduce((s, l) => s + (Number(l.monto_usd) || 0), 0));
+  el.innerHTML = `Total a cobrar: <span style="color:#10b981;">${fmtUsd(tot)}</span> · Resta: ${fmtUsd(Math.max(0, round2(saldoTotal - tot)))}`;
+}
+
+async function uploadPaymentLineProof(idx, input) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const up = await uploadMediaSmart(await compressImageFile(f), "comprobante", "pago", "jpg");
+  tempPaymentLines[idx].comprobante_foto = up.url;
+  showToast("Comprobante listo.", "ok");
+}
+
+function confirmOrderPayment(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const valid = tempPaymentLines.filter((l) => Number(l.monto_usd) > 0);
+  if (!valid.length) return;
+  const rate = Number(db.config.tasaBcv) || 0;
+  let totalPaid = 0;
+  valid.forEach((l) => {
+    const amt = round2(l.monto_usd);
+    const acc = getBankAccounts().find((a) => a.id === l.cuenta_id) || getBankAccounts()[0];
+    totalPaid += amt;
+    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now() + Math.random().toString(36).slice(2, 4), fecha_hora: getLocalDateTimeISO(), tipo: "ingreso", categoria: totalPaid >= o.saldo_pendiente ? "Liquidación de Pedido" : "Abono de Pedido", concepto: `Pago Orden #${o.codigo_orden} — ${o.nombre_cliente}`, orden_id: o.id_orden, codigo_orden: o.codigo_orden, monto_usd: amt, monto_bs: acc.moneda === "VES" ? round2(amt * rate) : 0, tasa_bcv: rate, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: l.referencia || "Pago", comprobante_foto: l.comprobante_foto || "", registrado_por: currentUser.nombre });
+  });
+  o.monto_abonado = round2((Number(o.monto_abonado) || 0) + totalPaid);
+  recalcOrderFinancials(o);
+  addBitacoraSystemEntry(o, "pago", `${currentUser.nombre} cobró ${fmtUsd(totalPaid)}. Saldo: ${fmtUsd(o.saldo_pendiente)}.`);
+  saveDatabase(true, `Cobro #${o.codigo_orden}`);
+  closeModal();
+  renderApp();
+  showToast(`Cobro de ${fmtUsd(totalPaid)} registrado.`, "ok");
+}
+
+function openFinanceMoveModal(tipo = "egreso") {
+  const isIng = tipo === "ingreso";
+  const cats = isIng ? ["Venta Directa", "Abono de Pedido", "Diseño", "Otro Ingreso"] : ["Compra de Materiales", "Mantenimiento Máquinas", "Servicios / Local / Internet", "Empaque y Delivery", "Publicidad", "Pago Personal / Apoyo", "Retiro Socias", "Otro Gasto"];
+  const accs = getBankAccounts();
+  window.__tempFinPhoto = "";
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3>Registrar ${isIng ? "Ingreso" : "Gasto"}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="fin-move-form" class="modal-body" onsubmit="saveFinanceMoveModal(event, '${tipo}')">
+          <div class="form-field"><label>Categoría</label><select id="fm-cat" class="form-select">${cats.map((c) => `<option>${escapeHtml(c)}</option>`).join("")}</select></div>
+          <div class="form-field"><label>Concepto *</label><input id="fm-concepto" class="form-input" required /></div>
+          <div class="form-grid">
+            <div class="form-field"><label>Cuenta</label><select id="fm-cuenta" class="form-select">${accs.map((a) => `<option value="${a.id}">${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select></div>
+            <div class="form-field"><label>Monto ($) *</label><input id="fm-monto" type="number" min="0.01" step="0.01" required class="form-input mono" /></div>
+          </div>
+          <div class="form-field"><label>Referencia</label><input id="fm-ref" class="form-input" /></div>
+          <div class="form-field"><label>Comprobante</label><input type="file" accept="image/*" class="form-input" onchange="uploadTempFinanceProof(this)" /></div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="fin-move-form" class="btn ${isIng ? "btn--success" : "btn--berry"}">Guardar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+async function uploadTempFinanceProof(input) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const up = await uploadMediaSmart(await compressImageFile(f), "comprobante", "fin", "jpg");
+  window.__tempFinPhoto = up.url;
+  showToast("Comprobante adjunto.", "ok");
+}
+
+function saveFinanceMoveModal(e, tipo) {
+  e.preventDefault();
+  const acc = getBankAccounts().find((a) => a.id === document.getElementById("fm-cuenta").value) || getBankAccounts()[0];
+  const amt = round2(document.getElementById("fm-monto").value);
+  const rate = Number(db.config.tasaBcv) || 0;
+  db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo, categoria: document.getElementById("fm-cat").value, concepto: document.getElementById("fm-concepto").value.trim(), orden_id: "", codigo_orden: "", monto_usd: amt, monto_bs: acc.moneda === "VES" ? round2(amt * rate) : 0, tasa_bcv: rate, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: document.getElementById("fm-ref").value.trim(), comprobante_foto: window.__tempFinPhoto || "", registrado_por: currentUser.nombre });
+  saveDatabase(true, `Finanzas ${tipo}`);
+  closeModal();
+  renderApp();
+}
+
+function deleteFinanceMove(id) {
+  const m = db.finanzas.find((x) => x.id_movimiento === id);
+  if (!m) return;
+  archiveToRecycleBin("finanza", m.id_movimiento, m.concepto, m);
+  db.finanzas = db.finanzas.filter((x) => x.id_movimiento !== id);
+  saveDatabase(true, "Eliminar movimiento");
+  renderApp();
+}
+
+function openManageAccountsModal() {
+  const accs = getBankAccounts();
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-building-columns"></i> Cuentas y Cajas</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          ${accs.map((a) => `
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:9px 11px; border-radius:10px; background:var(--bg-subtle);">
+              <div><strong>${escapeHtml(a.nombre)}</strong> <span class="badge badge--plum">${a.moneda}</span><div style="font-size:11.5px; color:var(--text-muted);">Saldo: <strong>${fmtUsd(getAccountBalance(a.id))}</strong></div></div>
+              ${accs.length > 1 ? `<button type="button" class="btn btn--danger btn--xs" onclick="removeBankAccount('${a.id}')"><i class="fas fa-trash"></i></button>` : ""}
+            </div>
+          `).join("")}
+          <form onsubmit="addBankAccountModal(event)" style="display:flex; flex-direction:column; gap:8px; padding-top:10px; border-top:1px dashed var(--border-color);">
+            <input id="new-acc-name" class="form-input" required placeholder="Nueva cuenta (ej: Banesco Pago Móvil)" />
+            <div class="form-grid"><select id="new-acc-cur" class="form-select"><option value="USD">USD</option><option value="VES">VES</option></select><input id="new-acc-init" type="number" step="0.01" class="form-input mono" value="0" /></div>
+            <button type="submit" class="btn btn--plum btn--sm">+ Agregar Cuenta</button>
+          </form>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cerrar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function addBankAccountModal(e) {
+  e.preventDefault();
+  db.config.bancos_cuentas.push({ id: "CTA-" + Date.now(), nombre: document.getElementById("new-acc-name").value.trim(), moneda: document.getElementById("new-acc-cur").value, saldo_inicial: round2(document.getElementById("new-acc-init").value) });
+  saveDatabase(true, "Nueva cuenta");
+  openManageAccountsModal();
+  renderApp();
+}
+
+function removeBankAccount(id) {
+  db.config.bancos_cuentas = db.config.bancos_cuentas.filter((a) => a.id !== id);
+  saveDatabase(true, "Quitar cuenta");
+  openManageAccountsModal();
+  renderApp();
+}
+
+function openRatesModal() {
+  Swal.fire({
+    title: "Tasa Oficial BCV",
+    input: "number", inputValue: db.config.tasaBcv || 55, inputAttributes: { step: "0.01" },
+    showCancelButton: true, showDenyButton: true, confirmButtonText: "Guardar", denyButtonText: "🔄 Consultar BCV Online",
+    confirmButtonColor: "#542b5e", denyButtonColor: "#92365e"
+  }).then(async (res) => {
+    if (res.isDenied) { await fetchLiveBcvRate(false); renderApp(); return; }
+    if (res.isConfirmed && Number(res.value) > 0) {
+      db.config.tasaBcv = round2(res.value);
+      saveDatabase(true, "Tasa BCV");
+      updateTopbarRateLabel();
+      renderApp();
+    }
+  });
+}
+
+/* ============================================================================
+   13. CLIENTES SIMPLIFICADOS (NOMBRE, TELÉFONO +58, DIRECCIÓN) + EQUIPO
+   ============================================================================ */
+function renderClientsScreen() {
+  const q = normalizeText(globalSearchQuery);
+  const list = db.clientes.slice().sort((a, b) => String(a.nombre || "").localeCompare(String(b.nombre || ""), "es"))
+    .filter((c) => !q || normalizeText(`${c.nombre} ${c.telefono} ${c.direccion}`).includes(q));
+  return `
+    <div class="page-header">
+      <div><h1 class="page-title"><i class="fas fa-address-book"></i> Directorio de Clientes (A–Z)</h1><p class="page-subtitle">Nombre, teléfono WhatsApp (+58), dirección opcional e historial</p></div>
+      <div class="page-actions"><button type="button" class="btn btn--berry" onclick="openClientModal()"><i class="fas fa-user-plus"></i> Nuevo Cliente</button></div>
+    </div>
+    <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
+      <thead><tr><th>Cliente</th><th>Teléfono / WhatsApp</th><th>Dirección</th><th>Pedidos</th><th>Saldo</th><th>Acciones</th></tr></thead>
+      <tbody>
+        ${!list.length ? `<tr><td colspan="6" style="text-align:center; padding:26px; color:var(--text-muted);">Sin clientes registrados.</td></tr>` : list.map((c) => {
+          const ords = db.ordenes.filter((o) => o.estado !== "anulado" && (o.cliente_id === c.id_cliente || normalizeText(o.nombre_cliente) === normalizeText(c.nombre)));
+          const sal = round2(ords.reduce((s, o) => s + Number(o.saldo_pendiente || 0), 0));
+          const waNum = normalizePhoneWithCode(c.telefono);
+          return `
+            <tr>
+              <td><strong>${escapeHtml(c.nombre)}</strong></td>
+              <td class="mono">${escapeHtml(c.telefono || "—")}</td>
+              <td style="font-size:12.5px; color:var(--text-muted);">${escapeHtml(c.direccion || "—")}</td>
+              <td class="mono">${ords.length}</td>
+              <td class="mono" style="color:${sal > 0 ? "#dc2626" : "#10b981"}; font-weight:700;">${fmtUsd(sal)}</td>
+              <td><div style="display:flex; gap:5px;">
+                ${waNum ? `<a href="https://wa.me/${waNum}" target="_blank" class="btn btn--outline btn--xs"><i class="fab fa-whatsapp" style="color:#16a34a;"></i></a>` : ""}
+                <button type="button" class="btn btn--outline btn--xs" onclick="openClientModal('${c.id_cliente}')"><i class="fas fa-pen"></i></button>
+              </div></td>
+            </tr>
+          `;
+        }).join("")}
+      </tbody>
+    </table></div></div>
+  `;
+}
+
+function openClientModal(cid = null) {
+  const c = cid ? db.clientes.find((x) => x.id_cliente === cid) : null;
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-user"></i> ${c ? "Editar Cliente" : "Nuevo Cliente"}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="cli-form" class="modal-body" onsubmit="saveClientModal(event, '${c ? c.id_cliente : ""}')">
+          <div class="form-field"><label>Nombre de la Persona *</label><input id="cl-nom" class="form-input" required value="${escapeHtml(c ? c.nombre : "")}" /></div>
+          <div class="form-field">
+            <label>Teléfono / WhatsApp *</label>
+            <div class="inline-add-field">
+              <select id="cl-cc" class="form-select" style="width:128px; flex:none;">${COUNTRY_CODES.map((x) => `<option value="${x.code}" ${x.code === (db.config.codigoPaisDefault || "58") ? "selected" : ""}>${x.label}</option>`).join("")}</select>
+              <input id="cl-tel" class="form-input" required placeholder="Ej: 0414-5551234" value="${escapeHtml(c ? c.telefono : "")}" />
+            </div>
+          </div>
+          <div class="form-field"><label>Dirección / Zona (Opcional)</label><input id="cl-dir" class="form-input" placeholder="Ej: Zona Norte / Maracaibo" value="${escapeHtml(c ? (c.direccion || "") : "")}" /></div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="cli-form" class="btn btn--berry">Guardar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function saveClientModal(e, cid) {
+  e.preventDefault();
+  const cc = document.getElementById("cl-cc")?.value || "58";
+  const obj = {
+    nombre: document.getElementById("cl-nom").value.trim(),
+    telefono: formatDisplayPhone(normalizePhoneWithCode(document.getElementById("cl-tel").value.trim(), cc)),
+    direccion: document.getElementById("cl-dir").value.trim()
+  };
+  if (cid) Object.assign(db.clientes.find((x) => x.id_cliente === cid) || {}, obj);
+  else db.clientes.push({ id_cliente: "CLI-" + Date.now(), fecha_registro: getTodayISO(), ...obj });
+  saveDatabase(true, `Cliente ${obj.nombre}`);
+  closeModal();
+  renderApp();
+}
+
+function renderTeamScreen() {
+  return `
+    <div class="page-header">
+      <div><h1 class="page-title"><i class="fas fa-users-gear"></i> Equipo y Ajustes del Sistema</h1><p class="page-subtitle">Perfiles, categorías/temáticas, mensajes WhatsApp, correlativo y nube</p></div>
+      <div class="page-actions">
+        <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Mensajes WhatsApp</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías / Temáticas</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCloudSyncModal()"><i class="fas fa-cloud"></i> Sheets / Correlativo</button>
+        <button type="button" class="btn btn--berry" onclick="openUserModal()"><i class="fas fa-user-plus"></i> Nuevo Perfil</button>
+      </div>
+    </div>
+    <div class="orders-grid">
+      ${db.usuarios.map((u) => {
+        const assigned = db.ordenes.filter((o) => o.responsable_id === u.id_usuario && o.estado !== "anulado");
+        const minsTot = assigned.reduce((s, o) => s + getOrderLiveMinutes(o), 0);
+        return `
+          <div class="order-card" style="${u.activo === false ? "opacity:0.6;" : ""}">
+            <div style="display:flex; align-items:center; gap:12px;">
+              <div class="quick-profile-avatar" style="width:46px; height:46px; font-size:16px;">${escapeHtml(getUserInitials(u.nombre))}</div>
+              <div style="flex:1;"><h3>${escapeHtml(u.nombre)}</h3><span class="badge ${u.rol === "admin" ? "badge--berry" : u.rol === "jefe" ? "badge--plum" : "badge--info"}">${escapeHtml(u.rol_label || u.rol)}</span></div>
+            </div>
+            <div style="font-size:12px; color:var(--text-secondary);">${escapeHtml(u.especialidad || "")}</div>
+            <div class="order-metrics-strip">
+              <div class="order-metric-cell"><small>Activas</small><strong>${assigned.filter((o) => o.estado !== "entregado").length}</strong></div>
+              <div class="order-metric-cell"><small>Entregadas</small><strong>${assigned.filter((o) => o.estado === "entregado").length}</strong></div>
+              <div class="order-metric-cell"><small>Tiempo</small><strong>${formatDurationMin(minsTot)}</strong></div>
+            </div>
+            <div class="order-card-actions" style="justify-content:space-between;">
+              <span class="mono" style="font-size:11.5px; color:var(--text-muted);">PIN: ${isAdmin(currentUser) ? escapeHtml(u.pin) : "••••••"}</span>
+              <button type="button" class="btn btn--outline btn--xs" onclick="openUserModal('${u.id_usuario}')"><i class="fas fa-pen"></i> Editar</button>
+            </div>
+          </div>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+function openUserModal(uid = null) {
+  const u = uid ? getUserById(uid) : null;
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-user-shield"></i> ${u ? "Editar Perfil" : "Nuevo Perfil"}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="usr-form" class="modal-body" onsubmit="saveUserModal(event, '${u ? u.id_usuario : ""}')">
+          <div class="form-field"><label>Nombre *</label><input id="u-nom" class="form-input" required value="${escapeHtml(u ? u.nombre : "")}" /></div>
+          <div class="form-grid">
+            <div class="form-field"><label>Rol</label><select id="u-rol" class="form-select"><option value="colaborador" ${(!u || u.rol === "colaborador") ? "selected" : ""}>Colaborador Taller</option><option value="jefe" ${(u && u.rol === "jefe") ? "selected" : ""}>Jefe / Dirección</option>${isAdmin(currentUser) ? `<option value="admin" ${(u && u.rol === "admin") ? "selected" : ""}>Administrador</option>` : ""}</select></div>
+            <div class="form-field"><label>PIN *</label><input id="u-pin" class="form-input mono" required value="${escapeHtml(u ? u.pin : "")}" /></div>
+          </div>
+          <div class="form-field"><label>Cargo Visible</label><input id="u-label" class="form-input" value="${escapeHtml(u ? (u.rol_label || "") : "Colaborador Taller")}" /></div>
+          <div class="form-field"><label>Especialidad</label><input id="u-esp" class="form-input" value="${escapeHtml(u ? (u.especialidad || "") : "")}" /></div>
+          <label style="display:flex; gap:8px; font-size:13px; font-weight:700;"><input type="checkbox" id="u-activo" ${(!u || u.activo !== false) ? "checked" : ""} style="width:16px; height:16px;" /> Perfil activo</label>
+        </form>
+        <div class="modal-footer" style="justify-content:space-between;">
+          <div>${(u && u.id_usuario !== currentUser.id_usuario && isAdmin(currentUser)) ? `<button type="button" class="btn btn--danger btn--sm" onclick="deleteUserProfile('${u.id_usuario}')"><i class="fas fa-trash"></i></button>` : ""}</div>
+          <div style="display:flex; gap:8px;"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="usr-form" class="btn btn--berry">Guardar</button></div>
+        </div>
+      </div>
+    </div>
+  `);
+}
+
+function saveUserModal(e, uid) {
+  e.preventDefault();
+  const rol = document.getElementById("u-rol").value;
+  const obj = { nombre: document.getElementById("u-nom").value.trim(), rol, rol_label: document.getElementById("u-label").value.trim() || rol, pin: document.getElementById("u-pin").value.trim(), especialidad: document.getElementById("u-esp").value.trim(), activo: Boolean(document.getElementById("u-activo").checked) };
+  if (uid) { Object.assign(getUserById(uid) || {}, obj); if (currentUser && currentUser.id_usuario === uid) Object.assign(currentUser, obj); }
+  else db.usuarios.push({ id_usuario: "USR-" + Date.now(), telefono: "", fecha_ingreso: getTodayISO(), ...obj });
+  saveDatabase(true, `Perfil ${obj.nombre}`);
+  closeModal();
+  renderApp();
+}
+
+function deleteUserProfile(uid) {
+  const u = getUserById(uid);
+  if (!u) return;
+  archiveToRecycleBin("usuario", u.id_usuario, u.nombre, u);
+  db.usuarios = db.usuarios.filter((x) => x.id_usuario !== uid);
+  saveDatabase(true, `Eliminar perfil ${u.nombre}`);
+  closeModal();
+  renderApp();
+}
+
+function openProfileModal() {
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-user-circle"></i> ${escapeHtml(currentUser.nombre)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="my-pin-form" class="modal-body" onsubmit="saveMyPinChange(event)">
+          <div style="font-size:13px; color:var(--text-secondary);">Rol: <strong>${escapeHtml(currentUser.rol_label || currentUser.rol)}</strong></div>
+          <div class="form-field"><label>Cambiar mi PIN personal</label><input id="my-new-pin" type="password" inputmode="numeric" required class="form-input mono" placeholder="Nuevo PIN (4 a 6 dígitos)" /></div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="submit" class="btn btn--plum btn--sm"><i class="fas fa-key"></i> Actualizar PIN</button>
+            ${isManager(currentUser) ? `<button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Plantillas WhatsApp</button>` : ""}
+          </div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cerrar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function saveMyPinChange(e) {
+  e.preventDefault();
+  const np = document.getElementById("my-new-pin").value.trim();
+  if (np.length < 4) { showToast("Usa mínimo 4 dígitos.", "warn"); return; }
+  const u = getUserById(currentUser.id_usuario);
+  if (u) u.pin = np;
+  currentUser.pin = np;
+  saveDatabase(true, "Cambio PIN");
+  closeModal();
+  showToast("PIN actualizado.", "ok");
+}
+
+/* ============================================================================
+   14. BITÁCORA + PLANTILLAS WHATSAPP EDITABLES + PDF + NUBE / CORRELATIVO
+   ============================================================================ */
+function addBitacoraSystemEntry(order, tipo, mensaje) {
+  db.bitacora.push({ id_mensaje: "BIT-" + Date.now() + Math.random().toString(36).slice(2, 4), orden_id: order.id_orden, codigo_orden: order.codigo_orden, autor_id: currentUser ? currentUser.id_usuario : "SYS", autor_nombre: currentUser ? currentUser.nombre : "Sistema", autor_rol: currentUser ? currentUser.rol : "sys", tipo_evento: tipo, mensaje, foto_adjunta_url: "", fecha_hora: getLocalDateTimeISO() });
+}
+
+function openBitacoraModal(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  if (!db.config.bitacora_lecturas) db.config.bitacora_lecturas = {};
+  if (!db.config.bitacora_lecturas[currentUser.id_usuario]) db.config.bitacora_lecturas[currentUser.id_usuario] = {};
+  db.config.bitacora_lecturas[currentUser.id_usuario][orderId] = Date.now();
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+  updateNotificationBell();
+
+  const msgs = (db.bitacora || []).filter((b) => b.orden_id === orderId);
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-comments"></i> Bitácora — Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body" style="max-height:55dvh;">
+          ${!msgs.length ? `<div style="text-align:center; padding:20px; color:var(--text-muted);">Sin notas todavía.</div>` : msgs.map((m) => `
+            <div style="padding:10px 12px; border-radius:11px; background:var(--bg-subtle); border:1px solid var(--border-subtle);">
+              <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text-muted);"><strong>${escapeHtml(m.autor_nombre)}</strong><span class="mono">${escapeHtml(m.fecha_hora)}</span></div>
+              <div style="font-size:13px; margin-top:3px;">${escapeHtml(m.mensaje)}</div>
+            </div>
+          `).join("")}
+        </div>
+        <form class="modal-footer" style="justify-content:stretch;" onsubmit="sendBitacoraMessage(event, '${o.id_orden}')">
+          <input id="bit-msg-input" class="form-input" style="flex:1;" required placeholder="Escribir nota o avance..." />
+          <button type="submit" class="btn btn--berry"><i class="fas fa-paper-plane"></i></button>
+        </form>
+      </div>
+    </div>
+  `);
+}
+
+function sendBitacoraMessage(e, orderId) {
+  e.preventDefault();
+  const o = getOrderById(orderId);
+  const txt = document.getElementById("bit-msg-input")?.value.trim();
+  if (!o || !txt) return;
+  addBitacoraSystemEntry(o, "nota", txt);
+  saveDatabase(true, `Bitácora #${o.codigo_orden}`);
+  openBitacoraModal(orderId);
+}
+
+function renderWaTemplateForOrder(o, tplKey) {
+  const tpls = getWhatsAppTemplates();
+  const raw = tpls[tplKey] || tpls.cotizacion;
+  const itemsList = (o.items && o.items.length)
+    ? o.items.map((it) => `• ${it.por_cantidad && it.cantidad > 1 ? `${it.cantidad}× ` : ""}${it.nombre} (${fmtUsd(it.subtotal)})`).join("\n")
+    : `• ${o.titulo_trabajo}`;
+  return raw
+    .replace(/\{cliente\}/g, o.nombre_cliente || "")
+    .replace(/\{codigo\}/g, o.codigo_orden || "")
+    .replace(/\{trabajo\}/g, o.titulo_trabajo || "")
+    .replace(/\{items\}/g, itemsList)
+    .replace(/\{entrega\}/g, `${formatShortDate(o.fecha_entrega)} (${o.hora_entrega || "Por acordar"})`)
+    .replace(/\{total\}/g, fmtUsd(o.precio_venta))
+    .replace(/\{total_bs\}/g, fmtBs(o.precio_venta))
+    .replace(/\{abonado\}/g, fmtUsd(o.monto_abonado))
+    .replace(/\{saldo\}/g, fmtUsd(o.saldo_pendiente))
+    .replace(/\{saldo_bs\}/g, fmtBs(o.saldo_pendiente))
+    .replace(/\{estado\}/g, getStateMeta(o.estado).label);
+}
+
+function openWhatsAppOrderModal(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const defKey = o.estado === "cotizacion" ? "cotizacion" : o.estado === "listo" ? "listo" : "confirmacion";
+  const initialMsg = renderWaTemplateForOrder(o, defKey);
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fab fa-whatsapp"></i> Enviar WhatsApp — Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+            <button type="button" class="pill-tab ${defKey === "cotizacion" ? "active" : ""}" onclick="switchWaOrderPreview('${o.id_orden}', 'cotizacion', this)">Cotización</button>
+            <button type="button" class="pill-tab ${defKey === "confirmacion" ? "active" : ""}" onclick="switchWaOrderPreview('${o.id_orden}', 'confirmacion', this)">Pedido Confirmado</button>
+            <button type="button" class="pill-tab ${defKey === "listo" ? "active" : ""}" onclick="switchWaOrderPreview('${o.id_orden}', 'listo', this)">Listo p/ Retirar</button>
+            <button type="button" class="btn btn--outline btn--xs" style="margin-left:auto;" onclick="openWhatsAppTemplatesModal()"><i class="fas fa-pen"></i> Editar Plantillas</button>
+          </div>
+          <div class="form-field">
+            <label>Teléfono del Cliente (Código país + número)</label>
+            <div class="inline-add-field">
+              <select id="wa-send-cc" class="form-select" style="width:130px; flex:none;">${COUNTRY_CODES.map((c) => `<option value="${c.code}" ${c.code === (db.config.codigoPaisDefault || "58") ? "selected" : ""}>${c.label}</option>`).join("")}</select>
+              <input id="wa-send-phone" class="form-input mono" value="${escapeHtml(o.telefono_cliente || "")}" placeholder="0414-5551234" />
+            </div>
+          </div>
+          <div class="form-field">
+            <label>Mensaje (puedes editarlo antes de enviar)</label>
+            <textarea id="wa-send-text" class="form-textarea" style="min-height:175px;">${escapeHtml(initialMsg)}</textarea>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn--outline" onclick="copyTextToClipboard(document.getElementById('wa-send-text').value)"><i class="fas fa-copy"></i> Copiar</button>
+          <button type="button" class="btn btn--success" onclick="launchWhatsAppFromModal()"><i class="fab fa-whatsapp"></i> Abrir en WhatsApp</button>
+        </div>
+      </div>
+    </div>
+  `);
+}
+
+function switchWaOrderPreview(orderId, tplKey, btn) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const ta = document.getElementById("wa-send-text");
+  if (ta) ta.value = renderWaTemplateForOrder(o, tplKey);
+  if (btn && btn.parentElement) {
+    btn.parentElement.querySelectorAll(".pill-tab").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+  }
+}
+
+function launchWhatsAppFromModal() {
+  const cc = document.getElementById("wa-send-cc")?.value || "58";
+  const phone = normalizePhoneWithCode(document.getElementById("wa-send-phone")?.value || "", cc);
+  const text = document.getElementById("wa-send-text")?.value || "";
+  window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, "_blank");
+}
+
+function openWhatsAppTemplatesModal() {
+  const t = getWhatsAppTemplates();
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--lg">
+        <div class="modal-header"><h3><i class="fab fa-whatsapp"></i> Personalizar Mensajes Predeterminados de WhatsApp</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="wa-tpl-form" class="modal-body" onsubmit="saveWhatsAppTemplatesModal(event)">
+          <div style="font-size:12px; color:var(--text-muted); background:var(--bg-subtle); padding:10px; border-radius:10px;">
+            Variables disponibles: <code>{cliente}</code> <code>{codigo}</code> <code>{trabajo}</code> <code>{items}</code> <code>{entrega}</code> <code>{total}</code> <code>{total_bs}</code> <code>{abonado}</code> <code>{saldo}</code> <code>{saldo_bs}</code>
+          </div>
+          <div class="form-field"><label>Código de País por Defecto</label><select id="wat-cc" class="form-select">${COUNTRY_CODES.map((c) => `<option value="${c.code}" ${c.code === (db.config.codigoPaisDefault || "58") ? "selected" : ""}>${c.label}</option>`).join("")}</select></div>
+          <div class="form-field"><label>1. Plantilla Cotización</label><textarea id="wat-cot" class="form-textarea" style="min-height:110px;">${escapeHtml(t.cotizacion)}</textarea></div>
+          <div class="form-field"><label>2. Plantilla Confirmación de Pedido</label><textarea id="wat-conf" class="form-textarea" style="min-height:110px;">${escapeHtml(t.confirmacion)}</textarea></div>
+          <div class="form-field"><label>3. Plantilla Pedido Listo / Retiro</label><textarea id="wat-listo" class="form-textarea" style="min-height:100px;">${escapeHtml(t.listo)}</textarea></div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="wa-tpl-form" class="btn btn--berry"><i class="fas fa-save"></i> Guardar Plantillas</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function saveWhatsAppTemplatesModal(e) {
+  e.preventDefault();
+  db.config.codigoPaisDefault = document.getElementById("wat-cc").value;
+  db.config.wa_templates = {
+    cotizacion: document.getElementById("wat-cot").value,
+    confirmacion: document.getElementById("wat-conf").value,
+    listo: document.getElementById("wat-listo").value
+  };
+  saveDatabase(true, "Plantillas WhatsApp");
+  closeModal();
+  showToast("Plantillas de WhatsApp guardadas.", "ok");
+}
+
+function printOrderBudgetPdf(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const logoAbs = new URL("./logo_bauhaus.jpg", window.location.href).href;
+  const html = `<!doctype html><html lang="es"><head><meta charset="UTF-8" /><title>Bauhaus Craft — Orden #${escapeHtml(o.codigo_orden)}</title><style>body{font-family:'Segoe UI',Arial,sans-serif;color:#26172b;padding:28px;max-width:780px;margin:0 auto}.head{display:flex;align-items:center;justify-content:space-between;border-bottom:3px solid #542b5e;padding-bottom:14px;margin-bottom:18px}.brand{display:flex;align-items:center;gap:14px}.brand img{width:68px;height:68px;border-radius:14px;object-fit:cover;border:2px solid #a66aa8}.code{background:#f7f1fa;border:1.5px solid #a66aa8;color:#542b5e;padding:8px 14px;border-radius:10px;font-weight:800}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;background:#f9f6fb;padding:12px;border-radius:10px;margin-bottom:16px;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th{background:#542b5e;color:#fff;padding:8px 10px;text-align:left}td{padding:8px 10px;border-bottom:1px solid #e3d2ea}.tot{margin-top:16px;text-align:right;font-size:14px}.big{font-size:18px;font-weight:800;color:#92365e}</style></head><body><div class="head"><div class="brand"><img src="${logoAbs}" /><div><h1 style="margin:0;color:#542b5e;font-size:21px;">BAUHAUS CRAFT</h1><div style="font-size:12px;color:#7c6883;">Papelería Creativa · Madera · Vinil · Cartulinas · Encuadernados · Displays</div></div></div><div class="code">ORDEN #${escapeHtml(o.codigo_orden)}</div></div><div class="grid"><div><strong>Cliente:</strong> ${escapeHtml(o.nombre_cliente)}</div><div><strong>Teléfono:</strong> ${escapeHtml(o.telefono_cliente || "—")}</div><div><strong>Tomado:</strong> ${formatShortDate(o.fecha_toma_pedido)}</div><div><strong>Entrega:</strong> ${formatShortDate(o.fecha_entrega)} (${escapeHtml(o.hora_entrega || "")})</div></div><table><thead><tr><th>Trabajo</th><th>Cant.</th><th style="text-align:right;">Subtotal USD</th></tr></thead><tbody>${(o.items || []).map((it) => `<tr><td><strong>${escapeHtml(it.nombre)}</strong></td><td>${it.por_cantidad ? it.cantidad : 1}</td><td style="text-align:right;">${fmtUsd(it.subtotal)}</td></tr>`).join("")}</tbody></table>${o.descripcion ? `<p style="font-size:12.5px;margin-top:10px;"><strong>Detalles:</strong> ${escapeHtml(o.descripcion)}</p>` : ""}<div class="tot"><div>Total: <strong>${fmtUsd(o.precio_venta)}</strong> (${fmtBs(o.precio_venta)})</div><div>Abonado: <strong>${fmtUsd(o.monto_abonado)}</strong></div><div class="big">Saldo Pendiente: ${fmtUsd(o.saldo_pendiente)} (${fmtBs(o.saldo_pendiente)})</div></div></body></html>`;
+  const w = window.open("", "_blank");
+  if (!w) return;
+  w.document.write(html);
+  w.document.close();
+  setTimeout(() => w.print(), 350);
+  if (GAS_API_URL) callGasApi({ action: "save_order_pdf", html, fileName: `${o.nombre_cliente}_Orden_${o.codigo_orden}`, orderDate: o.fecha_toma_pedido }).catch(() => {});
+}
+
+function openCloudSyncModal() {
+  const recycleCount = (db.papelera_respaldo || []).length;
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-cloud"></i> Google Sheets, Drive, Correlativo y Respaldos</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          <div class="mat-bom-box">
+            <strong style="color:var(--text-brand);"><i class="fas fa-link"></i> URL Google Apps Script (Code.gs)</strong>
+            <input id="gas-url-input" class="form-input mono" style="font-size:12px;" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(GAS_API_URL)}" />
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn btn--berry btn--sm" onclick="saveAndTestGasUrl()"><i class="fas fa-plug"></i> Guardar y Conectar</button>
+              ${GAS_API_URL ? `<button type="button" class="btn btn--plum btn--sm" onclick="flushCloudPush(true,'Subida manual')">Subir Todo</button><button type="button" class="btn btn--outline btn--sm" onclick="pullFromCloud(false)">Descargar</button>` : ""}
+            </div>
+          </div>
+
+          <div class="mat-bom-box">
+            <strong style="color:var(--text-brand);"><i class="fas fa-hashtag"></i> Siguiente Número Correlativo de Orden</strong>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <input id="cfg-correlativo-next" type="number" min="1" step="1" class="form-input mono" style="width:130px;" value="${Number(db.config.correlativoOrden || 1)}" />
+              <button type="button" class="btn btn--plum btn--sm" onclick="saveCorrelativoSetting()">Actualizar (Próxima: #${formatOrderCode(db.config.correlativoOrden || 1)})</button>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="card" style="padding:12px;"><strong style="font-size:13px;">Copia JSON Local</strong><div style="display:flex; gap:6px; margin-top:8px;"><button type="button" class="btn btn--outline btn--xs" onclick="exportLocalJsonBackup()">Exportar</button><label class="btn btn--outline btn--xs" style="cursor:pointer;">Importar<input type="file" accept=".json" style="display:none;" onchange="importLocalJsonBackup(this)" /></label></div></div>
+            <div class="card" style="padding:12px;"><strong style="font-size:13px;">Papelera (${recycleCount})</strong><div style="margin-top:8px;"><button type="button" class="btn btn--warning btn--xs" onclick="openRecycleBinModal()">Abrir Papelera</button></div></div>
+          </div>
+
+          ${isManager(currentUser) ? `
+            <div class="alert-banner alert-banner--warn" style="margin-bottom:0;">
+              <div><strong>Puesta en Cero (Arrancar en #001):</strong> Borra órdenes, clientes y finanzas demo conservando perfiles e inventario.</div>
+              <button type="button" class="btn btn--danger btn--xs" onclick="confirmResetDemoData()"><i class="fas fa-broom"></i> Poner en Cero</button>
+            </div>
+          ` : ""}
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn--plum" onclick="closeModal()">Cerrar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function saveCorrelativoSetting() {
+  const n = Math.max(1, parseInt(document.getElementById("cfg-correlativo-next")?.value, 10) || 1);
+  db.config.correlativoOrden = n;
+  saveDatabase(true, `Correlativo -> ${formatOrderCode(n)}`);
+  openCloudSyncModal();
+  showToast(`Próxima orden será #${formatOrderCode(n)}.`, "ok");
+}
+
+async function saveAndTestGasUrl() {
+  const raw = (document.getElementById("gas-url-input")?.value || "").trim();
+  if (!raw) { GAS_API_URL = ""; localStorage.removeItem(GAS_URL_KEY); updateCloudSyncBadge("local", "Modo Borrador"); openCloudSyncModal(); return; }
+  GAS_API_URL = raw; localStorage.setItem(GAS_URL_KEY, raw);
+  try {
+    const res = await callGasApi({ action: "ping" }, 15000);
+    if (res && res.success) { showToast("✅ ¡Conectado a Google Sheets y Drive!", "ok"); await pullFromCloud(false); openCloudSyncModal(); }
+    else throw new Error("Respuesta inválida");
+  } catch (err) { showToast("Error de conexión: " + err.message, "error"); }
+}
+
+function openRecycleBinModal() {
+  const list = db.papelera_respaldo || [];
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-trash-arrow-up"></i> Papelera de Recuperación</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          ${!list.length ? `<p style="text-align:center; padding:24px; color:var(--text-muted);">Papelera vacía.</p>` : list.map((item) => `
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:9px 12px; border-radius:10px; background:var(--bg-subtle);">
+              <div><span class="badge badge--plum">${escapeHtml(item.tipo_entidad)}</span> <strong>${escapeHtml(item.etiqueta)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(item.eliminado_por)} · ${escapeHtml(item.fecha_eliminacion)}</div></div>
+              <button type="button" class="btn btn--success btn--xs" onclick="restoreFromRecycleBin('${item.id_eliminado}')">Restaurar</button>
+            </div>
+          `).join("")}
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="openCloudSyncModal()">Volver</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function restoreFromRecycleBin(delId) {
+  const idx = (db.papelera_respaldo || []).findIndex((x) => x.id_eliminado === delId);
+  if (idx === -1) return;
+  const entry = db.papelera_respaldo[idx];
+  const d = entry.datos || {};
+  if (entry.tipo_entidad === "material") db.materiales.unshift(d);
+  else if (entry.tipo_entidad === "trabajo_catalogo") db.plantillas_productos.unshift(d);
+  else if (entry.tipo_entidad === "finanza") db.finanzas.unshift(d);
+  else if (entry.tipo_entidad === "cxp") db.cuentas_por_pagar.unshift(d);
+  else if (entry.tipo_entidad === "usuario") db.usuarios.push(d);
+  db.papelera_respaldo.splice(idx, 1);
+  saveDatabase(true, `Restaurar ${entry.etiqueta}`);
+  openRecycleBinModal();
+  renderApp();
+}
+
+function confirmResetDemoData() {
+  Swal.fire({
+    icon: "question", title: "¿Poner en cero y arrancar en #001?",
+    text: "Se limpian órdenes, clientes, finanzas, CxP y compras demo. Se conservan los 4 perfiles y el inventario.",
+    showCancelButton: true, confirmButtonColor: "#92365e", confirmButtonText: "Sí, poner en cero"
+  }).then((res) => {
+    if (!res.isConfirmed) return;
+    db.ordenes = []; db.clientes = []; db.finanzas = []; db.cuentas_por_pagar = [];
+    db.bitacora = []; db.movimientos_materiales = []; db.lista_compras = [];
+    db.config.correlativoOrden = 1;
+    db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
+    saveDatabase(true, "Puesta en cero real (#001)");
+    closeModal();
+    renderApp();
+    showToast("¡Listo! Arrancan limpios desde la Orden #001.", "ok");
+  });
+}
+
+function exportLocalJsonBackup() {
+  const blob = new Blob([JSON.stringify(db, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `BauhausCraft_Backup_${getTodayISO()}.json`;
+  a.click();
+}
+
+function importLocalJsonBackup(input) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const r = new FileReader();
+  r.onload = (ev) => {
+    try {
+      const parsed = JSON.parse(ev.target.result);
+      if (!parsed || !Array.isArray(parsed.usuarios)) throw new Error();
+      db = parsed; saveDatabase(true, "Importar JSON"); closeModal(); renderApp(); showToast("Respaldo restaurado.", "ok");
+    } catch { showToast("Archivo JSON inválido.", "error"); }
+  };
+  r.readAsText(f);
+}
+
+function copyTextToClipboard(txt) {
+  navigator.clipboard.writeText(txt).then(() => showToast("Copiado al portapapeles.", "ok")).catch(() => {});
+}
+
+/* ============================================================================
+   15. ARRANQUE PWA
+   ============================================================================ */
+window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); deferredInstallPrompt = e; });
+
+async function triggerPwaInstall() {
+  if (deferredInstallPrompt) { deferredInstallPrompt.prompt(); await deferredInstallPrompt.userChoice; deferredInstallPrompt = null; }
+  else Swal.fire({ icon: "info", title: "Instalar Bauhaus Craft", html: "En Chrome/Edge pulsa <strong>Instalar aplicación</strong> en la barra de direcciones. En iPhone pulsa <em>Compartir → Agregar a pantalla de inicio</em>.", confirmButtonColor: "#542b5e" });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
+  applyTheme();
+  applyAppLayout(appLayout);
+  loadDatabase();
+  const savedSess = safeJsonParse(localStorage.getItem(SESSION_KEY), null);
+  if (savedSess && savedSess.id_usuario) {
+    const found = (db.usuarios || []).find((u) => u.id_usuario === savedSess.id_usuario && u.activo !== false);
+    if (found) { enterWorkspace(found, true); return; }
+  }
+  renderLoginScreen();
+});

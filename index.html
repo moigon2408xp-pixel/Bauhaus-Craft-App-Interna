@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="es" data-theme="light" data-layout="modules">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#542b5e" />
+  <meta name="description" content="Sistema Integral de Gestión para Papelería Creativa Bauhaus Craft: Órdenes, Materiales, Tiempos, Plantillas y Finanzas." />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="./icon-192.png" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+
+  <!-- Tipografías Google Fonts: Plus Jakarta Sans + Inter + JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&family=Dancing+Script:wght@700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+  <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+  <link rel="stylesheet" href="./styles.css?v=20261130_v3" />
+  <title>Bauhaus Craft — Taller de Papelería Creativa</title>
+</head>
+<body>
+  <div class="app-shell">
+
+    <!-- ==================== PANTALLA DE INICIO DE SESIÓN ==================== -->
+    <section id="login-view" class="unlock-screen">
+      <div class="login-bg-decor" aria-hidden="true">
+        <div class="login-bg-circle login-bg-circle--1"></div>
+        <div class="login-bg-circle login-bg-circle--2"></div>
+        <div class="login-bg-circle login-bg-circle--3"></div>
+      </div>
+
+      <div class="login-card-clean">
+        <div class="login-clean-header">
+          <div class="login-logo-wrapper">
+            <img src="./logo_bauhaus.jpg" alt="Bauhaus Craft" class="login-logo" />
+          </div>
+          <span class="login-brand-pill"><i class="fas fa-scissors"></i> PAPELERÍA CREATIVA &amp; TALLER</span>
+          <h1 class="login-clean-title">BAUHAUS <span class="login-script-accent">Craft</span></h1>
+          <p class="login-clean-sub">Control de Órdenes, Materiales, Tiempos y Finanzas</p>
+        </div>
+
+        <!-- Reanudar sesión guardada -->
+        <div id="login-resume-banner" class="login-resume-banner hidden">
+          <div style="font-size:12.5px; color:#f5e6f8; font-weight:700;">
+            <i class="fas fa-user-check" style="color:#e9b5ec;"></i> Sesión activa: <strong id="login-resume-name">Usuario</strong>
+          </div>
+          <button type="button" class="btn btn--berry btn--sm" onclick="resumePreviousSession()">
+            Continuar <i class="fas fa-arrow-right"></i>
+          </button>
+        </div>
+
+        <!-- Selector rápido de perfiles (en modo borrador facilita mostrar la app a Antonela/Milena) -->
+        <div id="login-quick-profiles" class="login-quick-profiles"></div>
+
+        <form id="login-form" class="login-clean-form" action="javascript:void(0);" onsubmit="event.preventDefault(); handleManualLogin(event); return false;">
+          <div class="field-group">
+            <label for="login-username-input"><i class="fas fa-user"></i> Usuario o Nombre</label>
+            <input
+              id="login-username-input"
+              type="text"
+              placeholder="Ej: Antonela García"
+              autocomplete="username"
+              list="login-users-datalist"
+              required
+            />
+            <datalist id="login-users-datalist"></datalist>
+          </div>
+
+          <div class="field-group">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <label for="login-pin-input"><i class="fas fa-lock"></i> PIN Personal</label>
+              <button type="button" class="btn-clean-link" onclick="toggleLoginPinVisibility()">
+                <i class="fas fa-eye" id="login-pin-eye-icon"></i> <span id="login-pin-eye-text">Ver</span>
+              </button>
+            </div>
+            <input
+              id="login-pin-input"
+              type="password"
+              inputmode="numeric"
+              placeholder="Ingresa tu PIN numérico"
+              autocomplete="current-password"
+              required
+            />
+          </div>
+
+          <label class="login-remember-label">
+            <input type="checkbox" id="login-remember-me" checked />
+            Recordar mi sesión en este dispositivo
+          </label>
+
+          <button type="submit" class="btn btn--berry btn--lg" style="width:100%; justify-content:center; margin-top:4px;">
+            <i class="fas fa-sign-in-alt"></i> Entrar al Taller
+          </button>
+
+          <button type="button" class="btn btn--ghost-light" style="width:100%; justify-content:center; font-size:12px;" onclick="triggerPwaInstall()">
+            <i class="fas fa-download"></i> Instalar App Bauhaus Craft (PC / Teléfono)
+          </button>
+        </form>
+
+        <p class="login-footer-copy">
+          Madera · Vinil · Cartulinas · Encuadernados · Láminas · Displays
+        </p>
+      </div>
+    </section>
+
+    <!-- ==================== ÁREA DE TRABAJO PRINCIPAL ==================== -->
+    <section id="workspace" class="hidden bc-workspace-layout">
+      <!-- BARRA LATERAL -->
+      <aside id="bc-sidebar" class="bc-sidebar">
+        <div class="sidebar-brand-box" onclick="navigateTab('default')">
+          <div class="sidebar-logo-ring">
+            <img src="./logo_bauhaus.jpg" alt="Bauhaus Craft" class="sidebar-logo" />
+          </div>
+          <div class="sidebar-brand-info sidebar-text-hide">
+            <div class="sidebar-brand-title">BAUHAUS <span>Craft</span></div>
+            <div class="sidebar-brand-sub">Papelería Creativa</div>
+          </div>
+        </div>
+
+        <!-- Navegación vertical generada dinámicamente por rol -->
+        <nav class="sidebar-nav-menu" id="bc-tabs-bar"></nav>
+
+        <!-- Panel de Sesión del Usuario -->
+        <div id="sidebar-session-panel" class="sidebar-session-panel">
+          <button type="button" class="sidebar-session-user-btn" onclick="openProfileModal(); toggleSidebarMenu(false);" title="Mi Perfil y Seguridad">
+            <span class="user-live-dot"></span>
+            <i class="fas fa-user-circle sidebar-session-avatar"></i>
+            <div class="sidebar-session-user-info sidebar-text-hide">
+              <strong id="sidebar-user-name">Usuario</strong>
+              <small id="sidebar-user-role">Perfil</small>
+            </div>
+            <i class="fas fa-chevron-right sidebar-text-hide" style="font-size:10px; opacity:0.65;"></i>
+          </button>
+          <div class="sidebar-session-actions">
+            <button type="button" class="sidebar-mini-action" onclick="toggleTheme()" title="Cambiar Modo Claro / Oscuro">
+              <i class="fas fa-moon" id="sidebar-theme-icon"></i>
+              <span class="sidebar-text-hide" id="sidebar-theme-label">Tema</span>
+            </button>
+            <button type="button" class="sidebar-mini-action" onclick="syncNowManual()" title="Sincronizar / Actualizar">
+              <i class="fas fa-sync-alt"></i>
+              <span class="sidebar-text-hide">Sync</span>
+            </button>
+            <button type="button" class="sidebar-mini-action sidebar-mini-action--danger" onclick="logout()" title="Cerrar sesión">
+              <i class="fas fa-power-off"></i>
+              <span class="sidebar-text-hide">Salir</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Estado de Google Sheets & Drive -->
+        <div class="sidebar-bottom-status">
+          <button type="button" id="btn-sidebar-cloud-sync" class="sidebar-sync-pill" onclick="openCloudSyncModal(); toggleSidebarMenu(false);" title="Conexión Google Sheets, Drive, Respaldos y Papelera">
+            <i class="fas fa-cloud" id="cloud-sync-badge-icon"></i>
+            <span id="cloud-sync-badge-label" class="sidebar-text-hide">Modo Local (Conectar)</span>
+          </button>
+        </div>
+      </aside>
+      <div id="sidebar-mobile-backdrop" class="sidebar-mobile-backdrop" onclick="toggleSidebarMenu(false)"></div>
+
+      <!-- CONTENEDOR VIEWPORT -->
+      <div class="bc-main-viewport">
+        <!-- BARRA SUPERIOR -->
+        <header class="bc-main-topbar">
+          <div class="topbar-left-zone">
+            <button type="button" class="sidebar-mobile-toggle" onclick="toggleSidebarMenu()" title="Abrir menú">
+              <i class="fas fa-bars"></i>
+            </button>
+
+            <div class="topbar-mobile-brand" onclick="navigateTab('default')">
+              <img src="./logo_bauhaus.jpg" alt="Bauhaus Craft" class="topbar-mobile-logo" />
+              <span class="topbar-mobile-title">BAUHAUS</span>
+            </div>
+
+            <!-- Marca visible en cabecera para Propuestas 1 (Módulos) y 2 (Estudio Kanban) -->
+            <div class="topbar-brand-inline" onclick="navigateTab('default')">
+              <img src="./logo_bauhaus.jpg" alt="Bauhaus Craft" />
+              <div>
+                <div class="topbar-brand-inline-title">BAUHAUS <span>Craft</span></div>
+                <div class="topbar-brand-inline-sub">Papelería Creativa</div>
+              </div>
+            </div>
+
+            <!-- Buscador global -->
+            <div class="topbar-search-box">
+              <i class="fas fa-search search-icon"></i>
+              <input
+                type="search"
+                id="global-search-input"
+                class="topbar-search-input"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Buscar orden, cliente, material o plantilla..."
+                oninput="handleGlobalSearch(this.value)"
+              />
+              <button type="button" id="clear-search-btn" class="clear-search-btn hidden" onclick="clearGlobalSearch()" title="Limpiar búsqueda">
+                <i class="fas fa-times-circle"></i>
+              </button>
+            </div>
+
+            <!-- Tasa BCV visible rápido en desktop -->
+            <button type="button" class="topbar-rate-chip topbar-desktop-only" onclick="openRatesModal()" title="Tasa BCV actual (clic para ajustar o refrescar)">
+              <i class="fas fa-coins"></i>
+              <span>BCV: <strong id="topbar-bcv-label">Bs. 0.00</strong></span>
+            </button>
+          </div>
+
+          <div class="topbar-right-zone">
+            <button type="button" class="control-btn-circle desktop-sidebar-toggle" onclick="toggleSidebarCollapse()" title="Colapsar / Expandir barra lateral">
+              <i class="fas fa-bars-staggered"></i>
+            </button>
+
+            <button type="button" id="btn-header-new-order" class="btn-topbar-action btn-topbar-action--berry" onclick="openOrderModal()">
+              <i class="fas fa-plus-circle"></i>
+              <span>Nueva Orden</span>
+            </button>
+
+            <!-- Campana de Alertas (Stock bajo, Entregas hoy, Bitácoras, Cronómetros) -->
+            <div class="notif-bell-wrapper">
+              <button type="button" id="btn-notifications" class="control-btn-circle notif-bell-btn" onclick="toggleNotificationsDropdown(event)" title="Alertas de Materiales, Entregas y Bitácoras">
+                <i class="fas fa-bell"></i>
+                <span id="notif-bell-badge" class="notif-bell-badge hidden">0</span>
+              </button>
+              <div id="notif-dropdown" class="notif-dropdown hidden"></div>
+            </div>
+
+            <div class="topbar-user-pill topbar-desktop-only" onclick="openProfileModal()" title="Mi Perfil">
+              <span class="user-live-dot"></span>
+              <i class="fas fa-user-circle"></i>
+              <span id="active-user-label">Usuario</span>
+            </div>
+
+            <button type="button" class="control-btn-circle topbar-cloud-btn topbar-desktop-only" onclick="openCloudSyncModal()" title="Conexión Google Sheets, Drive, Respaldos y Papelera">
+              <i class="fas fa-cloud"></i>
+            </button>
+
+            <button type="button" class="control-btn-circle topbar-desktop-only" onclick="toggleTheme()" title="Modo Claro / Oscuro">
+              <i class="fas fa-moon" id="theme-icon"></i>
+            </button>
+
+            <button type="button" class="control-btn-circle topbar-desktop-only btn-logout-circle" onclick="logout()" title="Cerrar sesión">
+              <i class="fas fa-power-off"></i>
+            </button>
+          </div>
+        </header>
+
+        <!-- SELECTOR INTERACTIVO DE 3 PROPUESTAS + FILTRO DE FECHAS -->
+        <div class="layout-switcher-strip">
+          <div class="date-filter-strip">
+            <div class="date-pill-box">
+              <i class="far fa-calendar-alt"></i>
+              <span>DESDE</span>
+              <input type="date" id="global-date-from" onchange="applyGlobalDateFilter()" />
+            </div>
+            <div class="date-pill-box">
+              <span>HASTA</span>
+              <input type="date" id="global-date-to" onchange="applyGlobalDateFilter()" />
+            </div>
+            <button type="button" class="btn btn--outline btn--xs" onclick="setGlobalDatePreset('hoy')">Hoy</button>
+            <button type="button" class="btn btn--outline btn--xs" onclick="setGlobalDatePreset('semana')">Semana</button>
+            <button type="button" class="btn btn--outline btn--xs" onclick="setGlobalDatePreset('mes')">Mes</button>
+            <button type="button" class="btn btn--outline btn--xs" onclick="setGlobalDatePreset('todas')">Todas</button>
+          </div>
+
+          <div class="layout-switcher-pills" id="layout-switcher-pills">
+            <button type="button" class="layout-pill-btn active" data-layout-opt="modules" onclick="setAppLayout('modules')">
+              <i class="fas fa-th-large"></i> 1. Módulos
+            </button>
+            <button type="button" class="layout-pill-btn" data-layout-opt="kanban" onclick="setAppLayout('kanban')">
+              <i class="fas fa-columns"></i> 2. Kanban
+            </button>
+            <button type="button" class="layout-pill-btn" data-layout-opt="sidebar" onclick="setAppLayout('sidebar')">
+              <i class="fas fa-table-columns"></i> 3. Lateral
+            </button>
+          </div>
+        </div>
+
+        <!-- BARRA HORIZONTAL DE PESTAÑAS (PROPUESTAS 1 Y 2) -->
+        <nav id="bc-top-tabs-bar" class="bc-top-tabs-bar"></nav>
+
+        <!-- PANTALLA ACTIVA -->
+        <main id="screen" class="main-workspace" aria-live="polite"></main>
+      </div>
+
+      <!-- NAVEGACIÓN INFERIOR MÓVIL -->
+      <nav id="mobile-bottom-nav" class="mobile-bottom-nav"></nav>
+    </section>
+
+    <!-- ASISTENTE RÁPIDO POR VOZ Y PEGADO MÁGICO (BAUHAUS-BOT) -->
+    <button type="button" id="bc-bot-fab" class="bc-bot-fab hidden" onclick="toggleBauhausBot()" title="Bauhaus-Bot: Dictar o pegar pedido rápido">
+      <i class="fas fa-microphone-lines"></i>
+    </button>
+    <div id="bc-bot-window" class="bc-bot-window hidden">
+      <div class="bc-bot-header">
+        <div>
+          <strong style="font-size:13.5px;"><i class="fas fa-wand-magic-sparkles"></i> Bauhaus-Bot (Voz y Texto)</strong>
+          <div style="font-size:10.5px; opacity:0.85;">Dicta o pega un mensaje de WhatsApp para pre-llenar una orden</div>
+        </div>
+        <button type="button" class="modal-close-btn" style="width:28px; height:28px; font-size:15px;" onclick="toggleBauhausBot(false)">×</button>
+      </div>
+      <div class="bc-bot-body" id="bc-bot-body">
+        <div style="background:var(--bc-lilac-bg); border:1px solid var(--bc-lilac-border); padding:10px 12px; border-radius:12px;">
+          👋 <strong>¡Hola!</strong> Dime o pega el pedido del cliente.<br/>
+          <em>Ej: "Pedido para María 0414-5551234, 1 display acrílico y 20 etiquetas temática floral para mañana a las 3:00 PM"</em>
+        </div>
+        <div id="bc-bot-result"></div>
+      </div>
+      <div class="bc-bot-footer">
+        <button type="button" id="bc-bot-mic-btn" class="control-btn-circle" onclick="toggleBotVoiceDictation()" title="Dictar por voz">
+          <i class="fas fa-microphone"></i>
+        </button>
+        <input id="bc-bot-input" class="form-input" style="padding:8px 10px; font-size:12.5px;" placeholder="Escribe, pega o dicta aquí..." onkeydown="if(event.key==='Enter'){ event.preventDefault(); processBauhausBotText(); }" />
+        <button type="button" class="btn btn--berry btn--xs" onclick="processBauhausBotText()">Crear</button>
+      </div>
+    </div>
+
+    <!-- MODALES, PILL FLOTANTE Y TOAST -->
+    <div id="modal-root"></div>
+    <div id="cloud-sync-floating-pill" class="cloud-sync-floating-pill hidden" onclick="openCloudSyncModal()"></div>
+    <div id="toast" class="bc-toast hidden" role="status"></div>
+  </div>
+
+  <script src="./app.js?v=20261130_v3"></script>
+</body>
+</html>
