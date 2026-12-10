@@ -1,9 +1,10 @@
-const CACHE_NAME = 'bauhaus-craft-v4.5';
+const CACHE_NAME = 'bauhaus-craft-v4.5b';
 const STATIC_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
+  './app_ext.js',
   './logo_bauhaus.jpg',
   './icon-192.png',
   './icon-512.png',
