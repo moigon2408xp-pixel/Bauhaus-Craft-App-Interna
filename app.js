@@ -21,10 +21,12 @@ const LAST_FORCE_LOGOUT_KEY = "BAUHAUS_CRAFT_LAST_FORCE_LOGOUT_V1";
 const GAS_URL_KEY = "BAUHAUS_CRAFT_GAS_URL_V1";
 const THEME_KEY = "BAUHAUS_CRAFT_THEME_V1";
 const LAYOUT_KEY = "BAUHAUS_CRAFT_LAYOUT_V1";
+const NOTIF_SOUND_KEY = "BAUHAUS_CRAFT_NOTIF_SOUND_V1";
+const NOTIF_READS_KEY = "BAUHAUS_CRAFT_NOTIF_READS_V1";
 
 const DEFAULT_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
 let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
-const CURRENT_APP_VERSION = "2026.12.10.v4.4";
+const CURRENT_APP_VERSION = "2026.12.10.v4.5";
 const IDB_DB_NAME = "BauhausCraftStorage_V1";
 const IDB_STORE_NAME = "kv";
 
@@ -99,6 +101,7 @@ const COUNTRY_CODES = [
 
 const DEFAULT_WA_TEMPLATES = {
   cotizacion: "✨ *BAUHAUS CRAFT — Cotización* 💜\nHola *{cliente}*, te enviamos la cotización de tu solicitud *#{codigo}*:\n\n🎨 *Detalle:*\n{items}\n\n📅 *Entrega estimada:* {entrega}\n💵 *Total:* {total} ({total_bs})\n\nQuedamos atentas a tu aprobación para iniciar tu diseño y producción.",
+  propuesta: "🎨✨ *PROPUESTA DE DISEÑO — BAUHAUS CRAFT* 💜\nHola *{cliente}*, te enviamos la propuesta de diseño de tu pedido *#{codigo}* ({trabajo}) para tu revisión:\n\n{propuesta_link}Por favor revísala con detalle (nombres, colores, medidas y ortografía) y confírmanos si la apruebas o deseas algún ajuste antes de pasar a producción. 💜",
   confirmacion: "✨ *BAUHAUS CRAFT — Pedido Confirmado* 💜\nHola *{cliente}*, tu orden *#{codigo}* ya está registrada:\n\n🎨 *Trabajos:*\n{items}\n\n📅 *Entrega:* {entrega}\n💵 *Total:* {total} | ✅ *Abonado:* {abonado} | ⏳ *Resta:* {saldo}\n\n¡Gracias por confiar en Bauhaus Craft!",
   listo: "📦💜 *¡Tu pedido está LISTO! — BAUHAUS CRAFT*\nHola *{cliente}*, tu orden *#{codigo}* ({trabajo}) ya está lista para entrega.\n\n💵 *Saldo pendiente:* {saldo} ({saldo_bs})\nAvísanos cuando vengas a retirar o coordinemos entrega. ¡Te va a encantar!"
 };
@@ -169,6 +172,10 @@ let cloudPollInterval = null;
 let deferredInstallPrompt = null;
 let voiceRecognizer = null;
 let isBotListening = false;
+let notifSoundEnabled = localStorage.getItem(NOTIF_SOUND_KEY) !== "off";
+let knownBitacoraIdsSet = null;
+let liveActivityBannerTimer = null;
+let backgroundPollTickCounter = 0;
 
 // Estados temporales para modales
 let tempOrderItems = [];
@@ -183,6 +190,11 @@ let tempTrfPhoto1 = "";
 let tempTrfPhoto2 = "";
 let tempPayCxpPhoto = "";
 let tempManualCxcPhoto = "";
+let tempWaActiveTab = "cotizacion";
+let tempWaProposalDataUrl = "";
+let tempWaProposalFile = null;
+let tempWaProposalDriveUrl = "";
+let tempWaProposalFileName = "";
 
 /* ============================================================================
    1. UTILIDADES GENERALES, TELÉFONOS, FECHAS Y CRONÓMETRO EXACTO AL SEGUNDO
@@ -1046,7 +1058,114 @@ function normalizeOrder(o) {
   o.fotos_finales = Array.isArray(o.fotos_finales) ? o.fotos_finales : safeJsonParse(o.fotos_finales_json, []);
   o.comprobantes = Array.isArray(o.comprobantes) ? o.comprobantes : safeJsonParse(o.comprobantes_json, []);
   o.tiempo_sesiones = Array.isArray(o.tiempo_sesiones) ? o.tiempo_sesiones : safeJsonParse(o.tiempo_sesiones_json, []);
+  o.responsables_ids = getOrderAssigneeIds(o);
+  if (o.responsables_ids.length) {
+    o.responsable_id = o.responsables_ids.join(",");
+    if (!o.responsable_nombre) o.responsable_nombre = formatOrderAssigneesLabel(o);
+  }
   recalcOrderFinancials(o);
+}
+
+function getOrderAssigneeIds(o) {
+  if (!o) return [];
+  const rawList = Array.isArray(o.responsables_ids) && o.responsables_ids.length
+    ? o.responsables_ids
+    : String(o.responsable_id || "").split(",");
+  const seen = new Set();
+  const out = [];
+  rawList.forEach((id) => {
+    const clean = String(id || "").trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  });
+  return out;
+}
+
+function isOrderAssignedToUser(o, userId) {
+  if (!o || !userId) return false;
+  return getOrderAssigneeIds(o).includes(String(userId).trim());
+}
+
+function formatOrderAssigneesLabel(o) {
+  const ids = getOrderAssigneeIds(o);
+  if (!ids.length) return (o && o.responsable_nombre) || "Sin asignar";
+  const names = ids.map((id) => {
+    const u = getUserById(id);
+    return u ? u.nombre : "";
+  }).filter(Boolean);
+  if (names.length) return names.join(" + ");
+  return (o && o.responsable_nombre) || "Sin asignar";
+}
+
+function applyOrderAssignees(o, idsList) {
+  if (!o) return;
+  const seen = new Set();
+  const cleanIds = [];
+  (Array.isArray(idsList) ? idsList : [idsList]).forEach((id) => {
+    const s = String(id || "").trim();
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      cleanIds.push(s);
+    }
+  });
+  o.responsables_ids = cleanIds;
+  o.responsable_id = cleanIds.join(",");
+  o.responsable_nombre = formatOrderAssigneesLabel({ responsables_ids: cleanIds, responsable_id: o.responsable_id, responsable_nombre: o.responsable_nombre });
+}
+
+function isOrderPendingInTray(o) {
+  return Boolean(o && !["listo", "entregado", "anulado"].includes(o.estado));
+}
+
+function renderAssigneePickerChips(inputName, selectedIds, badgeId) {
+  const activeUsers = (db.usuarios || []).filter((u) => u.activo !== false);
+  const selSet = new Set((selectedIds || []).map((x) => String(x)));
+  const count = selSet.size;
+  return `
+    <div class="team-picker-wrap">
+      <div class="team-picker-grid">
+        ${activeUsers.map((u) => {
+          const checked = selSet.has(String(u.id_usuario));
+          return `
+            <label class="team-chip ${checked ? "is-selected" : ""}">
+              <input type="checkbox" name="${escapeHtml(inputName)}" value="${escapeHtml(u.id_usuario)}" ${checked ? "checked" : ""} onchange="syncTeamPickerVisual(this, '${escapeHtml(badgeId)}')" />
+              <span class="team-chip-avatar">${escapeHtml(getUserInitials(u.nombre))}</span>
+              <span class="team-chip-meta">
+                <strong>${escapeHtml(u.nombre)}</strong>
+                <small>${escapeHtml(u.rol_label || u.rol)}</small>
+              </span>
+              <i class="fas fa-check team-chip-check"></i>
+            </label>
+          `;
+        }).join("")}
+      </div>
+      <div id="${escapeHtml(badgeId)}" class="team-picker-status">
+        ${count > 1
+          ? `<span class="badge badge--berry"><i class="fas fa-users"></i> Trabajo en equipo (${count} personas)</span>`
+          : count === 1
+            ? `<span style="font-size:11.5px; color:var(--text-muted);"><i class="fas fa-user-check"></i> 1 persona asignada · Toca más perfiles para trabajar en equipo</span>`
+            : `<span style="font-size:11.5px; color:#d97706;"><i class="fas fa-exclamation-triangle"></i> Selecciona al menos 1 responsable</span>`}
+      </div>
+    </div>
+  `;
+}
+
+function syncTeamPickerVisual(checkbox, badgeId) {
+  const wrap = checkbox && checkbox.closest(".team-picker-wrap");
+  if (!wrap) return;
+  const label = checkbox.closest(".team-chip");
+  if (label) label.classList.toggle("is-selected", Boolean(checkbox.checked));
+  const checkedCount = wrap.querySelectorAll('input[type="checkbox"]:checked').length;
+  const badgeEl = badgeId ? document.getElementById(badgeId) : wrap.querySelector(".team-picker-status");
+  if (badgeEl) {
+    badgeEl.innerHTML = checkedCount > 1
+      ? `<span class="badge badge--berry"><i class="fas fa-users"></i> Trabajo en equipo (${checkedCount} personas)</span>`
+      : checkedCount === 1
+        ? `<span style="font-size:11.5px; color:var(--text-muted);"><i class="fas fa-user-check"></i> 1 persona asignada · Toca más perfiles para trabajar en equipo</span>`
+        : `<span style="font-size:11.5px; color:#d97706;"><i class="fas fa-exclamation-triangle"></i> Selecciona al menos 1 responsable</span>`;
+  }
 }
 
 function getGlobalConsumablesPct() {
@@ -1730,6 +1849,7 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
 
       if (res.data.conflict && res.data.serverState) {
         // Fusión inteligente 3-way: preserva lo que otros dispositivos guardaron y reintenta sin perder nada
+        const prevBitIds = snapshotCurrentBitacoraIds();
         const serverDb = mergeServerStateWithLocal(res.data.serverState);
         lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
         safeStorageSet(CLOUD_REV_KEY, String(lastKnownCloudRevision));
@@ -1737,6 +1857,7 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
         Object.keys(serverSer).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(serverSer[k])); });
         baseRecordDigests = snapshotBaseDigestsFromDb(serverDb);
         saveSyncMeta();
+        if (currentUser && !isInitialCloudHydrating) detectAndNotifyNewBitacoraEvents(prevBitIds);
         if (currentUser && !isAnyModalOpen()) renderApp();
         continue;
       }
@@ -1890,6 +2011,8 @@ async function pullFromCloud(silent = true, opts = {}) {
       return true;
     }
 
+    const prevBitIds = snapshotCurrentBitacoraIds();
+    const hadBaselineBitacora = knownBitacoraIdsSet !== null;
     hydrateDbFromSheets(res.data);
     lastKnownCloudRevision = Number(res.data.revision) || 0;
     safeStorageSet(CLOUD_REV_KEY, String(lastKnownCloudRevision));
@@ -1919,6 +2042,12 @@ async function pullFromCloud(silent = true, opts = {}) {
         if (sName) sName.textContent = currentUser.nombre;
         if (sRole) sRole.textContent = currentUser.rol_label || currentUser.rol;
       }
+      if (isInitialCloudHydrating || !hadBaselineBitacora) {
+        seedKnownBitacoraIds();
+      } else {
+        detectAndNotifyNewBitacoraEvents(prevBitIds);
+      }
+      updateNotificationBell();
       if (!isAnyModalOpen()) renderApp();
     } else {
       // Actualizar perfiles rápidos en la pantalla de login si llegó un nuevo usuario desde Sheets
@@ -2333,6 +2462,7 @@ async function enterWorkspace(user, persist = true, isManualLogin = false) {
     isInitialCloudHydrating = false;
   }
 
+  seedKnownBitacoraIds();
   renderApp();
   startLiveTicker();
 
@@ -2349,15 +2479,17 @@ async function enterWorkspace(user, persist = true, isManualLogin = false) {
 
 function logout() {
   currentUser = null;
+  knownBitacoraIdsSet = null;
   safeStorageRemove(SESSION_KEY);
   clearInterval(liveTickerInterval);
   clearInterval(cloudPollInterval);
   clearTimeout(cloudRetryTimer);
+  dismissLiveActivityBanner();
   renderLoginScreen();
 }
 
 function getAllowedTabsForUser(user) {
-  const myCount = (db.ordenes || []).filter((o) => o.responsable_id === user.id_usuario && o.estado !== "entregado" && o.estado !== "anulado").length;
+  const myCount = (db.ordenes || []).filter((o) => isOrderAssignedToUser(o, user.id_usuario) && isOrderPendingInTray(o)).length;
   const activeOrders = (db.ordenes || []).filter((o) => o.estado !== "entregado" && o.estado !== "anulado").length;
   const lowStockCount = (db.materiales || []).filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo)).length;
 
@@ -2451,8 +2583,288 @@ function clearGlobalSearch() {
 }
 
 /* ============================================================================
-   5. RENDER PRINCIPAL + ALERTAS + CRONÓMETROS EN VIVO
+   5. RENDER PRINCIPAL + MOTOR DE NOTIFICACIONES EN VIVO (BITÁCORA Y CAMBIOS) + CRONÓMETROS
    ============================================================================ */
+function parseBitacoraTimestamp(str) {
+  if (!str) return 0;
+  const parsed = Date.parse(String(str).trim().replace(" ", "T"));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function getLocalNotifReadsMap(userId) {
+  if (!userId) return {};
+  const all = safeJsonParse(localStorage.getItem(NOTIF_READS_KEY), {});
+  return (all && typeof all === "object" && all[userId] && typeof all[userId] === "object") ? all[userId] : {};
+}
+
+function setLocalNotifReadTs(userId, orderIdOrAll, ts) {
+  if (!userId || !orderIdOrAll) return;
+  const all = safeJsonParse(localStorage.getItem(NOTIF_READS_KEY), {});
+  const nextAll = (all && typeof all === "object") ? { ...all } : {};
+  nextAll[userId] = { ...(nextAll[userId] || {}), [orderIdOrAll]: Number(ts) || Date.now() };
+  safeStorageSet(NOTIF_READS_KEY, JSON.stringify(nextAll));
+}
+
+function getEffectiveBitacoraReadCutoff(userId, orderId) {
+  const cloudReads = (db && db.config && db.config.bitacora_lecturas && db.config.bitacora_lecturas[userId]) || {};
+  const localReads = getLocalNotifReadsMap(userId);
+  return Math.max(
+    Number(cloudReads[orderId]) || 0,
+    Number(cloudReads.__all__) || 0,
+    Number(localReads[orderId]) || 0,
+    Number(localReads.__all__) || 0
+  );
+}
+
+function markBitacoraOrderRead(orderId) {
+  if (!currentUser || !orderId) return;
+  const now = Date.now();
+  if (!db.config.bitacora_lecturas) db.config.bitacora_lecturas = {};
+  if (!db.config.bitacora_lecturas[currentUser.id_usuario]) db.config.bitacora_lecturas[currentUser.id_usuario] = {};
+  db.config.bitacora_lecturas[currentUser.id_usuario][orderId] = now;
+  setLocalNotifReadTs(currentUser.id_usuario, orderId, now);
+  persistDbLocalSafe(db);
+  updateNotificationBell();
+}
+
+function markAllBitacoraAlertsRead() {
+  if (!currentUser) return;
+  const now = Date.now();
+  if (!db.config.bitacora_lecturas) db.config.bitacora_lecturas = {};
+  if (!db.config.bitacora_lecturas[currentUser.id_usuario]) db.config.bitacora_lecturas[currentUser.id_usuario] = {};
+  db.config.bitacora_lecturas[currentUser.id_usuario].__all__ = now;
+  setLocalNotifReadTs(currentUser.id_usuario, "__all__", now);
+  persistDbLocalSafe(db);
+  updateNotificationBell();
+  const dd = document.getElementById("notif-dropdown");
+  if (dd && !dd.classList.contains("hidden")) {
+    dd.classList.add("hidden");
+    toggleNotificationsDropdown();
+  }
+  showToast("Notificaciones de bitácora marcadas como leídas.", "ok");
+}
+
+function snapshotCurrentBitacoraIds() {
+  const ids = new Set();
+  if (knownBitacoraIdsSet instanceof Set) {
+    knownBitacoraIdsSet.forEach((id) => ids.add(id));
+  }
+  ((db && db.bitacora) || []).forEach((b) => {
+    if (b && b.id_mensaje) ids.add(String(b.id_mensaje));
+  });
+  return ids;
+}
+
+function seedKnownBitacoraIds() {
+  knownBitacoraIdsSet = new Set();
+  ((db && db.bitacora) || []).forEach((b) => {
+    if (b && b.id_mensaje) knownBitacoraIdsSet.add(String(b.id_mensaje));
+  });
+}
+
+function isBitacoraEntryRelevantForUser(entry, user) {
+  if (!entry || !user) return false;
+  // Nunca notificar al propio autor por sus propios cambios/mensajes
+  if (entry.autor_id && String(entry.autor_id) === String(user.id_usuario)) return false;
+  // Dirección / Administración recibe alertas de TODAS las órdenes del taller
+  if (isManager(user)) return true;
+  // Colaboradores reciben alertas de las órdenes que tienen asignadas (individual o en equipo) o donde fueron mencionados/reasignados
+  const o = entry.orden_id ? getOrderById(entry.orden_id) : null;
+  if (o && isOrderAssignedToUser(o, user.id_usuario)) return true;
+  const normUser = normalizeText(user.nombre || "");
+  if (normUser && normalizeText(entry.mensaje || "").includes(normUser)) return true;
+  return false;
+}
+
+function getBitacoraEventMeta(tipo) {
+  const map = {
+    estado:       { icon: "fa-arrow-right-arrow-left", color: "#0284c7", bg: "rgba(2,132,199,0.14)",   label: "Cambio de Fase" },
+    edicion:      { icon: "fa-pen-to-square",          color: "#7c3aed", bg: "rgba(124,58,237,0.14)",  label: "Orden Modificada" },
+    creacion:     { icon: "fa-plus-circle",            color: "#92365e", bg: "rgba(146,54,94,0.14)",   label: "Nueva Orden" },
+    reasignacion: { icon: "fa-user-tag",               color: "#d97706", bg: "rgba(217,119,6,0.15)",   label: "Reasignación" },
+    propuesta:    { icon: "fa-palette",                color: "#a21caf", bg: "rgba(162,28,175,0.14)",  label: "Propuesta WA" },
+    materiales:   { icon: "fa-boxes-stacked",          color: "#0f766e", bg: "rgba(15,118,110,0.14)",  label: "Materiales" },
+    pago:         { icon: "fa-dollar-sign",            color: "#059669", bg: "rgba(5,150,105,0.14)",   label: "Cobro / Abono" },
+    media:        { icon: "fa-photo-film",             color: "#2563eb", bg: "rgba(37,99,235,0.14)",   label: "Multimedia" },
+    entrega:      { icon: "fa-check-double",           color: "#059669", bg: "rgba(5,150,105,0.15)",   label: "Entregada" },
+    anulacion:    { icon: "fa-ban",                    color: "#dc2626", bg: "rgba(220,38,38,0.14)",   label: "Anulada" },
+    tiempo:       { icon: "fa-stopwatch",              color: "#0284c7", bg: "rgba(2,132,199,0.12)",   label: "Cronómetro" },
+    nota:         { icon: "fa-comments",               color: "#0f766e", bg: "rgba(15,118,110,0.14)",  label: "Bitácora" }
+  };
+  return map[String(tipo || "nota").toLowerCase()] || map.nota;
+}
+
+function playNotificationChime() {
+  if (!notifSoundEnabled) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = [659.25, 880]; // Mi5 -> La5 suave
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + idx * 0.11);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.09, now + idx * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.24);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.11);
+      osc.stop(now + idx * 0.11 + 0.25);
+    });
+    setTimeout(() => { try { ctx.close(); } catch (e) {} }, 600);
+  } catch (e) {}
+}
+
+function toggleNotificationSound(e) {
+  if (e) e.stopPropagation();
+  notifSoundEnabled = !notifSoundEnabled;
+  safeStorageSet(NOTIF_SOUND_KEY, notifSoundEnabled ? "on" : "off");
+  if (notifSoundEnabled) playNotificationChime();
+  const dd = document.getElementById("notif-dropdown");
+  if (dd && !dd.classList.contains("hidden")) {
+    dd.classList.add("hidden");
+    toggleNotificationsDropdown();
+  }
+  showToast(notifSoundEnabled ? "🔊 Sonido de notificaciones activado." : "🔇 Sonido de notificaciones silenciado.", "ok");
+}
+
+async function requestBrowserNotificationPermission(e) {
+  if (e) e.stopPropagation();
+  if (typeof Notification === "undefined") {
+    showToast("Este navegador no soporta notificaciones del dispositivo (seguirás viendo las alertas dentro de la app).", "warn");
+    return false;
+  }
+  try {
+    const perm = await Notification.requestPermission();
+    const dd = document.getElementById("notif-dropdown");
+    if (dd && !dd.classList.contains("hidden")) {
+      dd.classList.add("hidden");
+      toggleNotificationsDropdown();
+    }
+    if (perm === "granted") {
+      playNotificationChime();
+      dispatchNativeOsNotification({
+        id_mensaje: "TEST-" + Date.now(),
+        orden_id: "",
+        codigo_orden: "",
+        autor_nombre: "Bauhaus Craft",
+        tipo_evento: "nota",
+        mensaje: `¡Listo ${currentUser ? currentUser.nombre : ""}! Recibirás alertas en vivo de cada cambio de fase, edición y mensaje de bitácora.`
+      }, 1);
+      showToast("🔔 ¡Notificaciones activadas en este dispositivo!", "ok");
+      return true;
+    } else if (perm === "denied") {
+      showToast("Las notificaciones están bloqueadas en el navegador. Actívalas en el candado de la barra de dirección.", "warn");
+      return false;
+    }
+  } catch (err) {
+    showToast("No se pudo activar permiso de notificaciones.", "warn");
+  }
+  return false;
+}
+
+function dispatchNativeOsNotification(entry, totalNew = 1) {
+  if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+  const meta = getBitacoraEventMeta(entry.tipo_evento);
+  const codeTag = entry.codigo_orden ? ` #${entry.codigo_orden}` : "";
+  const extraCount = totalNew > 1 ? ` (+${totalNew - 1} más)` : "";
+  const title = `Bauhaus Craft · ${meta.label}${codeTag}${extraCount}`;
+  const body = `${entry.autor_nombre ? entry.autor_nombre + ": " : ""}${String(entry.mensaje || "").slice(0, 160)}`;
+  const notifOpts = {
+    body,
+    icon: "./icon-192.png",
+    badge: "./icon-192.png",
+    tag: "bc-bitacora-" + (entry.id_mensaje || Date.now()),
+    renotify: true,
+    data: { orderId: entry.orden_id || "", url: "./" }
+  };
+  try {
+    if ("serviceWorker" in navigator && navigator.serviceWorker.ready) {
+      navigator.serviceWorker.ready
+        .then((reg) => {
+          if (reg && typeof reg.showNotification === "function") {
+            return reg.showNotification(title, notifOpts);
+          }
+          new Notification(title, notifOpts);
+        })
+        .catch(() => {
+          try { new Notification(title, notifOpts); } catch (e2) {}
+        });
+    } else {
+      new Notification(title, notifOpts);
+    }
+  } catch (e) {}
+}
+
+function dismissLiveActivityBanner() {
+  clearTimeout(liveActivityBannerTimer);
+  const el = document.getElementById("live-activity-banner");
+  if (el && typeof el.remove === "function") el.remove();
+}
+
+function showLiveActivityBanner(entry, totalNew = 1) {
+  if (!entry || !document.body || typeof document.createElement !== "function") return;
+  dismissLiveActivityBanner();
+  const meta = getBitacoraEventMeta(entry.tipo_evento);
+  const codeLabel = entry.codigo_orden ? `Orden #${escapeHtml(entry.codigo_orden)}` : "Taller Bauhaus Craft";
+  const moreTag = totalNew > 1 ? ` <span class="badge badge--berry" style="font-size:10px; padding:2px 6px;">+${totalNew - 1} más</span>` : "";
+  const div = document.createElement("div");
+  div.id = "live-activity-banner";
+  div.className = "live-activity-banner";
+  div.innerHTML = `
+    <div class="live-activity-banner__icon" style="background:${meta.bg}; color:${meta.color};"><i class="fas ${meta.icon}"></i></div>
+    <div class="live-activity-banner__body" onclick="openLiveNotifOrder('${escapeHtml(entry.orden_id || "")}')">
+      <div class="live-activity-banner__title">${escapeHtml(meta.label)} · ${codeLabel}${moreTag}</div>
+      <div class="live-activity-banner__msg"><strong>${escapeHtml(entry.autor_nombre || "Equipo")}:</strong> ${escapeHtml(String(entry.mensaje || "").slice(0, 140))}</div>
+      <div class="live-activity-banner__cta"><i class="fas fa-comments"></i> Clic para abrir bitácora</div>
+    </div>
+    <button type="button" class="live-activity-banner__close" onclick="dismissLiveActivityBanner()" title="Cerrar">×</button>
+  `;
+  document.body.appendChild(div);
+  liveActivityBannerTimer = setTimeout(dismissLiveActivityBanner, 9500);
+}
+
+function openLiveNotifOrder(orderId) {
+  dismissLiveActivityBanner();
+  if (orderId && getOrderById(orderId)) {
+    openBitacoraModal(orderId);
+  }
+}
+
+function detectAndNotifyNewBitacoraEvents(prevIdsSet) {
+  if (!currentUser || !db || !Array.isArray(db.bitacora)) return [];
+  const baseline = prevIdsSet instanceof Set ? prevIdsSet : new Set();
+  const newRelevant = [];
+  db.bitacora.forEach((b) => {
+    const id = String((b && b.id_mensaje) || "");
+    if (!id) return;
+    if (!baseline.has(id) && isBitacoraEntryRelevantForUser(b, currentUser)) {
+      newRelevant.push(b);
+    }
+    if (knownBitacoraIdsSet instanceof Set) knownBitacoraIdsSet.add(id);
+  });
+  if (!newRelevant.length) return [];
+
+  newRelevant.sort((a, b) => parseBitacoraTimestamp(b.fecha_hora) - parseBitacoraTimestamp(a.fecha_hora));
+  const latest = newRelevant[0];
+  playNotificationChime();
+  showLiveActivityBanner(latest, newRelevant.length);
+  dispatchNativeOsNotification(latest, newRelevant.length);
+
+  const bellBtn = document.getElementById("btn-notifications");
+  if (bellBtn) {
+    bellBtn.classList.remove("bell-ringing");
+    void bellBtn.offsetWidth;
+    bellBtn.classList.add("bell-ringing");
+    setTimeout(() => bellBtn.classList.remove("bell-ringing"), 1400);
+  }
+  return newRelevant;
+}
+
 function startLiveTicker() {
   clearInterval(liveTickerInterval);
   liveTickerInterval = setInterval(() => {
@@ -2462,55 +2874,94 @@ function startLiveTicker() {
     });
   }, 1000);
   clearInterval(cloudPollInterval);
+  backgroundPollTickCounter = 0;
   cloudPollInterval = setInterval(() => {
-    if (!GAS_API_URL || !currentUser || document.hidden) return;
+    if (!GAS_API_URL || !currentUser) return;
+    if (document.hidden) {
+      // Si el usuario activó notificaciones del dispositivo, consultar suavemente cada 45s en segundo plano
+      const canBgNotify = typeof Notification !== "undefined" && Notification.permission === "granted";
+      if (!canBgNotify) return;
+      backgroundPollTickCounter++;
+      if (backgroundPollTickCounter % 3 !== 0) return;
+    }
     if (hasUnsyncedLocalChanges && !cloudPushInFlight && !cloudPushDebounceTimer) {
       flushCloudPush(false, "Sync automático");
     } else {
       pullFromCloud(true);
     }
-  }, 20000);
+  }, 15000);
 }
 
 function getSystemAlerts() {
   const alerts = [];
   const today = getTodayISO();
-  (db.materiales || []).filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo)).forEach((m) => {
-    alerts.push({
-      color: "#d97706", bg: "rgba(245,158,11,0.16)", icon: "fa-box-open",
-      title: `Stock bajo: ${m.nombre}`, desc: `Quedan ${m.stock_actual} ${m.unidad} (mín. ${m.stock_minimo}).`,
-      action: () => { materialsSubTab = "alertas"; navigateTab("materiales"); }
+
+  // 1) NOTIFICACIONES DE BITÁCORA, CAMBIOS DE FASE Y MODIFICACIONES (individuales, más recientes primero)
+  if (currentUser) {
+    const unreadEvents = (db.bitacora || [])
+      .filter((b) => {
+        if (!b || !b.orden_id) return false;
+        if (!isBitacoraEntryRelevantForUser(b, currentUser)) return false;
+        const ts = parseBitacoraTimestamp(b.fecha_hora);
+        const cutoff = getEffectiveBitacoraReadCutoff(currentUser.id_usuario, b.orden_id);
+        return ts > cutoff;
+      })
+      .sort((a, b) => parseBitacoraTimestamp(b.fecha_hora) - parseBitacoraTimestamp(a.fecha_hora))
+      .slice(0, 30);
+
+    unreadEvents.forEach((b) => {
+      const o = getOrderById(b.orden_id);
+      const meta = getBitacoraEventMeta(b.tipo_evento);
+      const code = (o && o.codigo_orden) || b.codigo_orden || "";
+      const timeShort = String(b.fecha_hora || "").slice(11, 16) || String(b.fecha_hora || "").slice(0, 10);
+      alerts.push({
+        group: "bitacora",
+        color: meta.color,
+        bg: meta.bg,
+        icon: meta.icon,
+        title: `${meta.label}${code ? ` · #${code}` : ""} (${b.autor_nombre || "Equipo"})`,
+        desc: `${String(b.mensaje || "").slice(0, 105)}${timeShort ? ` · ${timeShort}` : ""}`,
+        action: () => {
+          if (o) openBitacoraModal(o.id_orden);
+          else markBitacoraOrderRead(b.orden_id);
+        }
+      });
     });
-  });
-  (db.ordenes || []).filter((o) => o.estado !== "entregado" && o.estado !== "anulado" && o.fecha_entrega && o.fecha_entrega <= today).forEach((o) => {
+  }
+
+  // 2) ENTREGAS HOY O VENCIDAS
+  (db.ordenes || []).filter((o) => {
+    if (o.estado === "entregado" || o.estado === "anulado" || !o.fecha_entrega || o.fecha_entrega > today) return false;
+    if (currentUser && !isManager(currentUser) && !isOrderAssignedToUser(o, currentUser.id_usuario)) return false;
+    return true;
+  }).forEach((o) => {
     const overdue = o.fecha_entrega < today;
     alerts.push({
-      color: overdue ? "#dc2626" : "#92365e", bg: overdue ? "rgba(220,38,38,0.14)" : "rgba(146,54,94,0.14)", icon: "fa-clock",
+      group: "entregas",
+      color: overdue ? "#dc2626" : "#92365e",
+      bg: overdue ? "rgba(220,38,38,0.14)" : "rgba(146,54,94,0.14)",
+      icon: "fa-clock",
       title: `${overdue ? "Vencida" : "Entrega HOY"}: #${o.codigo_orden}`,
       desc: `${o.titulo_trabajo} (${o.nombre_cliente}) · ${o.hora_entrega || ""}`,
       action: () => openOrderDetailModal(o.id_orden)
     });
   });
-  const reads = (db.config && db.config.bitacora_lecturas && currentUser && db.config.bitacora_lecturas[currentUser.id_usuario]) || {};
-  const unread = {};
-  (db.bitacora || []).forEach((b) => {
-    if (!b.orden_id || (currentUser && b.autor_id === currentUser.id_usuario)) return;
-    const ts = Date.parse(String(b.fecha_hora || "").replace(" ", "T")) || 0;
-    if (ts > (Number(reads[b.orden_id]) || 0)) {
-      if (!unread[b.orden_id]) unread[b.orden_id] = { count: 0, last: b };
-      unread[b.orden_id].count++; unread[b.orden_id].last = b;
-    }
-  });
-  Object.keys(unread).forEach((oid) => {
-    const o = getOrderById(oid);
-    if (!o) return;
-    alerts.push({
-      color: "#0f766e", bg: "rgba(15,118,110,0.14)", icon: "fa-comments",
-      title: `Bitácora #${o.codigo_orden} (${unread[oid].count} nuevo)`,
-      desc: `${unread[oid].last.autor_nombre}: ${String(unread[oid].last.mensaje || "").slice(0, 60)}`,
-      action: () => openBitacoraModal(oid)
+
+  // 3) STOCK BAJO (solo Dirección/Admin o gestores de inventario)
+  if (!currentUser || isManager(currentUser)) {
+    (db.materiales || []).filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo)).forEach((m) => {
+      alerts.push({
+        group: "stock",
+        color: "#d97706",
+        bg: "rgba(245,158,11,0.16)",
+        icon: "fa-box-open",
+        title: `Stock bajo: ${m.nombre}`,
+        desc: `Quedan ${m.stock_actual} ${m.unidad} (mín. ${m.stock_minimo}).`,
+        action: () => { materialsSubTab = "alertas"; navigateTab("materiales"); }
+      });
     });
-  });
+  }
+
   return alerts;
 }
 
@@ -2530,16 +2981,41 @@ function toggleNotificationsDropdown(e) {
   if (!dd) return;
   if (!dd.classList.contains("hidden")) { dd.classList.add("hidden"); return; }
   const alerts = getSystemAlerts();
+  const bitCount = alerts.filter((a) => a.group === "bitacora").length;
   window.__cachedAlerts = alerts;
+
+  const notifSupported = typeof Notification !== "undefined";
+  const perm = notifSupported ? Notification.permission : "unsupported";
+  const pushBtnHtml = perm === "granted"
+    ? `<span class="notif-push-pill notif-push-pill--ok"><i class="fas fa-check-circle"></i> Alertas activas</span>`
+    : perm === "denied"
+      ? `<span class="notif-push-pill notif-push-pill--warn" title="Habilítalas desde el candado de la barra de direcciones"><i class="fas fa-ban"></i> Bloqueadas</span>`
+      : notifSupported
+        ? `<button type="button" class="notif-action-btn notif-action-btn--primary" onclick="requestBrowserNotificationPermission(event)"><i class="fas fa-bell-concierge"></i> Activar en dispositivo</button>`
+        : "";
+
   dd.innerHTML = `
-    <div class="notif-dropdown-header"><span><i class="fas fa-bell"></i> Alertas del Taller</span><span>${alerts.length}</span></div>
+    <div class="notif-dropdown-header">
+      <span><i class="fas fa-bell"></i> Alertas y Bitácora</span>
+      <span>${alerts.length}</span>
+    </div>
+    <div class="notif-dropdown-toolbar" onclick="event.stopPropagation()">
+      ${pushBtnHtml}
+      <button type="button" class="notif-action-btn" onclick="toggleNotificationSound(event)" title="Activar o silenciar sonido de alerta">
+        <i class="fas ${notifSoundEnabled ? "fa-volume-high" : "fa-volume-xmark"}"></i> ${notifSoundEnabled ? "Sonido" : "Silencio"}
+      </button>
+      ${bitCount > 0 ? `<button type="button" class="notif-action-btn" onclick="markAllBitacoraAlertsRead()" title="Marcar todas las notas de bitácora como leídas"><i class="fas fa-check-double"></i> Leídas (${bitCount})</button>` : ""}
+    </div>
     <div class="notif-dropdown-list">
       ${alerts.length === 0
         ? `<div style="padding:20px; text-align:center; color:var(--text-muted); font-size:12.5px;">Todo al día en Bauhaus Craft.</div>`
         : alerts.map((a, idx) => `
-          <div class="notif-item" onclick="triggerAlertAction(${idx})">
+          <div class="notif-item ${a.group === "bitacora" ? "notif-item--bitacora" : ""}" onclick="triggerAlertAction(${idx})">
             <div class="notif-item-icon" style="background:${a.bg}; color:${a.color};"><i class="fas ${a.icon}"></i></div>
-            <div style="flex:1; min-width:0;"><div style="font-size:12.5px; font-weight:700;">${escapeHtml(a.title)}</div><div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(a.desc)}</div></div>
+            <div style="flex:1; min-width:0;">
+              <div style="font-size:12.5px; font-weight:700;">${escapeHtml(a.title)}</div>
+              <div style="font-size:11.5px; color:var(--text-muted); line-height:1.35;">${escapeHtml(a.desc)}</div>
+            </div>
           </div>
         `).join("")}
     </div>
@@ -2601,7 +3077,7 @@ function getDateFilteredOrders() {
 function renderModulesLauncherDashboard() {
   const scoped = getDateFilteredOrders();
   const activeOrders = scoped.filter((o) => o.estado !== "entregado" && o.estado !== "anulado");
-  const myActive = activeOrders.filter((o) => o.responsable_id === currentUser.id_usuario);
+  const myActive = activeOrders.filter((o) => isOrderAssignedToUser(o, currentUser.id_usuario) && isOrderPendingInTray(o));
   const urgentOrders = activeOrders.filter((o) => ["overdue", "today", "soon"].includes(getOrderUrgency(o).level));
   const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
   const pendingShop = (db.lista_compras || []).filter((c) => !c.comprado);
@@ -2743,7 +3219,7 @@ function renderOrdersKanbanBoard(ordersPool) {
                       <div style="font-weight:800; font-size:13px; cursor:pointer; line-height:1.25;" onclick="openOrderDetailModal('${o.id_orden}')">${escapeHtml(o.titulo_trabajo)}</div>
                       <div style="font-size:11.5px; color:var(--text-muted);">
                         <div><i class="fas fa-user"></i> ${escapeHtml(o.nombre_cliente)}</div>
-                        <div><i class="fas fa-user-pen"></i> ${escapeHtml(o.responsable_nombre || "Sin asignar")}</div>
+                        <div><i class="fas ${getOrderAssigneeIds(o).length > 1 ? "fa-users" : "fa-user-pen"}"></i> ${escapeHtml(formatOrderAssigneesLabel(o))}</div>
                         <div><i class="fas fa-calendar-check"></i> ${formatShortDate(o.fecha_entrega)} · <strong>${escapeHtml(o.hora_entrega || "Por acordar")}</strong></div>
                       </div>
                       <div style="display:flex; justify-content:space-between; align-items:center; padding-top:6px; border-top:1px dashed var(--border-subtle);">
@@ -2817,7 +3293,7 @@ function renderExecutiveSidebarDashboard() {
   const totalMatValor = db.materiales.filter((m) => m.activo !== false && getMaterialInventoryType(m) === "contable").reduce((s, m) => s + (Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0), 0);
 
   const teamLoadHtml = db.usuarios.filter((u) => u.activo !== false).map((u) => {
-    const mine = activeOrders.filter((o) => o.responsable_id === u.id_usuario);
+    const mine = activeOrders.filter((o) => isOrderAssignedToUser(o, u.id_usuario) && isOrderPendingInTray(o));
     return `
       <div style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; border-radius:12px; background:var(--bg-subtle); border:1px solid var(--border-subtle);">
         <div style="display:flex; align-items:center; gap:10px;">
@@ -2896,27 +3372,28 @@ function renderExecutiveSidebarDashboard() {
 function renderMyTrayScreen() {
   const q = normalizeText(globalSearchQuery);
   const myOrders = getDateFilteredOrders().filter((o) => {
-    if (o.responsable_id !== currentUser.id_usuario || o.estado === "anulado") return false;
-    if (myTrayFilter === "activos" && o.estado === "entregado") return false;
+    if (!isOrderAssignedToUser(o, currentUser.id_usuario) || o.estado === "anulado") return false;
+    // Al pasar a "5. Listo p/ Entregar" o "6. Entregado", sale automáticamente de la bandeja activa de trabajo
+    if (myTrayFilter === "activos" && !isOrderPendingInTray(o)) return false;
     if (myTrayFilter === "terminados" && o.estado !== "entregado" && o.estado !== "listo") return false;
-    if (q && !normalizeText(`${o.codigo_orden} ${o.titulo_trabajo} ${o.nombre_cliente} ${o.categoria} ${o.tematica}`).includes(q)) return false;
+    if (q && !normalizeText(`${o.codigo_orden} ${o.titulo_trabajo} ${o.nombre_cliente} ${o.categoria} ${o.tematica} ${formatOrderAssigneesLabel(o)}`).includes(q)) return false;
     return true;
   }).sort((a, b) => (b.inicio_activo_ts ? 1 : 0) - (a.inicio_activo_ts ? 1 : 0) || String(a.fecha_entrega || "9999").localeCompare(String(b.fecha_entrega || "9999")));
 
-  const activeCnt = db.ordenes.filter((o) => o.responsable_id === currentUser.id_usuario && o.estado !== "entregado" && o.estado !== "anulado").length;
-  const doneCnt = db.ordenes.filter((o) => o.responsable_id === currentUser.id_usuario && (o.estado === "listo" || o.estado === "entregado")).length;
+  const activeCnt = db.ordenes.filter((o) => isOrderAssignedToUser(o, currentUser.id_usuario) && isOrderPendingInTray(o)).length;
+  const doneCnt = db.ordenes.filter((o) => isOrderAssignedToUser(o, currentUser.id_usuario) && (o.estado === "listo" || o.estado === "entregado")).length;
 
   return `
     <div class="page-header">
-      <div><h1 class="page-title"><i class="fas fa-inbox"></i> Mi Bandeja de Trabajo</h1><p class="page-subtitle">Pedidos asignados a <strong>${escapeHtml(currentUser.nombre)}</strong></p></div>
+      <div><h1 class="page-title"><i class="fas fa-inbox"></i> Mi Bandeja de Trabajo</h1><p class="page-subtitle">Trabajos pendientes asignados a <strong>${escapeHtml(currentUser.nombre)}</strong> (al terminar pasan a <em>Listo p/ Entregar</em> y salen de tu bandeja)</p></div>
       <div class="page-actions"><button type="button" class="btn btn--berry" onclick="openOrderModal()"><i class="fas fa-plus-circle"></i> Nueva Orden</button></div>
     </div>
     <div class="filter-bar">
-      <button type="button" class="pill-tab ${myTrayFilter === "activos" ? "active" : ""}" onclick="myTrayFilter='activos'; renderApp();">Pendientes (${activeCnt})</button>
-      <button type="button" class="pill-tab ${myTrayFilter === "terminados" ? "active" : ""}" onclick="myTrayFilter='terminados'; renderApp();">Listos / Entregados (${doneCnt})</button>
+      <button type="button" class="pill-tab ${myTrayFilter === "activos" ? "active" : ""}" onclick="myTrayFilter='activos'; renderApp();">En Mi Bandeja (${activeCnt})</button>
+      <button type="button" class="pill-tab ${myTrayFilter === "terminados" ? "active" : ""}" onclick="myTrayFilter='terminados'; renderApp();">Historial Listos / Entregados (${doneCnt})</button>
     </div>
     ${myOrders.length === 0
-      ? `<div class="card" style="text-align:center; padding:40px 20px; color:var(--text-muted);">No tienes órdenes en esta vista.</div>`
+      ? `<div class="card" style="text-align:center; padding:40px 20px; color:var(--text-muted);">${myTrayFilter === "activos" ? "🎉 ¡Bandeja despejada! No tienes trabajos pendientes en este momento." : "No tienes trabajos terminados en este rango."}</div>`
       : `<div class="orders-grid">${myOrders.map((o) => renderOrderCard(o, true)).join("")}</div>`}
   `;
 }
@@ -2928,8 +3405,8 @@ function renderOrdersScreen() {
     if (ordersStateFilter === "activos" && (o.estado === "entregado" || o.estado === "anulado")) return false;
     if (ordersStateFilter !== "activos" && ordersStateFilter !== "todas" && o.estado !== ordersStateFilter) return false;
     if (ordersCategoryFilter !== "todas" && o.categoria !== ordersCategoryFilter) return false;
-    if (ordersAssigneeFilter !== "todos" && o.responsable_id !== ordersAssigneeFilter) return false;
-    if (q && !normalizeText(`${o.codigo_orden} ${o.titulo_trabajo} ${o.nombre_cliente} ${o.telefono_cliente} ${o.categoria} ${o.tematica} ${o.responsable_nombre} ${o.descripcion}`).includes(q)) return false;
+    if (ordersAssigneeFilter !== "todos" && !isOrderAssignedToUser(o, ordersAssigneeFilter)) return false;
+    if (q && !normalizeText(`${o.codigo_orden} ${o.titulo_trabajo} ${o.nombre_cliente} ${o.telefono_cliente} ${o.categoria} ${o.tematica} ${formatOrderAssigneesLabel(o)} ${o.descripcion}`).includes(q)) return false;
     return true;
   }).sort((a, b) => Number(b.codigo_orden || 0) - Number(a.codigo_orden || 0));
 
@@ -2968,7 +3445,7 @@ function renderOrdersScreen() {
     </div>
 
     ${ordersViewMode === "kanban"
-      ? renderOrdersKanbanBoard(scoped.filter((o) => (ordersCategoryFilter === "todas" || o.categoria === ordersCategoryFilter) && (ordersAssigneeFilter === "todos" || o.responsable_id === ordersAssigneeFilter)))
+      ? renderOrdersKanbanBoard(scoped.filter((o) => (ordersCategoryFilter === "todas" || o.categoria === ordersCategoryFilter) && (ordersAssigneeFilter === "todos" || isOrderAssignedToUser(o, ordersAssigneeFilter))))
       : filtered.length === 0
         ? `<div class="card" style="text-align:center; padding:38px 20px; color:var(--text-muted);">No hay órdenes que coincidan con el filtro actual.</div>`
         : ordersViewMode === "cards"
@@ -3013,7 +3490,7 @@ function renderOrderCard(o, isTrayView = false) {
           <span><i class="fas fa-tag" style="color:var(--text-accent);"></i> ${escapeHtml(o.categoria)}</span>
           <span><i class="fas fa-calendar-plus"></i> Tomado: ${formatShortDate(o.fecha_toma_pedido)}</span>
           <span><i class="fas fa-calendar-check"></i> Entrega: <strong>${formatShortDate(o.fecha_entrega)}</strong> (${escapeHtml(o.hora_entrega || "Por acordar")})</span>
-          <span><i class="fas fa-user-pen"></i> ${escapeHtml(o.responsable_nombre || "Sin asignar")}</span>
+          <span><i class="fas ${getOrderAssigneeIds(o).length > 1 ? "fa-users" : "fa-user-pen"}" style="${getOrderAssigneeIds(o).length > 1 ? "color:var(--bc-berry);" : ""}"></i> ${escapeHtml(formatOrderAssigneesLabel(o))}${getOrderAssigneeIds(o).length > 1 ? ` <span class="badge badge--berry" style="font-size:10px; padding:1px 6px;">Equipo (${getOrderAssigneeIds(o).length})</span>` : ""}</span>
         </div>
       </div>
 
@@ -3037,12 +3514,13 @@ function renderOrderCard(o, isTrayView = false) {
           <button type="button" class="btn btn--outline btn--xs" onclick="openOrderPhotosModal('${o.id_orden}')"><i class="fas fa-photo-film" style="color:var(--bc-orchid);"></i> Ref/Fotos (${mediaCount})</button>
           <button type="button" class="btn btn--outline btn--xs" onclick="openBitacoraModal('${o.id_orden}')"><i class="fas fa-comments"></i> Bitácora</button>
           ${isManager(currentUser) ? `
-            <button type="button" class="btn btn--outline btn--xs" onclick="openReassignOrderModal('${o.id_orden}')"><i class="fas fa-people-arrows"></i></button>
+            <button type="button" class="btn btn--outline btn--xs" onclick="openReassignOrderModal('${o.id_orden}')" title="Asignar / Trabajo en equipo"><i class="fas fa-people-arrows"></i></button>
+            ${isTrayView && o.estado !== "listo" ? `<button type="button" class="btn btn--success btn--xs" onclick="markOrderReadyFromTray('${o.id_orden}')" title="Marcar Listo p/ Entregar y sacar de mi bandeja"><i class="fas fa-check-circle"></i> Terminar (Listo)</button>` : ""}
             ${o.saldo_pendiente > 0.01 ? `<button type="button" class="btn btn--success btn--xs" onclick="openOrderPaymentModal('${o.id_orden}')"><i class="fas fa-dollar-sign"></i> Cobrar (${fmtUsd(o.saldo_pendiente)})</button>` : ""}
             <button type="button" class="btn btn--outline btn--xs" onclick="openWhatsAppOrderModal('${o.id_orden}')" title="Enviar WhatsApp"><i class="fab fa-whatsapp" style="color:#16a34a;"></i></button>
             <button type="button" class="btn btn--outline btn--xs" onclick="openOrderModal('${o.id_orden}')" title="Editar"><i class="fas fa-pen"></i></button>
           ` : `
-            <button type="button" class="btn btn--success btn--xs" onclick="moveOrderStageStep('${o.id_orden}', 1)"><i class="fas fa-forward"></i> Avanzar</button>
+            ${o.estado !== "listo" ? `<button type="button" class="btn btn--outline btn--xs" onclick="moveOrderStageStep('${o.id_orden}', 1)"><i class="fas fa-forward"></i> Avanzar</button><button type="button" class="btn btn--success btn--xs" onclick="markOrderReadyFromTray('${o.id_orden}')" title="Marcar Listo p/ Entregar y sacar de tu bandeja"><i class="fas fa-check-circle"></i> Terminar (Listo)</button>` : ""}
           `}
         ` : ""}
         <button type="button" class="btn btn--outline btn--xs" onclick="openOrderDetailModal('${o.id_orden}')"><i class="fas fa-eye"></i> Detalle</button>
@@ -3068,7 +3546,7 @@ function renderOrdersTable(orders) {
                   <td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td>
                   <td><strong style="cursor:pointer;" onclick="openOrderDetailModal('${o.id_orden}')">${escapeHtml(o.titulo_trabajo)}</strong><div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(o.nombre_cliente)}</div></td>
                   <td>${escapeHtml(o.categoria)}</td>
-                  <td>${escapeHtml(o.responsable_nombre || "—")}</td>
+                  <td>${escapeHtml(formatOrderAssigneesLabel(o))}</td>
                   <td class="mono" style="font-size:11.5px;">
                     <div><strong>${formatShortDate(o.fecha_entrega)}</strong> · ${escapeHtml(o.hora_entrega || "")}</div>
                     <div style="color:var(--text-muted);">Tom: ${formatShortDate(o.fecha_toma_pedido)}</div>
@@ -3193,11 +3671,9 @@ function openOrderModal(orderId = null, prefillObj = null) {
               </div>
             </div>
 
-            <div class="form-field">
-              <label>Asignado a (Bandeja)</label>
-              <select id="ord-responsable" class="form-select">
-                ${activeUsers.map((u) => `<option value="${u.id_usuario}" ${(existing ? existing.responsable_id : currentUser.id_usuario) === u.id_usuario ? "selected" : ""}>${escapeHtml(u.nombre)} (${escapeHtml(u.rol_label || u.rol)})</option>`).join("")}
-              </select>
+            <div class="form-field form-field--full">
+              <label><i class="fas fa-users" style="color:var(--bc-berry);"></i> Asignado a (1 o varias personas — Trabajo en equipo)</label>
+              ${renderAssigneePickerChips("ord-responsables", existing ? getOrderAssigneeIds(existing) : [currentUser.id_usuario], "ord-team-status")}
             </div>
 
             <div class="form-field">
@@ -4055,8 +4531,13 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
   const titulo = (document.getElementById("ord-titulo")?.value || "").trim() || (tempOrderItems.map((i) => i.nombre).filter(Boolean).join(" + ")) || "Pedido Personalizado";
   const categoria = document.getElementById("ord-categoria").value;
   const tematica = document.getElementById("ord-tematica")?.value || "";
-  const respId = document.getElementById("ord-responsable").value;
-  const respUser = getUserById(respId);
+  const checkedRespIds = Array.from(document.querySelectorAll('input[name="ord-responsables"]:checked')).map((el) => el.value).filter(Boolean);
+  const fallbackRespEl = document.getElementById("ord-responsable");
+  const resolvedRespIds = checkedRespIds.length
+    ? checkedRespIds
+    : (fallbackRespEl && fallbackRespEl.value ? [fallbackRespEl.value] : (currentUser ? [currentUser.id_usuario] : []));
+  const resolvedRespIdStr = resolvedRespIds.join(",");
+  const resolvedRespNames = formatOrderAssigneesLabel({ responsables_ids: resolvedRespIds, responsable_id: resolvedRespIdStr });
   const estado = forceProduction ? "produccion" : document.getElementById("ord-estado").value;
   const fechaToma = document.getElementById("ord-toma-fecha")?.value || getTodayISO();
   const fechaEntrega = document.getElementById("ord-entrega")?.value || getTodayISO();
@@ -4083,6 +4564,7 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
   }
 
   let order = existingId ? getOrderById(existingId) : null;
+  const prevOrderSnap = order ? JSON.parse(JSON.stringify(order)) : null;
   const prevBom = order ? JSON.parse(JSON.stringify(order.materiales_usados || [])) : [];
   const validBom = tempOrderBom.filter((r) => r && r.material_id);
 
@@ -4107,8 +4589,9 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
     Object.assign(order, {
       codigo_orden: resolvedCode,
       cliente_id: cli.id_cliente, nombre_cliente: clienteNombre, telefono_cliente: telefono,
-      titulo_trabajo: titulo, categoria, tematica: order.tematica || "", responsable_id: respId,
-      responsable_nombre: respUser ? respUser.nombre : "", estado,
+      titulo_trabajo: titulo, categoria, tematica: order.tematica || "",
+      responsables_ids: resolvedRespIds, responsable_id: resolvedRespIdStr,
+      responsable_nombre: resolvedRespNames, estado,
       fecha_toma_pedido: fechaToma, fecha_entrega: fechaEntrega, hora_entrega: horaEntrega,
       prioridad, precio_venta: precio, descripcion,
       consumibles_modo: consMode,
@@ -4130,7 +4613,7 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
       titulo_trabajo: titulo, categoria, tematica: "", descripcion,
       items: JSON.parse(JSON.stringify(tempOrderItems)),
       fecha_ingreso: fechaToma, fecha_toma_pedido: fechaToma, fecha_entrega: fechaEntrega, hora_entrega: horaEntrega,
-      prioridad, estado, responsable_id: respId, responsable_nombre: respUser ? respUser.nombre : "",
+      prioridad, estado, responsables_ids: resolvedRespIds, responsable_id: resolvedRespIdStr, responsable_nombre: resolvedRespNames,
       precio_venta: precio, monto_abonado: abonoInicial, saldo_pendiente: Math.max(0, round2(precio - abonoInicial)),
       costo_materiales: 0, consumibles_modo: consMode, porcentaje_consumibles: pctConsumibles, consumibles_monto_fijo: consMontoFijo, fondo_consumibles: 0, ganancia_modo: ganMode, ganancia_valor: ganValor, utilidad_estimada: 0, tiempo_real_min: 0, tiempo_real_seg: 0, inicio_activo_ts: null,
       materiales_usados: JSON.parse(JSON.stringify(validBom)),
@@ -4165,6 +4648,21 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
   });
   const stockRes = syncOrderStockAutomatically(order, prevBom);
   recalcOrderFinancials(order);
+  if (prevOrderSnap) {
+    const diff = buildOrderEditDiffSummary(prevOrderSnap, order);
+    if (diff.changes.length > 0) {
+      const stockExtra = stockRes.deductedCount > 0
+        ? ` · ${stockRes.deductedCount} mat. descontado(s)`
+        : stockRes.returnedCount > 0
+          ? ` · ${stockRes.returnedCount} mat. devuelto(s)`
+          : "";
+      addBitacoraSystemEntry(
+        order,
+        diff.tipoEvento,
+        `${currentUser ? currentUser.nombre : "Usuario"} modificó la orden #${order.codigo_orden}: ${diff.changes.join(" · ")}${stockExtra}`
+      );
+    }
+  }
   saveDatabase(true, existingId ? `Edición #${order.codigo_orden}` : `Nueva orden #${order.codigo_orden}`);
   closeModal();
   renderApp();
@@ -4174,6 +4672,69 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
       : " · Sin descontar inventario (modo cotización)")
     : "";
   showToast((existingId ? `Orden #${order.codigo_orden} actualizada` : `Orden #${order.codigo_orden} creada`) + stockNote + ".", "ok");
+}
+
+function buildOrderEditDiffSummary(prev, next) {
+  const changes = [];
+  let changedState = false;
+  let changedAssignee = false;
+  if (!prev || !next) return { changes, tipoEvento: "edicion" };
+
+  if (String(prev.codigo_orden || "") !== String(next.codigo_orden || "")) {
+    changes.push(`N° Orden (#${prev.codigo_orden} → #${next.codigo_orden})`);
+  }
+  if (String(prev.estado || "") !== String(next.estado || "")) {
+    changedState = true;
+    changes.push(`Fase (${getStateMeta(prev.estado).label} → ${getStateMeta(next.estado).label})`);
+  }
+  if (getOrderAssigneeIds(prev).join(",") !== getOrderAssigneeIds(next).join(",")) {
+    changedAssignee = true;
+    changes.push(`Equipo (${formatOrderAssigneesLabel(prev)} → ${formatOrderAssigneesLabel(next)})`);
+  }
+  if (round2(prev.precio_venta) !== round2(next.precio_venta)) {
+    changes.push(`Precio (${fmtUsd(prev.precio_venta)} → ${fmtUsd(next.precio_venta)})`);
+  }
+  if (String(prev.fecha_entrega || "") !== String(next.fecha_entrega || "") || String(prev.hora_entrega || "") !== String(next.hora_entrega || "")) {
+    changes.push(`Entrega (${formatShortDate(prev.fecha_entrega)} ${prev.hora_entrega || ""} → ${formatShortDate(next.fecha_entrega)} ${next.hora_entrega || ""})`);
+  }
+  if (String(prev.nombre_cliente || "").trim() !== String(next.nombre_cliente || "").trim()) {
+    changes.push(`Cliente (${next.nombre_cliente})`);
+  }
+  if (String(prev.titulo_trabajo || "").trim() !== String(next.titulo_trabajo || "").trim()) {
+    changes.push(`Trabajo ("${String(next.titulo_trabajo || "").slice(0, 45)}")`);
+  }
+  if (String(prev.prioridad || "") !== String(next.prioridad || "")) {
+    changes.push(`Prioridad (${prev.prioridad || "normal"} → ${next.prioridad || "normal"})`);
+  }
+  if (String(prev.descripcion || "").trim() !== String(next.descripcion || "").trim()) {
+    changes.push("Descripción/Notas");
+  }
+  if (JSON.stringify(prev.items || []) !== JSON.stringify(next.items || [])) {
+    changes.push(`Trabajos (${(next.items || []).length} ítem/s)`);
+  }
+  if (JSON.stringify(prev.materiales_usados || []) !== JSON.stringify(next.materiales_usados || [])) {
+    changes.push(`Materiales (${(next.materiales_usados || []).length} mat.)`);
+  }
+  if (
+    String(prev.consumibles_modo || "pct") !== String(next.consumibles_modo || "pct") ||
+    round2(prev.porcentaje_consumibles) !== round2(next.porcentaje_consumibles) ||
+    round2(prev.consumibles_monto_fijo) !== round2(next.consumibles_monto_fijo) ||
+    String(prev.ganancia_modo || "pct") !== String(next.ganancia_modo || "pct") ||
+    round2(prev.ganancia_valor) !== round2(next.ganancia_valor)
+  ) {
+    changes.push("Cotización/Margen");
+  }
+  if (
+    JSON.stringify(prev.fotos_referencia || []) !== JSON.stringify(next.fotos_referencia || []) ||
+    JSON.stringify(prev.videos_enlaces || []) !== JSON.stringify(next.videos_enlaces || [])
+  ) {
+    changes.push("Referencias/Archivos");
+  }
+
+  let tipoEvento = "edicion";
+  if (changes.length === 1 && changedState) tipoEvento = "estado";
+  else if (changes.length === 1 && changedAssignee) tipoEvento = "reasignacion";
+  return { changes, tipoEvento };
 }
 
 /* --- PEGADO MÁGICO & BAUHAUS-BOT (VOZ Y TEXTO) --- */
@@ -4330,10 +4891,11 @@ function toggleOrderTimer(orderId) {
   } else {
     o.inicio_activo_ts = Date.now();
     if (o.estado === "cotizacion" || o.estado === "cola") {
+      const prevStageLabel = getStateMeta(o.estado).label;
       const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
       o.estado = "produccion";
       const sr = syncOrderStockAutomatically(o, prevBom);
-      if (sr.deductedCount > 0) addBitacoraSystemEntry(o, "materiales", `Inventario descontado automáticamente (${sr.deductedCount} material/es) al iniciar Producción.`);
+      addBitacoraSystemEntry(o, "estado", `${currentUser.nombre} pasó la orden #${o.codigo_orden} de ${prevStageLabel} → 3. En Producción al iniciar trabajo.${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados)` : ""}`);
     }
     addBitacoraSystemEntry(o, "tiempo", `${currentUser.nombre} inició el trabajo (${formatTimerClock(o)}).`);
     showToast(`▶️ Cronómetro iniciado en #${o.codigo_orden}`, "ok");
@@ -4352,15 +4914,40 @@ function moveOrderStageStep(orderId, delta) {
   if (!next || next.key === o.estado) return;
 
   if (["revision", "listo", "entregado"].includes(next.key) && o.inicio_activo_ts) pauseOrderTimerSilently(o);
+  const prevStageLabel = getStateMeta(o.estado).label;
   const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
   o.estado = next.key;
   const sr = syncOrderStockAutomatically(o, prevBom);
   o.ultima_actualizacion = getLocalDateTimeISO();
-  addBitacoraSystemEntry(o, "estado", `${delta < 0 ? "Devuelta" : "Avanzada"} a ${next.label}.${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados del inventario)` : sr.returnedCount > 0 ? ` (${sr.returnedCount} material/es devueltos al inventario)` : ""}`);
+  addBitacoraSystemEntry(o, "estado", `${currentUser ? currentUser.nombre : "Equipo"} ${delta < 0 ? "devolvió" : "pasó"} #${o.codigo_orden}: ${prevStageLabel} → ${next.label}.${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados del inventario)` : sr.returnedCount > 0 ? ` (${sr.returnedCount} material/es devueltos al inventario)` : ""}`);
   saveDatabase(true, `Estado #${o.codigo_orden}`);
   renderApp();
   const extra = sr.deductedCount > 0 ? " · 📦 Inventario descontado" : sr.returnedCount > 0 ? " · ↩️ Stock devuelto" : "";
-  showToast(`Orden #${o.codigo_orden} → ${next.label}${extra}`, "ok");
+  const trayNote = next.key === "listo" ? " · Retirada de bandeja activa" : "";
+  showToast(`Orden #${o.codigo_orden} → ${next.label}${extra}${trayNote}`, "ok");
+}
+
+function markOrderReadyFromTray(orderId) {
+  const o = getOrderById(orderId);
+  if (!o || o.estado === "anulado" || o.estado === "entregado") return;
+  if (o.estado === "listo") {
+    showToast(`Orden #${o.codigo_orden} ya está en 5. Listo p/ Entregar.`, "ok");
+    return;
+  }
+  if (o.inicio_activo_ts) pauseOrderTimerSilently(o);
+  const prevStageLabel = getStateMeta(o.estado).label;
+  const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
+  o.estado = "listo";
+  const sr = syncOrderStockAutomatically(o, prevBom);
+  o.ultima_actualizacion = getLocalDateTimeISO();
+  addBitacoraSystemEntry(
+    o,
+    "estado",
+    `${currentUser ? currentUser.nombre : "Equipo"} terminó el trabajo #${o.codigo_orden} (${prevStageLabel} → 5. Listo p/ Entregar). Retirado de bandeja de trabajo.${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados)` : ""}`
+  );
+  saveDatabase(true, `Listo p/ Entregar #${o.codigo_orden}`);
+  renderApp();
+  showToast(`✅ #${o.codigo_orden} pasó a Listo p/ Entregar y salió de tu bandeja.`, "ok");
 }
 
 function confirmDeliverOrder(orderId) {
@@ -4444,17 +5031,20 @@ function openCancelOrderModal(orderId) {
 function openReassignOrderModal(orderId) {
   const o = getOrderById(orderId);
   if (!o) return;
-  const activeUsers = db.usuarios.filter((u) => u.activo !== false);
+  const currentIds = getOrderAssigneeIds(o);
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box modal-box--sm">
-        <div class="modal-header"><h3><i class="fas fa-people-arrows"></i> Reasignar Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-header"><h3><i class="fas fa-people-arrows"></i> Asignar / Equipo — Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="reassign-form" class="modal-body" onsubmit="confirmReassignOrder(event, '${o.id_orden}')">
-          <div class="form-field"><label>Nuevo Responsable *</label><select id="reas-user" class="form-select">${activeUsers.map((u) => `<option value="${u.id_usuario}" ${u.id_usuario === o.responsable_id ? "selected" : ""}>${escapeHtml(u.nombre)}</option>`).join("")}</select></div>
+          <div class="form-field">
+            <label>Responsable(s) — Selecciona 1 o varios para trabajo en equipo *</label>
+            ${renderAssigneePickerChips("reas-users", currentIds, "reas-team-status")}
+          </div>
           <div class="form-field"><label>Estado</label><select id="reas-state" class="form-select">${ORDER_STATES.filter((s) => s.key !== "anulado").map((s) => `<option value="${s.key}" ${s.key === o.estado ? "selected" : ""}>${escapeHtml(s.label)}</option>`).join("")}</select></div>
-          <div class="form-field"><label>Nota (opcional)</label><input id="reas-note" class="form-input" placeholder="Ej: Diseño aprobado, pasa a corte..." /></div>
+          <div class="form-field"><label>Nota (opcional)</label><input id="reas-note" class="form-input" placeholder="Ej: Diseño aprobado, pasa a corte entre 2..." /></div>
         </form>
-        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="reassign-form" class="btn btn--berry">Confirmar</button></div>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="reassign-form" class="btn btn--berry">Guardar Equipo</button></div>
       </div>
     </div>
   `);
@@ -4464,19 +5054,25 @@ function confirmReassignOrder(e, orderId) {
   e.preventDefault();
   const o = getOrderById(orderId);
   if (!o) return;
-  const newUid = document.getElementById("reas-user").value;
-  const newU = getUserById(newUid);
-  if (o.inicio_activo_ts && o.responsable_id !== newUid) pauseOrderTimerSilently(o);
-  const oldName = o.responsable_nombre || "Sin asignar";
-  o.responsable_id = newUid;
-  o.responsable_nombre = newU ? newU.nombre : "";
+  const selectedIds = Array.from(document.querySelectorAll('input[name="reas-users"]:checked')).map((el) => el.value).filter(Boolean);
+  if (!selectedIds.length) {
+    showToast("Selecciona al menos una persona responsable.", "warn");
+    return;
+  }
+  const prevIds = getOrderAssigneeIds(o);
+  const hadOverlap = prevIds.some((id) => selectedIds.includes(id));
+  if (o.inicio_activo_ts && !hadOverlap) pauseOrderTimerSilently(o);
+  const oldName = formatOrderAssigneesLabel(o);
+  const prevState = o.estado;
+  applyOrderAssignees(o, selectedIds);
   const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
   o.estado = document.getElementById("reas-state").value;
   const sr = syncOrderStockAutomatically(o, prevBom);
   o.ultima_actualizacion = getLocalDateTimeISO();
   const note = document.getElementById("reas-note").value.trim();
-  addBitacoraSystemEntry(o, "reasignacion", `Reasignada de ${oldName} → ${o.responsable_nombre}.${note ? ` ${note}` : ""}${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados)` : ""}`);
-  saveDatabase(true, `Reasignación #${o.codigo_orden}`);
+  const phaseNote = o.estado !== prevState ? ` · Fase: ${getStateMeta(prevState).label} → ${getStateMeta(o.estado).label}` : "";
+  addBitacoraSystemEntry(o, "reasignacion", `${currentUser ? currentUser.nombre : "Equipo"} asignó #${o.codigo_orden}: ${oldName} → ${o.responsable_nombre}${phaseNote}.${note ? ` ${note}` : ""}${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados)` : ""}`);
+  saveDatabase(true, `Equipo #${o.codigo_orden}`);
   closeModal();
   renderApp();
   showToast(`Orden #${o.codigo_orden} asignada a ${o.responsable_nombre}.`, "ok");
@@ -4608,6 +5204,8 @@ async function uploadMediaDirectToOrder(orderId, folder, mediaType, input) {
   const files = Array.from(input.files || []);
   if (!o || !files.length) return;
   showToast("Subiendo archivo(s)...", "ok");
+  let uploadedCount = 0;
+  let lastImgUrl = "";
   for (const f of files) {
     try {
       if (mediaType === "video") {
@@ -4615,13 +5213,20 @@ async function uploadMediaDirectToOrder(orderId, folder, mediaType, input) {
         const up = await uploadMediaSmart(b64, "referencia", `${o.codigo_orden}_vid`, (f.name.split(".").pop() || "mp4").toLowerCase());
         if (!Array.isArray(o.videos_enlaces)) o.videos_enlaces = [];
         o.videos_enlaces.push({ tipo: "video", url: up.url, titulo: f.name });
+        uploadedCount++;
       } else {
         const b64 = await compressImageFile(f);
         const up = await uploadMediaSmart(b64, folder, `${o.codigo_orden}_${folder}`, "jpg");
         if (folder === "final") { if (!Array.isArray(o.fotos_finales)) o.fotos_finales = []; o.fotos_finales.push(up.url); }
         else { if (!Array.isArray(o.fotos_referencia)) o.fotos_referencia = []; o.fotos_referencia.push(up.url); }
+        uploadedCount++;
+        lastImgUrl = up.url || "";
       }
     } catch (err) { showToast(err.message || "Error al subir.", "error"); }
+  }
+  if (uploadedCount > 0) {
+    const kindLabel = mediaType === "video" ? "video(s)" : folder === "final" ? "foto(s) de producto final" : "foto(s) de referencia";
+    addBitacoraSystemEntry(o, "media", `${currentUser ? currentUser.nombre : "Equipo"} subió ${uploadedCount} ${kindLabel} a la orden #${o.codigo_orden}.`, lastImgUrl);
   }
   saveDatabase(true, `Multimedia #${o.codigo_orden}`);
   openOrderPhotosModal(orderId);
@@ -4635,7 +5240,9 @@ function addLinkDirectToOrder(orderId) {
     if (!r.isConfirmed || !r.value) return;
     if (!Array.isArray(o.videos_enlaces)) o.videos_enlaces = [];
     const u = r.value.trim();
-    o.videos_enlaces.push({ tipo: "link", url: u, titulo: u.includes("tiktok") ? "Video TikTok" : u.includes("instagram") ? "Reel Instagram" : "Enlace Ref." });
+    const linkTitle = u.includes("tiktok") ? "Video TikTok" : u.includes("instagram") ? "Reel Instagram" : "Enlace Ref.";
+    o.videos_enlaces.push({ tipo: "link", url: u, titulo: linkTitle });
+    addBitacoraSystemEntry(o, "media", `${currentUser ? currentUser.nombre : "Equipo"} agregó un enlace (${linkTitle}) a la orden #${o.codigo_orden}.`);
     saveDatabase(true, `Enlace #${o.codigo_orden}`);
     openOrderPhotosModal(orderId);
     renderApp();
@@ -4720,6 +5327,17 @@ function openOrderDetailModal(orderId) {
             <div class="form-grid">
               <div><small style="color:var(--text-muted);">Cliente</small><div style="font-weight:700;">${escapeHtml(o.nombre_cliente)} ${o.telefono_cliente ? `· ${escapeHtml(o.telefono_cliente)}` : ""}</div></div>
               <div><small style="color:var(--text-muted);">Fechas</small><div class="mono" style="font-size:12.5px;">Tomado: ${formatShortDate(o.fecha_toma_pedido)} · Entrega: <strong>${formatShortDate(o.fecha_entrega)} (${escapeHtml(o.hora_entrega || "Por acordar")})</strong></div></div>
+              <div class="form-field--full" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                <div>
+                  <small style="color:var(--text-muted);">${getOrderAssigneeIds(o).length > 1 ? "Equipo Asignado" : "Responsable Asignado"}</small>
+                  <div style="font-weight:700; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <i class="fas ${getOrderAssigneeIds(o).length > 1 ? "fa-users" : "fa-user-pen"}" style="color:var(--bc-berry);"></i>
+                    <span>${escapeHtml(formatOrderAssigneesLabel(o))}</span>
+                    ${getOrderAssigneeIds(o).length > 1 ? `<span class="badge badge--berry" style="font-size:10px;">Trabajo en equipo (${getOrderAssigneeIds(o).length})</span>` : ""}
+                  </div>
+                </div>
+                ${showMoney && o.estado !== "anulado" ? `<button type="button" class="btn btn--outline btn--xs" onclick="openReassignOrderModal('${o.id_orden}')"><i class="fas fa-people-arrows"></i> Editar Equipo</button>` : ""}
+              </div>
               <div class="form-field--full"><small style="color:var(--text-muted);">Detalles</small><div style="font-size:13px;">${escapeHtml(o.descripcion || "Sin detalles adicionales.")}</div></div>
             </div>
           </div>
@@ -4749,6 +5367,7 @@ function openOrderDetailModal(orderId) {
             <button type="button" class="btn btn--outline btn--sm" onclick="openOrderPhotosModal('${o.id_orden}')"><i class="fas fa-photo-film"></i> Fotos/Videos</button>
             <button type="button" class="btn btn--outline btn--sm" onclick="openBitacoraModal('${o.id_orden}')"><i class="fas fa-comments"></i> Bitácora</button>
             ${showMoney ? `
+              <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppOrderModal('${o.id_orden}', 'propuesta')" title="Enviar Propuesta de Diseño con imagen al cliente"><i class="fas fa-palette" style="color:#a21caf;"></i> Propuesta</button>
               <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppOrderModal('${o.id_orden}')"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> WhatsApp</button>
               <button type="button" class="btn btn--outline btn--sm" onclick="printOrderBudgetPdf('${o.id_orden}')"><i class="fas fa-file-pdf" style="color:#dc2626;"></i> PDF</button>
               ${o.estado !== "anulado" ? `<button type="button" class="btn btn--warning btn--sm" onclick="openCancelOrderModal('${o.id_orden}')"><i class="fas fa-ban"></i> Anular</button>` : ""}
@@ -4803,12 +5422,14 @@ function deleteOrderPermanently(orderId) {
 function changeOrderStateDirect(orderId, newState) {
   const o = getOrderById(orderId);
   if (!o) return;
+  if (o.estado === newState) return;
   if (["revision", "listo", "entregado"].includes(newState) && o.inicio_activo_ts) pauseOrderTimerSilently(o);
+  const prevStageLabel = getStateMeta(o.estado).label;
   const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
   o.estado = newState;
   const sr = syncOrderStockAutomatically(o, prevBom);
   o.ultima_actualizacion = getLocalDateTimeISO();
-  addBitacoraSystemEntry(o, "estado", `Estado cambiado a ${getStateMeta(newState).label}.${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados del inventario)` : sr.returnedCount > 0 ? ` (${sr.returnedCount} material/es devueltos al inventario)` : ""}`);
+  addBitacoraSystemEntry(o, "estado", `${currentUser ? currentUser.nombre : "Equipo"} cambió fase de #${o.codigo_orden}: ${prevStageLabel} → ${getStateMeta(newState).label}.${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados del inventario)` : sr.returnedCount > 0 ? ` (${sr.returnedCount} material/es devueltos al inventario)` : ""}`);
   saveDatabase(true, `Estado #${o.codigo_orden}`);
   openOrderDetailModal(orderId);
   renderApp();
@@ -8406,895 +9027,4 @@ function renderClientsScreen() {
   return `
     <div class="page-header">
       <div><h1 class="page-title"><i class="fas fa-address-book"></i> Directorio de Clientes (A–Z)</h1><p class="page-subtitle">Nombre, teléfono WhatsApp (+58), dirección opcional e historial</p></div>
-      <div class="page-actions"><button type="button" class="btn btn--berry" onclick="openClientModal()"><i class="fas fa-user-plus"></i> Nuevo Cliente</button></div>
-    </div>
-    <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
-      <thead><tr><th>Cliente</th><th>Teléfono / WhatsApp</th><th>Dirección</th><th>Pedidos</th><th>Saldo</th><th>Acciones</th></tr></thead>
-      <tbody>
-        ${!list.length ? `<tr><td colspan="6" style="text-align:center; padding:26px; color:var(--text-muted);">Sin clientes registrados.</td></tr>` : list.map((c) => {
-          const ords = db.ordenes.filter((o) => o.estado !== "anulado" && (o.cliente_id === c.id_cliente || normalizeText(o.nombre_cliente) === normalizeText(c.nombre)));
-          const sal = round2(ords.reduce((s, o) => s + Number(o.saldo_pendiente || 0), 0));
-          const waNum = normalizePhoneWithCode(c.telefono);
-          return `
-            <tr>
-              <td><strong>${escapeHtml(c.nombre)}</strong></td>
-              <td class="mono">${escapeHtml(c.telefono || "—")}</td>
-              <td style="font-size:12.5px; color:var(--text-muted);">${escapeHtml(c.direccion || "—")}</td>
-              <td class="mono">${ords.length}</td>
-              <td class="mono" style="color:${sal > 0 ? "#dc2626" : "#10b981"}; font-weight:700;">${fmtUsd(sal)}</td>
-              <td><div style="display:flex; gap:5px;">
-                ${waNum ? `<a href="https://wa.me/${waNum}" target="_blank" class="btn btn--outline btn--xs"><i class="fab fa-whatsapp" style="color:#16a34a;"></i></a>` : ""}
-                <button type="button" class="btn btn--outline btn--xs" onclick="openClientModal('${c.id_cliente}')" title="Editar"><i class="fas fa-pen"></i></button>
-                <button type="button" class="btn btn--danger btn--xs" onclick="deleteClientWithRecycle('${c.id_cliente}')" title="Eliminar"><i class="fas fa-trash"></i></button>
-              </div></td>
-            </tr>
-          `;
-        }).join("")}
-      </tbody>
-    </table></div></div>
-  `;
-}
-
-function openClientModal(cid = null) {
-  const c = cid ? db.clientes.find((x) => x.id_cliente === cid) : null;
-  openModalHtml(`
-    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box modal-box--sm">
-        <div class="modal-header"><h3><i class="fas fa-user"></i> ${c ? "Editar Cliente" : "Nuevo Cliente"}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <form id="cli-form" class="modal-body" onsubmit="saveClientModal(event, '${c ? c.id_cliente : ""}')">
-          <div class="form-field"><label>Nombre de la Persona *</label><input id="cl-nom" class="form-input" required value="${escapeHtml(c ? c.nombre : "")}" /></div>
-          <div class="form-field">
-            <label>Teléfono / WhatsApp *</label>
-            <div class="inline-add-field">
-              <select id="cl-cc" class="form-select" style="width:128px; flex:none;">${COUNTRY_CODES.map((x) => `<option value="${x.code}" ${x.code === (db.config.codigoPaisDefault || "58") ? "selected" : ""}>${x.label}</option>`).join("")}</select>
-              <input id="cl-tel" class="form-input" required placeholder="Ej: 0414-5551234" value="${escapeHtml(c ? c.telefono : "")}" />
-            </div>
-          </div>
-          <div class="form-field"><label>Dirección / Zona (Opcional)</label><input id="cl-dir" class="form-input" placeholder="Ej: Zona Norte / Maracaibo" value="${escapeHtml(c ? (c.direccion || "") : "")}" /></div>
-        </form>
-        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="cli-form" class="btn btn--berry">Guardar</button></div>
-      </div>
-    </div>
-  `);
-}
-
-function saveClientModal(e, cid) {
-  e.preventDefault();
-  const cc = document.getElementById("cl-cc")?.value || "58";
-  const obj = {
-    nombre: document.getElementById("cl-nom").value.trim(),
-    telefono: formatDisplayPhone(normalizePhoneWithCode(document.getElementById("cl-tel").value.trim(), cc)),
-    direccion: document.getElementById("cl-dir").value.trim()
-  };
-  if (cid) Object.assign(db.clientes.find((x) => x.id_cliente === cid) || {}, obj);
-  else db.clientes.push({ id_cliente: "CLI-" + Date.now(), fecha_registro: getTodayISO(), ...obj });
-  saveDatabase(true, `Cliente ${obj.nombre}`);
-  closeModal();
-  renderApp();
-}
-
-function deleteClientWithRecycle(cid) {
-  const c = (db.clientes || []).find((x) => x.id_cliente === cid);
-  if (!c) return;
-  Swal.fire({
-    icon: "warning",
-    title: `¿Eliminar a ${c.nombre}?`,
-    text: "Se eliminará del directorio de clientes (quedará copia recuperable en la Papelera).",
-    showCancelButton: true,
-    confirmButtonColor: "#dc2626",
-    cancelButtonText: "Cancelar",
-    confirmButtonText: "Sí, eliminar"
-  }).then((res) => {
-    if (!res.isConfirmed) return;
-    archiveToRecycleBin("cliente", c.id_cliente, c.nombre, c);
-    recordExplicitDelete("clientes", c.id_cliente);
-    db.clientes = db.clientes.filter((x) => x.id_cliente !== cid);
-    saveDatabase(true, `Eliminar cliente ${c.nombre}`);
-    renderApp();
-    showToast(`Cliente "${c.nombre}" eliminado (respaldado en Papelera).`, "warn");
-  });
-}
-
-function renderTeamScreen() {
-  return `
-    <div class="page-header">
-      <div><h1 class="page-title"><i class="fas fa-users-gear"></i> Equipo y Ajustes del Sistema</h1><p class="page-subtitle">Perfiles, categorías y unidades, mensajes WhatsApp, correlativo y nube</p></div>
-      <div class="page-actions">
-        <button type="button" class="btn btn--outline btn--sm" onclick="openConsumablesReservePercentModal()"><i class="fas fa-bottle-droplet" style="color:#0284c7;"></i> % Insumos y Desgaste (${getGlobalConsumablesPct()}%)</button>
-        <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Mensajes WhatsApp</button>
-        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías y Unidades</button>
-        <button type="button" class="btn btn--outline btn--sm" onclick="openCloudSyncModal()"><i class="fas fa-cloud"></i> Sheets / Correlativo</button>
-        <button type="button" class="btn btn--berry" onclick="openUserModal()"><i class="fas fa-user-plus"></i> Nuevo Perfil</button>
-      </div>
-    </div>
-    <div class="orders-grid">
-      ${db.usuarios.map((u) => {
-        const assigned = db.ordenes.filter((o) => o.responsable_id === u.id_usuario && o.estado !== "anulado");
-        const minsTot = assigned.reduce((s, o) => s + getOrderLiveMinutes(o), 0);
-        return `
-          <div class="order-card" style="${u.activo === false ? "opacity:0.6;" : ""}">
-            <div style="display:flex; align-items:center; gap:12px;">
-              <div class="quick-profile-avatar" style="width:46px; height:46px; font-size:16px;">${escapeHtml(getUserInitials(u.nombre))}</div>
-              <div style="flex:1;"><h3>${escapeHtml(u.nombre)}</h3><span class="badge ${u.rol === "admin" ? "badge--berry" : u.rol === "jefe" ? "badge--plum" : "badge--info"}">${escapeHtml(u.rol_label || u.rol)}</span></div>
-            </div>
-            <div style="font-size:12px; color:var(--text-secondary);">${escapeHtml(u.especialidad || "")}</div>
-            <div class="order-metrics-strip">
-              <div class="order-metric-cell"><small>Activas</small><strong>${assigned.filter((o) => o.estado !== "entregado").length}</strong></div>
-              <div class="order-metric-cell"><small>Entregadas</small><strong>${assigned.filter((o) => o.estado === "entregado").length}</strong></div>
-              <div class="order-metric-cell"><small>Tiempo</small><strong>${formatDurationMin(minsTot)}</strong></div>
-            </div>
-            <div class="order-card-actions" style="justify-content:space-between;">
-              <span class="mono" style="font-size:11.5px; color:var(--text-muted);">PIN: ${isAdmin(currentUser) ? escapeHtml(u.pin) : "••••••"}</span>
-              <button type="button" class="btn btn--outline btn--xs" onclick="openUserModal('${u.id_usuario}')"><i class="fas fa-pen"></i> Editar</button>
-            </div>
-          </div>
-        `;
-      }).join("")}
-    </div>
-  `;
-}
-
-function openUserModal(uid = null) {
-  const u = uid ? getUserById(uid) : null;
-  openModalHtml(`
-    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box modal-box--sm">
-        <div class="modal-header"><h3><i class="fas fa-user-shield"></i> ${u ? "Editar Perfil" : "Nuevo Perfil"}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <form id="usr-form" class="modal-body" onsubmit="saveUserModal(event, '${u ? u.id_usuario : ""}')">
-          <div class="form-field"><label>Nombre *</label><input id="u-nom" class="form-input" required value="${escapeHtml(u ? u.nombre : "")}" /></div>
-          <div class="form-grid">
-            <div class="form-field"><label>Rol</label><select id="u-rol" class="form-select"><option value="colaborador" ${(!u || u.rol === "colaborador") ? "selected" : ""}>Colaborador Taller</option><option value="jefe" ${(u && u.rol === "jefe") ? "selected" : ""}>Jefe / Dirección</option>${isAdmin(currentUser) ? `<option value="admin" ${(u && u.rol === "admin") ? "selected" : ""}>Administrador</option>` : ""}</select></div>
-            <div class="form-field"><label>PIN *</label><input id="u-pin" class="form-input mono" required value="${escapeHtml(u ? u.pin : "")}" /></div>
-          </div>
-          <div class="form-field"><label>Cargo Visible</label><input id="u-label" class="form-input" value="${escapeHtml(u ? (u.rol_label || "") : "Colaborador Taller")}" /></div>
-          <div class="form-field"><label>Especialidad</label><input id="u-esp" class="form-input" value="${escapeHtml(u ? (u.especialidad || "") : "")}" /></div>
-          <label style="display:flex; gap:8px; font-size:13px; font-weight:700;"><input type="checkbox" id="u-activo" ${(!u || u.activo !== false) ? "checked" : ""} style="width:16px; height:16px;" /> Perfil activo</label>
-        </form>
-        <div class="modal-footer" style="justify-content:space-between;">
-          <div>${(u && u.id_usuario !== currentUser.id_usuario && isAdmin(currentUser)) ? `<button type="button" class="btn btn--danger btn--sm" onclick="deleteUserProfile('${u.id_usuario}')"><i class="fas fa-trash"></i></button>` : ""}</div>
-          <div style="display:flex; gap:8px;"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="usr-form" class="btn btn--berry">Guardar</button></div>
-        </div>
-      </div>
-    </div>
-  `);
-}
-
-function saveUserModal(e, uid) {
-  e.preventDefault();
-  const rol = document.getElementById("u-rol").value;
-  const obj = { nombre: document.getElementById("u-nom").value.trim(), rol, rol_label: document.getElementById("u-label").value.trim() || rol, pin: document.getElementById("u-pin").value.trim(), especialidad: document.getElementById("u-esp").value.trim(), activo: Boolean(document.getElementById("u-activo").checked) };
-  if (uid) { Object.assign(getUserById(uid) || {}, obj); if (currentUser && currentUser.id_usuario === uid) Object.assign(currentUser, obj); }
-  else db.usuarios.push({ id_usuario: "USR-" + Date.now(), telefono: "", fecha_ingreso: getTodayISO(), ...obj });
-  saveDatabase(true, `Perfil ${obj.nombre}`);
-  closeModal();
-  renderApp();
-}
-
-function deleteUserProfile(uid) {
-  const u = getUserById(uid);
-  if (!u) return;
-  archiveToRecycleBin("usuario", u.id_usuario, u.nombre, u);
-  recordExplicitDelete("usuarios", u.id_usuario);
-  db.usuarios = db.usuarios.filter((x) => x.id_usuario !== uid);
-  saveDatabase(true, `Eliminar perfil ${u.nombre}`);
-  closeModal();
-  renderApp();
-}
-
-function openProfileModal() {
-  openModalHtml(`
-    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box modal-box--sm">
-        <div class="modal-header"><h3><i class="fas fa-user-circle"></i> ${escapeHtml(currentUser.nombre)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <form id="my-pin-form" class="modal-body" onsubmit="saveMyPinChange(event)">
-          <div style="font-size:13px; color:var(--text-secondary);">Rol: <strong>${escapeHtml(currentUser.rol_label || currentUser.rol)}</strong></div>
-          <div class="form-field"><label>Cambiar mi PIN personal</label><input id="my-new-pin" type="password" inputmode="numeric" required class="form-input mono" placeholder="Nuevo PIN (4 a 6 dígitos)" /></div>
-          <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button type="submit" class="btn btn--plum btn--sm"><i class="fas fa-key"></i> Actualizar PIN</button>
-            ${isManager(currentUser) ? `<button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Plantillas WhatsApp</button>` : ""}
-            <button type="button" class="btn btn--outline btn--sm" onclick="closeModal(); forceAppRefresh(true);" title="Limpia caché vieja de este navegador y recarga la versión más reciente desde la nube"><i class="fas fa-broom"></i> Depurar Caché y Recargar</button>
-          </div>
-          <div style="font-size:11px; color:var(--text-muted); padding-top:4px;">Versión instalada: <strong class="mono">${CURRENT_APP_VERSION}</strong> · Rev. Nube: <strong class="mono">R${lastKnownCloudRevision || 0}</strong></div>
-        </form>
-        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cerrar</button></div>
-      </div>
-    </div>
-  `);
-}
-
-function saveMyPinChange(e) {
-  e.preventDefault();
-  const np = document.getElementById("my-new-pin").value.trim();
-  if (np.length < 4) { showToast("Usa mínimo 4 dígitos.", "warn"); return; }
-  const u = getUserById(currentUser.id_usuario);
-  if (u) u.pin = np;
-  currentUser.pin = np;
-  saveDatabase(true, "Cambio PIN");
-  closeModal();
-  showToast("PIN actualizado.", "ok");
-}
-
-/* ============================================================================
-   14. BITÁCORA + PLANTILLAS WHATSAPP EDITABLES + PDF + NUBE / CORRELATIVO
-   ============================================================================ */
-function addBitacoraSystemEntry(order, tipo, mensaje) {
-  db.bitacora.push({ id_mensaje: "BIT-" + Date.now() + Math.random().toString(36).slice(2, 4), orden_id: order.id_orden, codigo_orden: order.codigo_orden, autor_id: currentUser ? currentUser.id_usuario : "SYS", autor_nombre: currentUser ? currentUser.nombre : "Sistema", autor_rol: currentUser ? currentUser.rol : "sys", tipo_evento: tipo, mensaje, foto_adjunta_url: "", fecha_hora: getLocalDateTimeISO() });
-}
-
-function openBitacoraModal(orderId) {
-  const o = getOrderById(orderId);
-  if (!o) return;
-  if (!db.config.bitacora_lecturas) db.config.bitacora_lecturas = {};
-  if (!db.config.bitacora_lecturas[currentUser.id_usuario]) db.config.bitacora_lecturas[currentUser.id_usuario] = {};
-  db.config.bitacora_lecturas[currentUser.id_usuario][orderId] = Date.now();
-  persistDbLocalSafe(db);
-  updateNotificationBell();
-
-  const msgs = (db.bitacora || []).filter((b) => b.orden_id === orderId);
-  openModalHtml(`
-    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box">
-        <div class="modal-header"><h3><i class="fas fa-comments"></i> Bitácora — Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <div class="modal-body" style="max-height:55dvh;">
-          ${!msgs.length ? `<div style="text-align:center; padding:20px; color:var(--text-muted);">Sin notas todavía.</div>` : msgs.map((m) => `
-            <div style="padding:10px 12px; border-radius:11px; background:var(--bg-subtle); border:1px solid var(--border-subtle);">
-              <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text-muted);"><strong>${escapeHtml(m.autor_nombre)}</strong><span class="mono">${escapeHtml(m.fecha_hora)}</span></div>
-              <div style="font-size:13px; margin-top:3px;">${escapeHtml(m.mensaje)}</div>
-            </div>
-          `).join("")}
-        </div>
-        <form class="modal-footer" style="justify-content:stretch;" onsubmit="sendBitacoraMessage(event, '${o.id_orden}')">
-          <input id="bit-msg-input" class="form-input" style="flex:1;" required placeholder="Escribir nota o avance..." />
-          <button type="submit" class="btn btn--berry"><i class="fas fa-paper-plane"></i></button>
-        </form>
-      </div>
-    </div>
-  `);
-}
-
-function sendBitacoraMessage(e, orderId) {
-  e.preventDefault();
-  const o = getOrderById(orderId);
-  const txt = document.getElementById("bit-msg-input")?.value.trim();
-  if (!o || !txt) return;
-  addBitacoraSystemEntry(o, "nota", txt);
-  saveDatabase(true, `Bitácora #${o.codigo_orden}`);
-  openBitacoraModal(orderId);
-}
-
-function renderWaTemplateForOrder(o, tplKey) {
-  const tpls = getWhatsAppTemplates();
-  const raw = tpls[tplKey] || tpls.cotizacion;
-  const itemsList = (o.items && o.items.length)
-    ? o.items.map((it) => `• ${it.por_cantidad && it.cantidad > 1 ? `${it.cantidad}× ` : ""}${it.nombre} (${fmtUsd(it.subtotal)})`).join("\n")
-    : `• ${o.titulo_trabajo}`;
-  return raw
-    .replace(/\{cliente\}/g, o.nombre_cliente || "")
-    .replace(/\{codigo\}/g, o.codigo_orden || "")
-    .replace(/\{trabajo\}/g, o.titulo_trabajo || "")
-    .replace(/\{items\}/g, itemsList)
-    .replace(/\{entrega\}/g, `${formatShortDate(o.fecha_entrega)} (${o.hora_entrega || "Por acordar"})`)
-    .replace(/\{total\}/g, fmtUsd(o.precio_venta))
-    .replace(/\{total_bs\}/g, fmtBs(o.precio_venta))
-    .replace(/\{abonado\}/g, fmtUsd(o.monto_abonado))
-    .replace(/\{saldo\}/g, fmtUsd(o.saldo_pendiente))
-    .replace(/\{saldo_bs\}/g, fmtBs(o.saldo_pendiente))
-    .replace(/\{estado\}/g, getStateMeta(o.estado).label);
-}
-
-function openWhatsAppOrderModal(orderId) {
-  const o = getOrderById(orderId);
-  if (!o) return;
-  const defKey = o.estado === "cotizacion" ? "cotizacion" : o.estado === "listo" ? "listo" : "confirmacion";
-  const initialMsg = renderWaTemplateForOrder(o, defKey);
-  openModalHtml(`
-    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box">
-        <div class="modal-header"><h3><i class="fab fa-whatsapp"></i> Enviar WhatsApp — Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <div class="modal-body">
-          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-            <button type="button" class="pill-tab ${defKey === "cotizacion" ? "active" : ""}" onclick="switchWaOrderPreview('${o.id_orden}', 'cotizacion', this)">Cotización</button>
-            <button type="button" class="pill-tab ${defKey === "confirmacion" ? "active" : ""}" onclick="switchWaOrderPreview('${o.id_orden}', 'confirmacion', this)">Pedido Confirmado</button>
-            <button type="button" class="pill-tab ${defKey === "listo" ? "active" : ""}" onclick="switchWaOrderPreview('${o.id_orden}', 'listo', this)">Listo p/ Retirar</button>
-            <button type="button" class="btn btn--outline btn--xs" style="margin-left:auto;" onclick="openWhatsAppTemplatesModal()"><i class="fas fa-pen"></i> Editar Plantillas</button>
-          </div>
-          <div class="form-field">
-            <label>Teléfono del Cliente (Código país + número)</label>
-            <div class="inline-add-field">
-              <select id="wa-send-cc" class="form-select" style="width:130px; flex:none;">${COUNTRY_CODES.map((c) => `<option value="${c.code}" ${c.code === (db.config.codigoPaisDefault || "58") ? "selected" : ""}>${c.label}</option>`).join("")}</select>
-              <input id="wa-send-phone" class="form-input mono" value="${escapeHtml(o.telefono_cliente || "")}" placeholder="0414-5551234" />
-            </div>
-          </div>
-          <div class="form-field">
-            <label>Mensaje (puedes editarlo antes de enviar)</label>
-            <textarea id="wa-send-text" class="form-textarea" style="min-height:175px;">${escapeHtml(initialMsg)}</textarea>
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn--outline" onclick="copyTextToClipboard(document.getElementById('wa-send-text').value)"><i class="fas fa-copy"></i> Copiar</button>
-          <button type="button" class="btn btn--success" onclick="launchWhatsAppFromModal()"><i class="fab fa-whatsapp"></i> Abrir en WhatsApp</button>
-        </div>
-      </div>
-    </div>
-  `);
-}
-
-function switchWaOrderPreview(orderId, tplKey, btn) {
-  const o = getOrderById(orderId);
-  if (!o) return;
-  const ta = document.getElementById("wa-send-text");
-  if (ta) ta.value = renderWaTemplateForOrder(o, tplKey);
-  if (btn && btn.parentElement) {
-    btn.parentElement.querySelectorAll(".pill-tab").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-  }
-}
-
-function launchWhatsAppFromModal() {
-  const cc = document.getElementById("wa-send-cc")?.value || "58";
-  const phone = normalizePhoneWithCode(document.getElementById("wa-send-phone")?.value || "", cc);
-  const text = document.getElementById("wa-send-text")?.value || "";
-  window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, "_blank");
-}
-
-function openWhatsAppTemplatesModal() {
-  const t = getWhatsAppTemplates();
-  openModalHtml(`
-    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box modal-box--lg">
-        <div class="modal-header"><h3><i class="fab fa-whatsapp"></i> Personalizar Mensajes Predeterminados de WhatsApp</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <form id="wa-tpl-form" class="modal-body" onsubmit="saveWhatsAppTemplatesModal(event)">
-          <div style="font-size:12px; color:var(--text-muted); background:var(--bg-subtle); padding:10px; border-radius:10px;">
-            Variables disponibles: <code>{cliente}</code> <code>{codigo}</code> <code>{trabajo}</code> <code>{items}</code> <code>{entrega}</code> <code>{total}</code> <code>{total_bs}</code> <code>{abonado}</code> <code>{saldo}</code> <code>{saldo_bs}</code>
-          </div>
-          <div class="form-field"><label>Código de País por Defecto</label><select id="wat-cc" class="form-select">${COUNTRY_CODES.map((c) => `<option value="${c.code}" ${c.code === (db.config.codigoPaisDefault || "58") ? "selected" : ""}>${c.label}</option>`).join("")}</select></div>
-          <div class="form-field"><label>1. Plantilla Cotización</label><textarea id="wat-cot" class="form-textarea" style="min-height:110px;">${escapeHtml(t.cotizacion)}</textarea></div>
-          <div class="form-field"><label>2. Plantilla Confirmación de Pedido</label><textarea id="wat-conf" class="form-textarea" style="min-height:110px;">${escapeHtml(t.confirmacion)}</textarea></div>
-          <div class="form-field"><label>3. Plantilla Pedido Listo / Retiro</label><textarea id="wat-listo" class="form-textarea" style="min-height:100px;">${escapeHtml(t.listo)}</textarea></div>
-        </form>
-        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="wa-tpl-form" class="btn btn--berry"><i class="fas fa-save"></i> Guardar Plantillas</button></div>
-      </div>
-    </div>
-  `);
-}
-
-function saveWhatsAppTemplatesModal(e) {
-  e.preventDefault();
-  db.config.codigoPaisDefault = document.getElementById("wat-cc").value;
-  db.config.wa_templates = {
-    cotizacion: document.getElementById("wat-cot").value,
-    confirmacion: document.getElementById("wat-conf").value,
-    listo: document.getElementById("wat-listo").value
-  };
-  saveDatabase(true, "Plantillas WhatsApp");
-  closeModal();
-  showToast("Plantillas de WhatsApp guardadas.", "ok");
-}
-
-function printOrderBudgetPdf(orderId) {
-  const o = getOrderById(orderId);
-  if (!o) return;
-  const logoAbs = new URL("./logo_bauhaus.jpg", window.location.href).href;
-  const html = `<!doctype html><html lang="es"><head><meta charset="UTF-8" /><title>Bauhaus Craft — Orden #${escapeHtml(o.codigo_orden)}</title><style>body{font-family:'Segoe UI',Arial,sans-serif;color:#26172b;padding:28px;max-width:780px;margin:0 auto}.head{display:flex;align-items:center;justify-content:space-between;border-bottom:3px solid #542b5e;padding-bottom:14px;margin-bottom:18px}.brand{display:flex;align-items:center;gap:14px}.brand img{width:68px;height:68px;border-radius:14px;object-fit:cover;border:2px solid #a66aa8}.code{background:#f7f1fa;border:1.5px solid #a66aa8;color:#542b5e;padding:8px 14px;border-radius:10px;font-weight:800}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;background:#f9f6fb;padding:12px;border-radius:10px;margin-bottom:16px;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th{background:#542b5e;color:#fff;padding:8px 10px;text-align:left}td{padding:8px 10px;border-bottom:1px solid #e3d2ea}.tot{margin-top:16px;text-align:right;font-size:14px}.big{font-size:18px;font-weight:800;color:#92365e}</style></head><body><div class="head"><div class="brand"><img src="${logoAbs}" /><div><h1 style="margin:0;color:#542b5e;font-size:21px;">BAUHAUS CRAFT</h1><div style="font-size:12px;color:#7c6883;">Papelería Creativa · Madera · Vinil · Cartulinas · Encuadernados · Displays</div></div></div><div class="code">ORDEN #${escapeHtml(o.codigo_orden)}</div></div><div class="grid"><div><strong>Cliente:</strong> ${escapeHtml(o.nombre_cliente)}</div><div><strong>Teléfono:</strong> ${escapeHtml(o.telefono_cliente || "—")}</div><div><strong>Tomado:</strong> ${formatShortDate(o.fecha_toma_pedido)}</div><div><strong>Entrega:</strong> ${formatShortDate(o.fecha_entrega)} (${escapeHtml(o.hora_entrega || "")})</div></div><table><thead><tr><th>Trabajo</th><th>Cant.</th><th style="text-align:right;">Subtotal USD</th></tr></thead><tbody>${(o.items || []).map((it) => `<tr><td><strong>${escapeHtml(it.nombre)}</strong></td><td>${it.por_cantidad ? it.cantidad : 1}</td><td style="text-align:right;">${fmtUsd(it.subtotal)}</td></tr>`).join("")}</tbody></table>${o.descripcion ? `<p style="font-size:12.5px;margin-top:10px;"><strong>Detalles:</strong> ${escapeHtml(o.descripcion)}</p>` : ""}<div class="tot"><div>Total: <strong>${fmtUsd(o.precio_venta)}</strong> (${fmtBs(o.precio_venta)})</div><div>Abonado: <strong>${fmtUsd(o.monto_abonado)}</strong></div><div class="big">Saldo Pendiente: ${fmtUsd(o.saldo_pendiente)} (${fmtBs(o.saldo_pendiente)})</div></div></body></html>`;
-  const w = window.open("", "_blank");
-  if (!w) return;
-  w.document.write(html);
-  w.document.close();
-  setTimeout(() => w.print(), 350);
-  if (GAS_API_URL) callGasApi({ action: "save_order_pdf", html, fileName: `${o.nombre_cliente}_Orden_${o.codigo_orden}`, orderDate: o.fecha_toma_pedido }).catch(() => {});
-}
-
-function openCloudSyncModal() {
-  const recycleCount = (db.papelera_respaldo || []).length;
-  const storageRep = getLocalStorageUsageReport();
-  const syncStatusHtml = !GAS_API_URL
-    ? `<span class="badge badge--muted">Modo Local (sin Google Sheets)</span>`
-    : lastCloudSyncError
-      ? `<span class="badge badge--danger"><i class="fas fa-triangle-exclamation"></i> Error: ${escapeHtml(lastCloudSyncError.slice(0, 80))}</span>`
-      : hasUnsyncedLocalChanges
-        ? `<span class="badge badge--warn"><i class="fas fa-clock"></i> Cambios pendientes por subir (${dirtyTabsSet.size} pestaña/s)</span>`
-        : `<span class="badge badge--ok"><i class="fas fa-check-circle"></i> Sincronizado · Rev. R${lastKnownCloudRevision || 0} · ${escapeHtml(lastCloudSyncTime)}</span>`;
-
-  openModalHtml(`
-    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box modal-box--lg">
-        <div class="modal-header"><h3><i class="fas fa-cloud"></i> Google Sheets, Caché Remota, Correlativo y Respaldos</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <div class="modal-body">
-          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            ${syncStatusHtml}
-            <span class="mono" style="font-size:11.5px; color:var(--text-muted);">Versión ${CURRENT_APP_VERSION}</span>
-          </div>
-
-          ${(localStorageQuotaDegraded || storageRep.totalKb > 3500) ? `
-            <div class="alert-banner alert-banner--info" style="margin-bottom:0;">
-              <div style="font-size:12px; line-height:1.45;">
-                <strong><i class="fas fa-hard-drive" style="color:#0284c7;"></i> Protección IndexedDB Activa (Google Sheets tiene espacio libre):</strong><br/>
-                El límite de 5 MB de <code>localStorage</code> del navegador está casi lleno (Bauhaus: <strong>${storageRep.bauhausKb} KB</strong>${storageRep.otherKb > 0 ? ` · Otras apps en este mismo dominio: <strong>${storageRep.otherKb} KB</strong>` : ""}). Bauhaus Craft usa respaldo automático en <strong>IndexedDB</strong> y sigue sincronizando con Google Sheets sin interrupciones.
-              </div>
-              <button type="button" class="btn btn--outline btn--xs" onclick="clearBauhausLocalCacheOnly()">Liberar Caché Local</button>
-            </div>
-          ` : `
-            <div style="font-size:11.5px; color:var(--text-muted); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
-              <span><i class="fas fa-database"></i> Caché navegador: Bauhaus <strong>${storageRep.bauhausKb} KB</strong>${storageRep.otherKb > 0 ? ` · Otras apps del dominio: <strong>${storageRep.otherKb} KB</strong>` : ""} · Respaldo IndexedDB activo</span>
-            </div>
-          `}
-
-          <div class="mat-bom-box">
-            <strong style="color:var(--text-brand);"><i class="fas fa-link"></i> URL Google Apps Script (Code.gs)</strong>
-            <input id="gas-url-input" class="form-input mono" style="font-size:12px;" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(GAS_API_URL)}" />
-            <div style="display:flex; gap:8px; flex-wrap:wrap;">
-              <button type="button" class="btn btn--berry btn--sm" onclick="saveAndTestGasUrl()"><i class="fas fa-plug"></i> Guardar y Conectar</button>
-              ${GAS_API_URL ? `
-                <button type="button" class="btn btn--plum btn--sm" onclick="manualPushAllFromModal()"><i class="fas fa-cloud-arrow-up"></i> Subir Todo</button>
-                <button type="button" class="btn btn--outline btn--sm" onclick="pullFromCloud(false, { forceRead: true })"><i class="fas fa-cloud-arrow-down"></i> Descargar de Nube</button>
-              ` : ""}
-              <button type="button" class="btn btn--outline btn--sm" onclick="closeModal(); forceAppRefresh(true);"><i class="fas fa-broom"></i> Depurar Caché (Este Equipo)</button>
-            </div>
-          </div>
-
-          ${isManager(currentUser) ? `
-            <div class="mat-bom-box" style="border-color:rgba(146,54,94,0.38); background:var(--bc-lilac-bg);">
-              <strong style="color:var(--text-brand);"><i class="fas fa-satellite-dish"></i> Despliegue Remoto y Control de Sesiones Activas</strong>
-              <div style="font-size:12px; color:var(--text-secondary); line-height:1.45;">
-                Cuando subas una actualización, puedes ordenar a todos los teléfonos y PCs abiertos que <strong>depuren su caché y recarguen</strong> la versión <strong>${CURRENT_APP_VERSION}</strong>, o cerrarles la sesión remotamente (sin cerrar la tuya) para que entren con todo limpio.
-              </div>
-              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
-                <button type="button" class="btn btn--plum btn--sm" onclick="closeModal(); triggerRemoteUpdateForAll();"><i class="fas fa-arrows-rotate"></i> Forzar Actualización y Depurar Caché en Todos</button>
-                <button type="button" class="btn btn--danger btn--sm" onclick="closeModal(); forceLogoutAllOtherUsers();"><i class="fas fa-user-slash"></i> Cerrar Sesión a Todos (Menos a Mí)</button>
-              </div>
-            </div>
-          ` : ""}
-
-          <div class="mat-bom-box">
-            <strong style="color:var(--text-brand);"><i class="fas fa-hashtag"></i> Siguiente Número Correlativo de Orden</strong>
-            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-              <input id="cfg-correlativo-next" type="number" min="1" step="1" class="form-input mono" style="width:130px;" value="${Number(db.config.correlativoOrden || 1)}" />
-              <button type="button" class="btn btn--plum btn--sm" onclick="saveCorrelativoSetting()">Actualizar (Próxima: #${formatOrderCode(db.config.correlativoOrden || 1)})</button>
-            </div>
-          </div>
-
-          <div class="form-grid">
-            <div class="card" style="padding:12px;">
-              <strong style="font-size:13px;"><i class="fas fa-shield-halved"></i> Respaldos y JSON</strong>
-              <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
-                ${GAS_API_URL ? `<button type="button" class="btn btn--plum btn--xs" onclick="openCloudBackupsModal()"><i class="fas fa-clock-rotate-left"></i> Respaldos Nube</button>` : ""}
-                <button type="button" class="btn btn--outline btn--xs" onclick="exportLocalJsonBackup()">Exportar JSON</button>
-                <label class="btn btn--outline btn--xs" style="cursor:pointer;">Importar JSON<input type="file" accept=".json" style="display:none;" onchange="importLocalJsonBackup(this)" /></label>
-              </div>
-            </div>
-            <div class="card" style="padding:12px;">
-              <strong style="font-size:13px;"><i class="fas fa-trash-arrow-up"></i> Papelera (${recycleCount})</strong>
-              <div style="margin-top:8px;"><button type="button" class="btn btn--warning btn--xs" onclick="openRecycleBinModal()">Abrir Papelera</button></div>
-            </div>
-          </div>
-
-          ${isManager(currentUser) ? `
-            <div class="mat-bom-box" style="border-color:rgba(220,38,38,0.35);">
-              <strong style="color:#dc2626;"><i class="fas fa-broom"></i> Opciones de Reset Limpio (Arrancar desde Cero)</strong>
-              <div style="font-size:12px; color:var(--text-secondary); line-height:1.45;">
-                Los cambios se guardan de forma permanente en este dispositivo y en Google Sheets para todo el equipo.
-              </div>
-              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
-                <button type="button" class="btn btn--warning btn--sm" onclick="confirmResetDemoData()"><i class="fas fa-rotate-left"></i> Reiniciar Operaciones (#001 · Conserva Inventario)</button>
-                <button type="button" class="btn btn--danger btn--sm" onclick="confirmFullFactoryReset()"><i class="fas fa-trash-can"></i> Reset Total en Cero (Borra también Inventario y Catálogo)</button>
-              </div>
-            </div>
-          ` : ""}
-        </div>
-        <div class="modal-footer"><button type="button" class="btn btn--plum" onclick="closeModal()">Cerrar</button></div>
-      </div>
-    </div>
-  `);
-}
-
-async function manualPushAllFromModal() {
-  showToast("Subiendo respaldo completo a Google Sheets...", "ok");
-  const ok = await flushCloudPush(true, "Subida completa manual");
-  if (ok) {
-    showToast("✅ Todos los datos se guardaron en Google Sheets.", "ok");
-    openCloudSyncModal();
-  } else {
-    showToast("No se pudo subir a Sheets: " + (lastCloudSyncError || "Error de conexión"), "error");
-  }
-}
-
-async function openCloudBackupsModal() {
-  if (!GAS_API_URL) { showToast("Conecta Google Sheets primero.", "warn"); return; }
-  openModalHtml(`
-    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box modal-box--lg">
-        <div class="modal-header"><h3><i class="fas fa-clock-rotate-left"></i> Respaldos Automáticos en la Nube</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <div class="modal-body" id="cloud-backups-body">
-          <div style="text-align:center; padding:26px; color:var(--text-muted);"><i class="fas fa-spinner fa-spin"></i> Consultando respaldos en Google Sheets / Drive...</div>
-        </div>
-        <div class="modal-footer" style="justify-content:space-between;">
-          <button type="button" class="btn btn--berry btn--sm" onclick="createCloudBackupNow()"><i class="fas fa-plus"></i> Crear Respaldo Ahora</button>
-          <button type="button" class="btn btn--outline" onclick="openCloudSyncModal()">Volver</button>
-        </div>
-      </div>
-    </div>
-  `);
-  try {
-    const res = await callGasApi({ action: "list_backups" }, 22000);
-    const list = (res && res.success && res.data && Array.isArray(res.data.backups)) ? res.data.backups : [];
-    const box = document.getElementById("cloud-backups-body");
-    if (!box) return;
-    if (!list.length) {
-      box.innerHTML = `<p style="text-align:center; padding:24px; color:var(--text-muted);">No hay respaldos en la nube todavía. Pulsa "Crear Respaldo Ahora".</p>`;
-      return;
-    }
-    box.innerHTML = `
-      <div style="font-size:12px; color:var(--text-muted); margin-bottom:6px;">Se guardan automáticamente copias en Google Drive y en la hoja <code>Respaldos_Nube</code>.</div>
-      <div style="display:flex; flex-direction:column; gap:8px; max-height:52dvh; overflow:auto;">
-        ${list.slice(0, 30).map((b) => `
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 12px; border-radius:11px; background:var(--bg-subtle); border:1px solid var(--border-subtle);">
-            <div style="min-width:0;">
-              <div style="font-weight:800; font-size:12.5px;"><span class="badge badge--plum">R${Number(b.revision) || 0}</span> ${escapeHtml(b.motivo || b.id_respaldo)}</div>
-              <div class="mono" style="font-size:11px; color:var(--text-muted); margin-top:2px;">${escapeHtml(cleanDateISO(b.fecha_hora, true))} · ${escapeHtml(b.autor || "Sistema")} · ${escapeHtml(b.resumen || "")}</div>
-            </div>
-            ${b.recuperable ? `<button type="button" class="btn btn--outline btn--xs" onclick="restoreCloudBackupFromUi('${escapeHtml(b.id_respaldo)}')">Restaurar</button>` : ""}
-          </div>
-        `).join("")}
-      </div>
-    `;
-  } catch (err) {
-    const box = document.getElementById("cloud-backups-body");
-    if (box) box.innerHTML = `<p style="color:#dc2626; padding:16px;">Error consultando respaldos: ${escapeHtml(err.message || String(err))}</p>`;
-  }
-}
-
-async function createCloudBackupNow() {
-  if (!GAS_API_URL) return;
-  showToast("Creando respaldo en Google Drive...", "ok");
-  try {
-    if (hasUnsyncedLocalChanges) await flushCloudPush(false, "Previo a respaldo manual");
-    const res = await callGasApi({ action: "create_backup", reason: "Respaldo manual", actor: currentUser ? currentUser.nombre : "Admin" }, 28000);
-    if (res && res.success) {
-      showToast("✅ Respaldo creado en Google Drive.", "ok");
-      openCloudBackupsModal();
-    } else throw new Error((res && res.error) || "Error creando respaldo");
-  } catch (err) {
-    showToast("Error: " + (err.message || err), "error");
-  }
-}
-
-async function restoreCloudBackupFromUi(backupId) {
-  const conf = await Swal.fire({
-    icon: "warning",
-    title: "¿Restaurar este respaldo?",
-    text: `Se restaurará el estado guardado en ${backupId} (antes se crea automáticamente un respaldo de seguridad del estado actual).`,
-    showCancelButton: true,
-    confirmButtonColor: "#542b5e",
-    cancelButtonText: "Cancelar",
-    confirmButtonText: "Sí, restaurar"
-  });
-  if (!conf.isConfirmed) return;
-  showToast("Restaurando respaldo en Google Sheets...", "ok");
-  try {
-    const res = await callGasApi({ action: "restore_backup", backupId, actor: currentUser ? currentUser.nombre : "Admin" }, 30000);
-    if (res && res.success && res.data && res.data.serverState) {
-      hydrateDbFromSheets(res.data.serverState);
-      lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
-      safeStorageSet(CLOUD_REV_KEY, String(lastKnownCloudRevision));
-      const ser = serializeDbForSheets(db);
-      Object.keys(ser).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(ser[k])); });
-      baseRecordDigests = snapshotBaseDigestsFromDb(db);
-      dirtyTabsSet.clear();
-      explicitDeletedIds = {};
-      hasUnsyncedLocalChanges = false;
-      safeStorageRemove(DIRTY_FLAG_KEY);
-      saveSyncMeta();
-      closeModal();
-      renderApp();
-      showToast("✅ Respaldo restaurado con éxito.", "ok");
-    } else throw new Error((res && res.error) || "No se pudo restaurar");
-  } catch (err) {
-    Swal.fire({ icon: "error", title: "Error al restaurar", text: err.message || String(err), confirmButtonColor: "#542b5e" });
-  }
-}
-
-function saveCorrelativoSetting() {
-  const n = Math.max(1, parseInt(document.getElementById("cfg-correlativo-next")?.value, 10) || 1);
-  db.config.correlativoOrden = n;
-  saveDatabase(true, `Correlativo -> ${formatOrderCode(n)}`);
-  openCloudSyncModal();
-  showToast(`Próxima orden será #${formatOrderCode(n)}.`, "ok");
-}
-
-async function saveAndTestGasUrl() {
-  const raw = (document.getElementById("gas-url-input")?.value || "").trim();
-  if (!raw) { GAS_API_URL = ""; safeStorageRemove(GAS_URL_KEY); updateCloudSyncBadge("local", "Modo Borrador"); openCloudSyncModal(); return; }
-  if (!raw.includes("script.google.com/macros/s/") || !raw.endsWith("/exec")) {
-    Swal.fire({ icon: "warning", title: "URL incompleta", text: "La URL debe ser la de Aplicación Web de Google Apps Script terminada en /exec.", confirmButtonColor: "#542b5e" });
-    return;
-  }
-  GAS_API_URL = raw; safeStorageSet(GAS_URL_KEY, raw);
-  updateCloudSyncBadge("syncing", "Conectando...");
-  try {
-    const res = await callGasApi({ action: "ping" }, 15000);
-    if (res && res.success) {
-      updateCloudSyncBadge("online", "Sheets Conectado");
-      showToast("✅ ¡Conectado a Google Sheets y Drive!", "ok");
-      await pullFromCloud(false);
-      openCloudSyncModal();
-    } else {
-      throw new Error((res && res.error) || "Respuesta inválida del script");
-    }
-  } catch (err) {
-    updateCloudSyncBadge("error", "Error Nube");
-    Swal.fire({
-      icon: "error",
-      title: "No se pudo conectar a Google Sheets",
-      html: `<p style="font-size:13px; text-align:left; line-height:1.5;">${escapeHtml(err.message || String(err))}</p>`,
-      confirmButtonColor: "#542b5e"
-    });
-  }
-}
-
-function openRecycleBinModal() {
-  const list = db.papelera_respaldo || [];
-  openModalHtml(`
-    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box">
-        <div class="modal-header"><h3><i class="fas fa-trash-arrow-up"></i> Papelera de Recuperación</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <div class="modal-body">
-          ${!list.length ? `<p style="text-align:center; padding:24px; color:var(--text-muted);">Papelera vacía.</p>` : list.map((item) => `
-            <div style="display:flex; justify-content:space-between; align-items:center; padding:9px 12px; border-radius:10px; background:var(--bg-subtle);">
-              <div><span class="badge badge--plum">${escapeHtml(item.tipo_entidad)}</span> <strong>${escapeHtml(item.etiqueta)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(item.eliminado_por)} · ${escapeHtml(item.fecha_eliminacion)}</div></div>
-              <button type="button" class="btn btn--success btn--xs" onclick="restoreFromRecycleBin('${item.id_eliminado}')">Restaurar</button>
-            </div>
-          `).join("")}
-        </div>
-        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="openCloudSyncModal()">Volver</button></div>
-      </div>
-    </div>
-  `);
-}
-
-function restoreFromRecycleBin(delId) {
-  const idx = (db.papelera_respaldo || []).findIndex((x) => x.id_eliminado === delId);
-  if (idx === -1) return;
-  const entry = db.papelera_respaldo[idx];
-  const d = entry.datos || {};
-  if (entry.tipo_entidad === "material") db.materiales.unshift(d);
-  else if (entry.tipo_entidad === "trabajo_catalogo") db.plantillas_productos.unshift(d);
-  else if (entry.tipo_entidad === "finanza") {
-    db.finanzas.unshift(d);
-    if (d.orden_id) {
-      reconcileOrderBalanceFromLedger(d.orden_id);
-      reconcileManualCxcFromLedger(d.orden_id);
-      reconcileCxpFromLedger(d.orden_id);
-    }
-  } else if (entry.tipo_entidad === "transferencia" && Array.isArray(d.legs)) {
-    d.legs.forEach((leg) => db.finanzas.unshift(leg));
-  } else if (entry.tipo_entidad === "cxp") {
-    const cxpObj = d.cxp || d;
-    db.cuentas_por_pagar.unshift(cxpObj);
-    if (Array.isArray(d.linkedMovs)) d.linkedMovs.forEach((lm) => db.finanzas.unshift(lm));
-  } else if (entry.tipo_entidad === "cuenta_por_cobrar_manual") {
-    const cxcObj = d.cxc || d;
-    getManualReceivables().unshift(cxcObj);
-    if (Array.isArray(d.linkedMovs)) d.linkedMovs.forEach((lm) => db.finanzas.unshift(lm));
-  } else if (entry.tipo_entidad === "cuenta_bancaria") {
-    if (!db.config.bancos_cuentas.some((a) => a.id === d.id)) db.config.bancos_cuentas.push(d);
-  } else if (entry.tipo_entidad === "usuario") db.usuarios.push(d);
-  else if (entry.tipo_entidad === "cliente") db.clientes.push(d);
-  else if (entry.tipo_entidad === "orden") { normalizeOrder(d); db.ordenes.unshift(d); }
-  db.papelera_respaldo.splice(idx, 1);
-  saveDatabase(true, `Restaurar ${entry.etiqueta}`, { immediate: true });
-  openRecycleBinModal();
-  renderApp();
-}
-
-function confirmResetDemoData() {
-  Swal.fire({
-    icon: "question",
-    title: "¿Reiniciar operaciones en #001?",
-    html: "Se limpiarán <strong>órdenes, clientes, finanzas, cuentas por pagar, compras, bitácora y Kardex</strong>, y las cajas volverán a <strong>$0.00</strong>.<br/><br/>Se <strong>conservan</strong> los perfiles, tu inventario de materiales y el catálogo de trabajos.",
-    showCancelButton: true,
-    confirmButtonColor: "#92365e",
-    cancelButtonText: "Cancelar",
-    confirmButtonText: "Sí, reiniciar operaciones"
-  }).then(async (res) => {
-    if (!res.isConfirmed) return;
-    db.ordenes = []; db.clientes = []; db.finanzas = []; db.cuentas_por_pagar = [];
-    db.bitacora = []; db.movimientos_materiales = []; db.lista_compras = [];
-    db.config.cuentas_por_cobrar_manuales = [];
-    db.config.ordenes_pct_consumibles = {};
-    db.config.ordenes_cotizacion_meta = {};
-    db.config.correlativoOrden = 1;
-    db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
-    showToast("Guardando reinicio en la nube...", "ok");
-    const ok = await saveDatabase(true, "Reinicio de operaciones (#001)", { immediate: true, forceFullReset: true });
-    closeModal();
-    renderApp();
-    if (ok) showToast("✅ ¡Listo! Operaciones en cero desde Orden #001 (sincronizado en Google Sheets).", "ok");
-    else showToast("Guardado local listo; se terminará de subir a Sheets al recuperar conexión.", "warn");
-  });
-}
-
-function confirmFullFactoryReset() {
-  Swal.fire({
-    icon: "warning",
-    title: "⚠️ Reset Total Limpio (Todo en Cero)",
-    html: "Esta acción dejará la app <strong>100% vacía</strong> (local y en Google Sheets):<br/><br/>• Borra <strong>inventario de materiales</strong> y <strong>catálogo de trabajos</strong><br/>• Borra <strong>órdenes, clientes, finanzas, CxP, compras y Kardex</strong><br/>• Reinicia correlativo en <strong>#001</strong> y saldos en <strong>$0.00</strong><br/>• <strong>Conserva</strong> perfiles del equipo, categorías y plantillas WhatsApp<br/><br/><small>Se crea automáticamente un respaldo en Google Drive antes de limpiar.</small>",
-    input: "text",
-    inputPlaceholder: "Escribe CERO para confirmar",
-    showCancelButton: true,
-    confirmButtonColor: "#dc2626",
-    cancelButtonText: "Cancelar",
-    confirmButtonText: "Sí, vaciar todo",
-    preConfirm: (val) => {
-      if (String(val || "").trim().toUpperCase() !== "CERO") {
-        Swal.showValidationMessage("Escribe la palabra CERO para confirmar el borrado total.");
-        return false;
-      }
-      return true;
-    }
-  }).then(async (res) => {
-    if (!res.isConfirmed) return;
-    db.ordenes = [];
-    db.clientes = [];
-    db.materiales = [];
-    db.plantillas_productos = [];
-    db.finanzas = [];
-    db.cuentas_por_pagar = [];
-    db.bitacora = [];
-    db.movimientos_materiales = [];
-    db.lista_compras = [];
-    db.config.cuentas_por_cobrar_manuales = [];
-    db.config.ordenes_pct_consumibles = {};
-    db.config.ordenes_cotizacion_meta = {};
-    db.config.correlativoOrden = 1;
-    db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
-    showToast("Aplicando Reset Total en Google Sheets...", "ok");
-    const ok = await saveDatabase(true, "Reset Total Limpio (Todo en cero)", { immediate: true, forceFullReset: true });
-    closeModal();
-    renderApp();
-    if (ok) {
-      Swal.fire({
-        icon: "success",
-        title: "App 100% limpia y guardada en la nube",
-        text: "Ya pueden comenzar a cargar desde cero inventario, catálogo, clientes y órdenes desde la #001 sin perder cambios.",
-        confirmButtonColor: "#542b5e"
-      });
-    } else {
-      showToast("Reset guardado localmente; se sincronizará con Sheets apenas haya conexión.", "warn");
-    }
-  });
-}
-
-function exportLocalJsonBackup() {
-  const blob = new Blob([JSON.stringify(db, null, 2)], { type: "application/json" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `BauhausCraft_Backup_${getTodayISO()}.json`;
-  a.click();
-}
-
-function importLocalJsonBackup(input) {
-  const f = input.files && input.files[0];
-  if (!f) return;
-  const r = new FileReader();
-  r.onload = (ev) => {
-    try {
-      const parsed = JSON.parse(ev.target.result);
-      if (!parsed || !Array.isArray(parsed.usuarios)) throw new Error();
-      db = parsed; saveDatabase(true, "Importar JSON", { immediate: true, forceFullReset: true }); closeModal(); renderApp(); showToast("Respaldo restaurado y sincronizado.", "ok");
-    } catch { showToast("Archivo JSON inválido.", "error"); }
-  };
-  r.readAsText(f);
-}
-
-function copyTextToClipboard(txt) {
-  navigator.clipboard.writeText(txt).then(() => showToast("Copiado al portapapeles.", "ok")).catch(() => {});
-}
-
-/* ============================================================================
-   15. ARRANQUE PWA
-   ============================================================================ */
-window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); deferredInstallPrompt = e; });
-
-async function triggerPwaInstall() {
-  if (deferredInstallPrompt) { deferredInstallPrompt.prompt(); await deferredInstallPrompt.userChoice; deferredInstallPrompt = null; }
-  else Swal.fire({ icon: "info", title: "Instalar Bauhaus Craft", html: "En Chrome/Edge pulsa <strong>Instalar aplicación</strong> en la barra de direcciones. En iPhone pulsa <em>Compartir → Agregar a pantalla de inicio</em>.", confirmButtonColor: "#542b5e" });
-}
-
-window.addEventListener("beforeunload", (e) => {
-  if (GAS_API_URL && (hasUnsyncedLocalChanges || cloudPushInFlight || cloudPushDebounceTimer)) {
-    if (cloudPushDebounceTimer) {
-      clearTimeout(cloudPushDebounceTimer);
-      cloudPushDebounceTimer = null;
-      flushCloudPush(false, "Guardado al salir");
-    }
-    e.preventDefault();
-    e.returnValue = "Hay cambios guardándose en Google Sheets. Espera un segundo antes de cerrar.";
-    return e.returnValue;
-  }
-});
-
-document.addEventListener("visibilitychange", () => {
-  if (!GAS_API_URL) return;
-  if (document.hidden) {
-    if (hasUnsyncedLocalChanges || cloudPushDebounceTimer) {
-      clearTimeout(cloudPushDebounceTimer);
-      cloudPushDebounceTimer = null;
-      flushCloudPush(false, "Guardado en segundo plano");
-    }
-  } else if (currentUser) {
-    if (hasUnsyncedLocalChanges && !cloudPushInFlight) {
-      flushCloudPush(false, "Retomar subida");
-    } else {
-      pullFromCloud(true);
-    }
-  }
-});
-
-window.addEventListener("online", () => {
-  if (!GAS_API_URL) return;
-  if (hasUnsyncedLocalChanges && !cloudPushInFlight) {
-    showToast("Conexión restablecida. Subiendo cambios pendientes a Sheets...", "ok");
-    flushCloudPush(false, "Reconexión online");
-  } else if (currentUser) {
-    pullFromCloud(true);
-  }
-});
-
-document.addEventListener("DOMContentLoaded", async () => {
-  checkAppVersionAndCache();
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").then((reg) => {
-      try { reg.update(); } catch (e) {}
-    }).catch(() => {});
-  }
-  applyTheme();
-  applyAppLayout(appLayout);
-  loadDatabase();
-
-  // Si localStorage estaba lleno (por otra app compartiendo dominio), recuperar copia completa desde IndexedDB
-  const hadLocalDb = Boolean(localStorage.getItem(STORAGE_KEY));
-  if (!hadLocalDb) {
-    const idbDb = await idbGet(STORAGE_KEY);
-    if (idbDb && typeof idbDb === "object" && Array.isArray(idbDb.usuarios)) {
-      const init = getInitialDatabase();
-      db = {
-        ...init,
-        ...idbDb,
-        config: { ...init.config, ...(idbDb.config || {}) }
-      };
-      (db.ordenes || []).forEach((o) => normalizeOrder(o));
-    }
-    const idbRev = await idbGet(CLOUD_REV_KEY);
-    if (idbRev && !lastKnownCloudRevision) lastKnownCloudRevision = Number(idbRev) || 0;
-    const idbDirty = await idbGet(DIRTY_FLAG_KEY);
-    if (idbDirty && !hasUnsyncedLocalChanges) hasUnsyncedLocalChanges = true;
-    const idbMetaRaw = await idbGet(SYNC_META_KEY);
-    if (idbMetaRaw && !hasSyncedFromCloudOnce) {
-      const meta = safeJsonParse(idbMetaRaw, null);
-      if (meta && typeof meta === "object") {
-        lastSyncedTabHashes = meta.tabHashes || {};
-        dirtyTabsSet = new Set(Array.isArray(meta.dirtyTabs) ? meta.dirtyTabs : []);
-        explicitDeletedIds = meta.deletedIds || {};
-        baseRecordDigests = meta.baseDigests || {};
-        hasSyncedFromCloudOnce = Boolean(meta.hasSyncedOnce);
-        forceFullCloudResetPending = Boolean(meta.forceFullReset);
-      }
-    }
-  }
-
-  let savedSess = safeJsonParse(localStorage.getItem(SESSION_KEY), null);
-  if (!savedSess) {
-    const idbSess = await idbGet(SESSION_KEY);
-    savedSess = safeJsonParse(idbSess, null);
-  }
-  if (savedSess && savedSess.id_usuario) {
-    const found = (db.usuarios || []).find((u) => u.id_usuario === savedSess.id_usuario && u.activo !== false);
-    if (found) { enterWorkspace(found, true, false); return; }
-  }
-  renderLoginScreen();
-  // En la pantalla de login, actualizar silenciosamente usuarios y config desde la nube
-  // (así nuevos perfiles como Jesús o cambios de PIN aparecen al instante en cualquier equipo).
-  if (GAS_API_URL && !hasUnsyncedLocalChanges) {
-    pullFromCloud(true, { forceRead: !hasSyncedFromCloudOnce, bypassModalGuard: true });
-  }
-});
+... [truncated for diff preview]
