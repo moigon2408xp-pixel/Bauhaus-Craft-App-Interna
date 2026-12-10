@@ -24,7 +24,7 @@ const LAYOUT_KEY = "BAUHAUS_CRAFT_LAYOUT_V1";
 
 const DEFAULT_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
 let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
-const CURRENT_APP_VERSION = "2026.12.10.v4.3";
+const CURRENT_APP_VERSION = "2026.12.10.v4.4";
 const IDB_DB_NAME = "BauhausCraftStorage_V1";
 const IDB_STORE_NAME = "kv";
 
@@ -712,6 +712,7 @@ function getInitialDatabase() {
       correlativoOrden: 1,
       porcentaje_consumibles: 5,
       ordenes_pct_consumibles: {},
+      ordenes_cotizacion_meta: {},
       drivePhotosUrl: "",
       bitacora_lecturas: {},
       forzar_actualizacion_version: "",
@@ -1067,6 +1068,46 @@ function setOrderConsumablesPctMap(orderId, pct) {
   db.config.ordenes_pct_consumibles[orderId] = Math.max(0, Math.min(100, round2(Number(pct) || 0)));
 }
 
+function isOrderStockDeductibleState(estado) {
+  return ["produccion", "revision", "listo", "entregado"].includes(String(estado || ""));
+}
+
+function getOrderQuoteMeta(o) {
+  const fallbackPct = getOrderConsumablesPct(o);
+  const map = db && db.config && db.config.ordenes_cotizacion_meta;
+  const saved = (o && o.id_orden && map && map[o.id_orden]) || null;
+  const consModo = (o && o.consumibles_modo) || (saved && saved.cons_modo) || "pct";
+  const consMonto = (o && o.consumibles_monto_fijo !== undefined && o.consumibles_monto_fijo !== "")
+    ? round2(Number(o.consumibles_monto_fijo) || 0)
+    : (saved && saved.cons_monto !== undefined ? round2(Number(saved.cons_monto) || 0) : 0);
+  const ganModo = (o && o.ganancia_modo) || (saved && saved.gan_modo) || "";
+  const ganValor = (o && o.ganancia_valor !== undefined && o.ganancia_valor !== "")
+    ? round2(Number(o.ganancia_valor) || 0)
+    : (saved && saved.gan_valor !== undefined ? round2(Number(saved.gan_valor) || 0) : null);
+  return {
+    cons_modo: consModo === "monto" ? "monto" : "pct",
+    cons_pct: fallbackPct,
+    cons_monto: Math.max(0, consMonto),
+    gan_modo: ganModo === "monto" ? "monto" : (ganModo === "pct" ? "pct" : ""),
+    gan_valor: ganValor
+  };
+}
+
+function setOrderQuoteMeta(orderId, meta) {
+  if (!orderId || !db || !db.config) return;
+  if (!db.config.ordenes_cotizacion_meta || typeof db.config.ordenes_cotizacion_meta !== "object") {
+    db.config.ordenes_cotizacion_meta = {};
+  }
+  db.config.ordenes_cotizacion_meta[orderId] = {
+    cons_modo: meta.cons_modo === "monto" ? "monto" : "pct",
+    cons_pct: Math.max(0, Math.min(100, round2(Number(meta.cons_pct) || 0))),
+    cons_monto: Math.max(0, round2(Number(meta.cons_monto) || 0)),
+    gan_modo: meta.gan_modo === "monto" ? "monto" : "pct",
+    gan_valor: Math.max(0, round2(Number(meta.gan_valor) || 0))
+  };
+  setOrderConsumablesPctMap(orderId, db.config.ordenes_cotizacion_meta[orderId].cons_pct);
+}
+
 function recalcOrderFinancials(o) {
   if (!o) return;
   const matCost = (o.materiales_usados || []).reduce((acc, m) => {
@@ -1074,10 +1115,15 @@ function recalcOrderFinancials(o) {
     m.subtotal = round2(qtyTotal * (Number(m.costo_unitario) || 0));
     return acc + m.subtotal;
   }, 0);
-  const pct = getOrderConsumablesPct(o);
+  const meta = getOrderQuoteMeta(o);
   o.costo_materiales = round2(matCost);
-  o.porcentaje_consumibles = pct;
-  o.fondo_consumibles = round2(o.costo_materiales * (pct / 100));
+  o.consumibles_modo = meta.cons_modo;
+  o.porcentaje_consumibles = meta.cons_pct;
+  o.consumibles_monto_fijo = meta.cons_monto;
+  o.fondo_consumibles = meta.cons_modo === "monto"
+    ? Math.max(0, round2(meta.cons_monto))
+    : round2(o.costo_materiales * (meta.cons_pct / 100));
+  o.costo_total = round2(o.costo_materiales + o.fondo_consumibles);
   o.precio_venta = round2(o.precio_venta);
   o.monto_abonado = round2(o.monto_abonado);
   o.saldo_pendiente = o.estado === "anulado" ? 0 : Math.max(0, round2(o.precio_venta - o.monto_abonado));
@@ -1277,6 +1323,7 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
     }
     if (!Array.isArray(base.config.cuentas_por_cobrar_manuales)) base.config.cuentas_por_cobrar_manuales = [];
     if (!base.config.ordenes_pct_consumibles || typeof base.config.ordenes_pct_consumibles !== "object") base.config.ordenes_pct_consumibles = {};
+    if (!base.config.ordenes_cotizacion_meta || typeof base.config.ordenes_cotizacion_meta !== "object") base.config.ordenes_cotizacion_meta = {};
     if (!base.config.wa_templates) base.config.wa_templates = { ...DEFAULT_WA_TEMPLATES };
   }
 
@@ -1366,13 +1413,15 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
   }
   if (Array.isArray(remote.ordenes)) {
     const pctMap = (base.config && base.config.ordenes_pct_consumibles) || {};
+    const quoteMetaMap = (base.config && base.config.ordenes_cotizacion_meta) || {};
     const defaultPct = base.config && base.config.porcentaje_consumibles !== undefined ? Number(base.config.porcentaje_consumibles) : 5;
     base.ordenes = remote.ordenes
       .filter((o) => o && (o.id_orden || o.titulo_trabajo))
       .map((o) => {
+        const qMeta = quoteMetaMap[o.id_orden] || null;
         const resolvedPct = (o.porcentaje_consumibles !== undefined && o.porcentaje_consumibles !== null && o.porcentaje_consumibles !== "")
           ? Number(o.porcentaje_consumibles)
-          : (pctMap[o.id_orden] !== undefined ? Number(pctMap[o.id_orden]) : defaultPct);
+          : (qMeta && qMeta.cons_pct !== undefined ? Number(qMeta.cons_pct) : (pctMap[o.id_orden] !== undefined ? Number(pctMap[o.id_orden]) : defaultPct));
         const clean = {
           ...o,
           codigo_orden: formatOrderCode(o.codigo_orden),
@@ -1381,7 +1430,11 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
           monto_abonado: Number(o.monto_abonado) || 0,
           saldo_pendiente: Number(o.saldo_pendiente) || 0,
           costo_materiales: Number(o.costo_materiales) || 0,
+          consumibles_modo: o.consumibles_modo || (qMeta ? qMeta.cons_modo : "pct"),
+          consumibles_monto_fijo: o.consumibles_monto_fijo !== undefined && o.consumibles_monto_fijo !== "" ? Number(o.consumibles_monto_fijo) : (qMeta ? Number(qMeta.cons_monto) || 0 : 0),
           porcentaje_consumibles: Math.max(0, Math.min(100, round2(resolvedPct || 0))),
+          ganancia_modo: o.ganancia_modo || (qMeta ? qMeta.gan_modo : ""),
+          ganancia_valor: o.ganancia_valor !== undefined && o.ganancia_valor !== "" ? Number(o.ganancia_valor) : (qMeta && qMeta.gan_valor !== undefined ? Number(qMeta.gan_valor) : ""),
           tiempo_real_min: Number(o.tiempo_real_min) || 0,
           tiempo_real_seg: o.tiempo_real_seg !== undefined && o.tiempo_real_seg !== "" ? Number(o.tiempo_real_seg) : Math.round((Number(o.tiempo_real_min) || 0) * 60),
           inicio_activo_ts: o.inicio_activo_ts ? Number(o.inicio_activo_ts) : null
@@ -1575,6 +1628,7 @@ function mergeServerStateWithLocal(serverRemote) {
       forzar_actualizacion_version: lCfg.forzar_actualizacion_version || sCfg.forzar_actualizacion_version || "",
       force_logout_all_event: lCfg.force_logout_all_event || sCfg.force_logout_all_event || null,
       ordenes_pct_consumibles: { ...(sCfg.ordenes_pct_consumibles || {}), ...(lCfg.ordenes_pct_consumibles || {}) },
+      ordenes_cotizacion_meta: { ...(sCfg.ordenes_cotizacion_meta || {}), ...(lCfg.ordenes_cotizacion_meta || {}) },
       bitacora_lecturas: mergedReads
     };
   } else {
@@ -3058,6 +3112,20 @@ function openOrderModal(orderId = null, prefillObj = null) {
   const defDesc = existing ? existing.descripcion : (prefillObj ? prefillObj.descripcion || "" : "");
   const defPrice = existing ? existing.precio_venta : (tempOrderItems.reduce((s, it) => s + Number(it.subtotal || 0), 0));
 
+  // Valores iniciales de la Calculadora de Cotización
+  const initMeta = existing ? getOrderQuoteMeta(existing) : null;
+  const initConsMode = initMeta && initMeta.cons_modo === "monto" ? "monto" : "pct";
+  const initConsPct = existing ? getOrderConsumablesPct(existing) : getGlobalConsumablesPct();
+  const initConsMonto = initMeta ? round2(initMeta.cons_monto || 0) : 0;
+  let initGanMode = initMeta && initMeta.gan_modo ? initMeta.gan_modo : "pct";
+  let initGanVal = initMeta && initMeta.gan_valor !== null && initMeta.gan_valor !== undefined ? initMeta.gan_valor : "";
+  if (existing && (initGanVal === "" || initGanVal === null)) {
+    // Inferir ganancia en monto para que editar una orden vieja refleje su precio exacto sin alterarlo
+    initGanMode = "monto";
+    const baseCostEx = round2((Number(existing.costo_materiales) || 0) + (Number(existing.fondo_consumibles) || 0));
+    initGanVal = Math.max(0, round2((Number(existing.precio_venta) || 0) - baseCostEx));
+  }
+
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box modal-box--lg">
@@ -3129,7 +3197,7 @@ function openOrderModal(orderId = null, prefillObj = null) {
 
             <div class="form-field">
               <label>Estado de la Orden</label>
-              <select id="ord-estado" class="form-select">
+              <select id="ord-estado" class="form-select" onchange="updateOrderQuoteCalculator(false)">
                 ${ORDER_STATES.filter((s) => s.key !== "anulado").map((s) => `<option value="${s.key}" ${(existing ? existing.estado : "cotizacion") === s.key ? "selected" : ""}>${escapeHtml(s.label)}</option>`).join("")}
               </select>
             </div>
@@ -3187,7 +3255,7 @@ function openOrderModal(orderId = null, prefillObj = null) {
           <div class="form-grid">
             <div class="form-field">
               <label>Precio de Venta Total ($ USD)</label>
-              <input id="ord-precio" type="number" min="0" step="0.01" class="form-input mono" value="${round2(defPrice)}" oninput="updateOrderModalMarginPreview()" />
+              <input id="ord-precio" type="number" min="0" step="0.01" class="form-input mono" value="${round2(defPrice)}" oninput="updateOrderQuoteCalculator(false)" />
             </div>
             ${!existing ? `
               <div class="form-field">
@@ -3206,24 +3274,123 @@ function openOrderModal(orderId = null, prefillObj = null) {
             </div>
           </div>
 
-          <!-- MATERIALES (DESCUENTO AUTOMÁTICO AL GUARDAR) -->
-          <div class="mat-bom-box">
-            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+          <!-- CALCULADORA DE COTIZACIÓN (4 PASOS DE ARRIBA HACIA ABAJO · DESCUENTA SOLO EN PRODUCCIÓN) -->
+          <div id="ord-quote-calc-box" class="quote-calc-box">
+            <div class="quote-calc-header">
               <div>
-                <strong style="font-size:13.5px; color:var(--text-brand);"><i class="fas fa-boxes-stacked"></i> Materiales del Trabajo (Materiales Directos · Descuento Automático)</strong>
-                <div style="font-size:11.5px; color:var(--text-muted);">Solo muestra ítems de <strong>Materiales Directos</strong>. Los <strong>Insumos y Consumibles</strong> (silicón, tintas, pega) se controlan aparte por stock mínimo.</div>
+                <strong style="font-size:14px; color:var(--text-brand);"><i class="fas fa-calculator" style="color:var(--text-accent);"></i> Calculadora de Cotización y Materiales</strong>
+                <div style="font-size:11.5px; color:var(--text-muted);">Arma tus costos paso a paso y el sistema rellena automáticamente el <strong>Precio de Venta Total</strong> arriba.</div>
               </div>
-              <button type="button" class="btn btn--plum btn--xs" onclick="addBomRowToOrderModal()"><i class="fas fa-plus"></i> Agregar Material</button>
+              <span class="badge badge--plum" style="font-size:10.5px;">4 Pasos Automáticos</span>
             </div>
-            <div id="ord-bom-rows"></div>
-            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding-top:8px; border-top:1px dashed var(--border-color);">
-              <label style="display:inline-flex; align-items:center; gap:7px; font-size:12px; font-weight:700; color:var(--text-secondary);">
-                <i class="fas fa-bottle-droplet" style="color:#0284c7;"></i>
-                <span>% Fondo Insumos (s/ Mat. Directos):</span>
-                <input id="ord-pct-consumibles" type="number" min="0" max="100" step="0.5" class="form-input mono" style="width:76px; padding:4px 8px; font-size:12.5px; font-weight:800;" value="${existing ? getOrderConsumablesPct(existing) : getGlobalConsumablesPct()}" oninput="updateOrderModalMarginPreview()" />
-                <span>%</span>
-              </label>
-              <div id="ord-margin-preview" class="mono" style="text-align:right; font-size:12.5px; font-weight:800;"></div>
+
+            <!-- PASO 1: MATERIALES DIRECTOS -->
+            <div class="quote-step-card">
+              <div class="quote-step-head">
+                <div class="quote-step-title">
+                  <span class="quote-step-num">1</span>
+                  <div>
+                    <strong>Materiales Directos</strong>
+                    <div style="font-size:11px; color:var(--text-muted);">Cartulinas, papel fotográfico, viniles, MDF (se descuentan solo al pasar a Producción).</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn--plum btn--xs" onclick="addBomRowToOrderModal()"><i class="fas fa-plus"></i> Agregar Material</button>
+              </div>
+              <div id="ord-bom-rows"></div>
+              <div class="quote-step-subtotal">
+                <span>Subtotal Materiales Directos:</span>
+                <strong id="qc-mat-subtotal" class="mono" style="color:#d97706;">$0.00</strong>
+              </div>
+            </div>
+
+            <!-- PASO 2: INSUMOS / CONSUMIBLES -->
+            <div class="quote-step-card">
+              <div class="quote-step-head">
+                <div class="quote-step-title">
+                  <span class="quote-step-num">2</span>
+                  <div>
+                    <strong>Insumos y Consumibles</strong>
+                    <div style="font-size:11px; color:var(--text-muted);">Silicón, tintas, pega, pinturas — elige porcentaje sobre Materiales Directos o monto fijo ($).</div>
+                  </div>
+                </div>
+                <div class="quote-mode-pills">
+                  <input type="hidden" id="ord-cons-mode" value="${initConsMode}" />
+                  <button type="button" id="qc-cons-mode-pct" class="quote-mode-pill ${initConsMode === "pct" ? "active" : ""}" onclick="setQuoteConsMode('pct')">% s/ Materiales</button>
+                  <button type="button" id="qc-cons-mode-monto" class="quote-mode-pill ${initConsMode === "monto" ? "active" : ""}" onclick="setQuoteConsMode('monto')">$ Monto Fijo</button>
+                </div>
+              </div>
+              <div class="quote-step-inline">
+                <div id="qc-cons-pct-wrap" class="quote-inline-input ${initConsMode === "pct" ? "" : "hidden"}">
+                  <label style="font-size:12px; font-weight:700;">Porcentaje (%):</label>
+                  <input id="ord-pct-consumibles" type="number" min="0" max="100" step="0.5" class="form-input mono" style="width:92px; padding:6px 9px; font-weight:800;" value="${initConsPct}" oninput="updateOrderQuoteCalculator(true)" />
+                  <span style="font-size:12px; color:var(--text-muted);">% de Materiales Directos</span>
+                </div>
+                <div id="qc-cons-monto-wrap" class="quote-inline-input ${initConsMode === "monto" ? "" : "hidden"}">
+                  <label style="font-size:12px; font-weight:700;">Monto Fijo ($ USD):</label>
+                  <input id="ord-cons-monto-fijo" type="number" min="0" step="0.01" class="form-input mono" style="width:110px; padding:6px 9px; font-weight:800;" value="${initConsMonto > 0 ? initConsMonto.toFixed(2) : ""}" placeholder="0.00" oninput="updateOrderQuoteCalculator(true)" />
+                </div>
+                <div class="mono" style="margin-left:auto; text-align:right; font-size:12.5px;">
+                  <span style="color:var(--text-muted);">Insumos:</span> <strong id="qc-cons-subtotal" style="color:#0284c7;">+$0.00</strong>
+                </div>
+              </div>
+              <div class="quote-step-subtotal quote-step-subtotal--cost">
+                <span><i class="fas fa-receipt"></i> Costo Total de Producción (Mat. Directos + Insumos):</span>
+                <strong id="qc-total-cost" class="mono">$0.00</strong>
+              </div>
+            </div>
+
+            <!-- PASO 3: MARGEN DE GANANCIA (% O MONTO) -->
+            <div class="quote-step-card">
+              <div class="quote-step-head">
+                <div class="quote-step-title">
+                  <span class="quote-step-num">3</span>
+                  <div>
+                    <strong>Margen de Ganancia</strong>
+                    <div style="font-size:11px; color:var(--text-muted);">Define cuánto deseas ganar sobre este trabajo (en % sobre el Costo Total o en $ fijos).</div>
+                  </div>
+                </div>
+                <div class="quote-mode-pills">
+                  <input type="hidden" id="ord-ganancia-mode" value="${initGanMode}" />
+                  <button type="button" id="qc-gan-mode-pct" class="quote-mode-pill ${initGanMode === "pct" ? "active" : ""}" onclick="setQuoteGanMode('pct')">% Ganancia</button>
+                  <button type="button" id="qc-gan-mode-monto" class="quote-mode-pill ${initGanMode === "monto" ? "active" : ""}" onclick="setQuoteGanMode('monto')">$ Monto Fijo</button>
+                </div>
+              </div>
+              <div class="quote-step-inline">
+                <div class="quote-inline-input">
+                  <label id="qc-gan-label" style="font-size:12px; font-weight:700;">${initGanMode === "monto" ? "Ganancia Fija ($ USD):" : "Porcentaje de Ganancia (%):"}</label>
+                  <input id="ord-ganancia-valor" type="number" min="0" step="${initGanMode === "monto" ? "0.01" : "1"}" class="form-input mono" style="width:110px; padding:6px 9px; font-weight:800;" value="${initGanVal !== "" && initGanVal !== null ? initGanVal : ""}" placeholder="${initGanMode === "monto" ? "Ej: 15.00" : "Ej: 100"}" oninput="updateOrderQuoteCalculator(true)" />
+                  <span id="qc-gan-unit" style="font-size:12px; color:var(--text-muted);">${initGanMode === "monto" ? "USD netos" : "% sobre Costo Total"}</span>
+                </div>
+                <div class="mono" style="margin-left:auto; text-align:right; font-size:12.5px;">
+                  <span style="color:var(--text-muted);">Ganancia:</span> <strong id="qc-gan-usd" style="color:#059669;">+$0.00</strong>
+                </div>
+              </div>
+            </div>
+
+            <!-- PASO 4: RESULTADO AUTOMÁTICO (PRECIO FINAL) -->
+            <div class="quote-result-card">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+                <span style="font-size:12px; font-weight:800; color:var(--text-brand);"><span class="quote-step-num quote-step-num--result">4</span> Resultado Automático de Cotización</span>
+                <span id="qc-sync-status" style="font-size:11px; font-weight:700;"></span>
+              </div>
+              <div class="quote-result-grid">
+                <div class="quote-result-cell">
+                  <small>Costo Total (Gasto)</small>
+                  <strong id="qc-res-cost" class="mono" style="color:#d97706;">$0.00</strong>
+                  <span id="qc-res-cost-sub" style="font-size:10.5px; color:var(--text-muted);">Mat $0 + Ins $0</span>
+                </div>
+                <div class="quote-result-cell">
+                  <small>Ganancia Neta</small>
+                  <strong id="qc-res-profit" class="mono" style="color:#059669;">$0.00</strong>
+                  <span id="qc-res-margin-sub" style="font-size:10.5px; color:var(--text-muted);">0% sobre venta</span>
+                </div>
+                <div class="quote-result-cell quote-result-cell--final">
+                  <small>Precio de Venta Total</small>
+                  <strong id="qc-res-price" class="mono" style="color:var(--text-brand); font-size:1.2rem;">$0.00</strong>
+                  <span id="qc-res-price-bs" class="mono" style="font-size:10.5px; color:#0284c7;">Bs. 0,00</span>
+                </div>
+              </div>
+              <div id="qc-stock-policy-banner" class="quote-stock-banner"></div>
             </div>
           </div>
 
@@ -3261,7 +3428,7 @@ function openOrderModal(orderId = null, prefillObj = null) {
   renderOrderModalItemsRows();
   renderOrderModalBomRows();
   renderTempOrderMediaPreview();
-  updateOrderModalMarginPreview();
+  updateOrderQuoteCalculator(false);
 }
 
 function renderClientPickerDropdown(filterText = "") {
@@ -3362,7 +3529,7 @@ function addCatalogWorkToOrderModal(tplId) {
   syncOrderTitleAndPriceFromItems();
   renderOrderModalItemsRows();
   renderOrderModalBomRows();
-  updateOrderModalMarginPreview();
+  updateOrderQuoteCalculator(false);
 }
 
 function addFreeWorkItemToOrderModal() {
@@ -3429,7 +3596,7 @@ function syncOrderTitleAndPriceFromItems(updatePrice = true) {
   }
   const tEl = document.getElementById("ord-titulo");
   if (tEl && labels.length > 0) tEl.value = labels.join(" + ");
-  updateOrderModalMarginPreview();
+  updateOrderQuoteCalculator(false);
 }
 
 function getMaterialInventoryType(m) {
@@ -3612,17 +3779,133 @@ function removeTempBomItem(idx) {
   updateOrderModalMarginPreview();
 }
 
+function setQuoteConsMode(mode) {
+  const next = mode === "monto" ? "monto" : "pct";
+  const inp = document.getElementById("ord-cons-mode");
+  if (inp) inp.value = next;
+  document.getElementById("qc-cons-mode-pct")?.classList.toggle("active", next === "pct");
+  document.getElementById("qc-cons-mode-monto")?.classList.toggle("active", next === "monto");
+  document.getElementById("qc-cons-pct-wrap")?.classList.toggle("hidden", next !== "pct");
+  document.getElementById("qc-cons-monto-wrap")?.classList.toggle("hidden", next !== "monto");
+  updateOrderQuoteCalculator(true);
+}
+
+function setQuoteGanMode(mode) {
+  const next = mode === "monto" ? "monto" : "pct";
+  const inp = document.getElementById("ord-ganancia-mode");
+  if (inp) inp.value = next;
+  document.getElementById("qc-gan-mode-pct")?.classList.toggle("active", next === "pct");
+  document.getElementById("qc-gan-mode-monto")?.classList.toggle("active", next === "monto");
+  const lbl = document.getElementById("qc-gan-label");
+  const unit = document.getElementById("qc-gan-unit");
+  const valInp = document.getElementById("ord-ganancia-valor");
+  if (lbl) lbl.textContent = next === "monto" ? "Ganancia Fija ($ USD):" : "Porcentaje de Ganancia (%):";
+  if (unit) unit.textContent = next === "monto" ? "USD netos" : "% sobre Costo Total";
+  if (valInp) {
+    valInp.step = next === "monto" ? "0.01" : "1";
+    valInp.placeholder = next === "monto" ? "Ej: 15.00" : "Ej: 100";
+  }
+  updateOrderQuoteCalculator(true);
+}
+
+function updateOrderQuoteCalculator(syncToPrice = true) {
+  const box = document.getElementById("ord-quote-calc-box");
+  if (!box) {
+    // Fallback para el modal compacto de Materiales Rápidos (openOrderMaterialsQuickModal)
+    const el = document.getElementById("ord-margin-preview");
+    if (!el) return;
+    const precio = Number(document.getElementById("ord-precio")?.value || 0);
+    const costoMat = round2(tempOrderBom.reduce((s, r) => s + (((Number(r.cantidad) || 0) + (Number(r.merma) || 0)) * (Number(r.costo_unitario) || 0)), 0));
+    const pctEl = document.getElementById("ord-pct-consumibles");
+    const consPct = pctEl ? Math.max(0, Math.min(100, round2(Number(pctEl.value) || 0))) : getGlobalConsumablesPct();
+    const consRes = round2(costoMat * (consPct / 100));
+    const util = round2(precio - costoMat - consRes);
+    const pct = precio > 0 ? Math.round((util / precio) * 100) : 0;
+    el.innerHTML = `Mat. Directos: <span style="color:#d97706;">${fmtUsd(costoMat)}</span> · Fondo Insumos (${consPct}%): <span style="color:#0284c7;">−${fmtUsd(consRes)}</span> · Utilidad Neta: <span style="color:${util >= 0 ? "#10b981" : "#dc2626"};">${fmtUsd(util)} (${pct}%)</span>`;
+    return;
+  }
+
+  // 1. Materiales Directos
+  const matCost = round2(tempOrderBom.reduce((s, r) => s + (((Number(r.cantidad) || 0) + (Number(r.merma) || 0)) * (Number(r.costo_unitario) || 0)), 0));
+
+  // 2. Insumos / Consumibles (% sobre Materiales Directos o $ Monto Fijo)
+  const consMode = document.getElementById("ord-cons-mode")?.value === "monto" ? "monto" : "pct";
+  const consPct = Math.max(0, Math.min(100, round2(Number(document.getElementById("ord-pct-consumibles")?.value) || 0)));
+  const consFixed = Math.max(0, round2(Number(document.getElementById("ord-cons-monto-fijo")?.value) || 0));
+  const consCost = consMode === "monto" ? consFixed : round2(matCost * (consPct / 100));
+  const totalCost = round2(matCost + consCost);
+
+  // 3. Margen de Ganancia (% sobre Costo Total o $ Monto Fijo)
+  const ganMode = document.getElementById("ord-ganancia-mode")?.value === "monto" ? "monto" : "pct";
+  const ganRawStr = String(document.getElementById("ord-ganancia-valor")?.value || "").trim();
+  const ganVal = Math.max(0, round2(Number(ganRawStr) || 0));
+  const ganUsd = ganMode === "monto" ? ganVal : round2(totalCost * (ganVal / 100));
+
+  // 4. Resultado Automático (Precio Final)
+  const calcPrice = round2(totalCost + ganUsd);
+  const priceInput = document.getElementById("ord-precio");
+  const hasCalcData = totalCost > 0 || ganUsd > 0;
+
+  if (syncToPrice && priceInput && hasCalcData) {
+    priceInput.value = calcPrice.toFixed(2);
+  }
+
+  const currentPrice = round2(Number(priceInput?.value || 0));
+  const displayPrice = syncToPrice && hasCalcData ? calcPrice : currentPrice;
+  const displayProfit = round2(displayPrice - totalCost);
+  const marginOverSale = displayPrice > 0 ? Math.round((displayProfit / displayPrice) * 100) : 0;
+
+  const setTxt = (id, txt) => { const n = document.getElementById(id); if (n) n.textContent = txt; };
+  setTxt("qc-mat-subtotal", fmtUsd(matCost));
+  setTxt("qc-cons-subtotal", `+${fmtUsd(consCost)}`);
+  setTxt("qc-total-cost", fmtUsd(totalCost));
+  setTxt("qc-gan-usd", `+${fmtUsd(ganUsd)}`);
+  setTxt("qc-res-cost", fmtUsd(totalCost));
+  setTxt("qc-res-cost-sub", `Mat. ${fmtUsd(matCost)} + Ins. ${fmtUsd(consCost)}`);
+  const profEl = document.getElementById("qc-res-profit");
+  if (profEl) {
+    profEl.textContent = `${displayProfit >= 0 ? "+" : "-"}${fmtUsd(Math.abs(displayProfit))}`;
+    profEl.style.color = displayProfit >= 0 ? "#059669" : "#dc2626";
+  }
+  setTxt("qc-res-margin-sub", `${marginOverSale}% sobre venta`);
+  setTxt("qc-res-price", fmtUsd(displayPrice));
+  setTxt("qc-res-price-bs", fmtBs(displayPrice));
+
+  const syncEl = document.getElementById("qc-sync-status");
+  if (syncEl) {
+    if (hasCalcData && Math.abs(currentPrice - calcPrice) > 0.01) {
+      syncEl.innerHTML = `<button type="button" class="btn btn--plum btn--xs" onclick="applyCalculatedPriceToOrder(${calcPrice.toFixed(2)})"><i class="fas fa-arrow-up"></i> Aplicar ${fmtUsd(calcPrice)} arriba</button>`;
+    } else if (hasCalcData) {
+      syncEl.innerHTML = `<span style="color:#059669;"><i class="fas fa-check-circle"></i> Precio de Venta actualizado arriba</span>`;
+    } else {
+      syncEl.innerHTML = `<span style="color:var(--text-muted);">Agrega materiales o ganancia para calcular</span>`;
+    }
+  }
+
+  const estadoVal = document.getElementById("ord-estado")?.value || "cotizacion";
+  const banner = document.getElementById("qc-stock-policy-banner");
+  if (banner) {
+    if (isOrderStockDeductibleState(estadoVal)) {
+      banner.className = "quote-stock-banner quote-stock-banner--prod";
+      banner.innerHTML = `<i class="fas fa-box-open"></i> <span><strong>En Producción:</strong> al guardar, estos Materiales Directos se descontarán automáticamente del inventario.</span>`;
+    } else {
+      banner.className = "quote-stock-banner quote-stock-banner--quote";
+      banner.innerHTML = `<i class="fas fa-calculator"></i> <span><strong>Modo Cotización / Diseño:</strong> el inventario <strong>NO</strong> se descuenta todavía. Se descontará automáticamente al pasar la orden a <strong>3. En Producción</strong>.</span>`;
+    }
+  }
+}
+
+function applyCalculatedPriceToOrder(val) {
+  const pEl = document.getElementById("ord-precio");
+  if (pEl && Number(val) >= 0) {
+    pEl.value = round2(val).toFixed(2);
+    updateOrderQuoteCalculator(false);
+    showToast(`Precio de Venta actualizado a ${fmtUsd(val)}.`, "ok");
+  }
+}
+
 function updateOrderModalMarginPreview() {
-  const el = document.getElementById("ord-margin-preview");
-  if (!el) return;
-  const precio = Number(document.getElementById("ord-precio")?.value || 0);
-  const costoMat = round2(tempOrderBom.reduce((s, r) => s + (((Number(r.cantidad) || 0) + (Number(r.merma) || 0)) * (Number(r.costo_unitario) || 0)), 0));
-  const pctEl = document.getElementById("ord-pct-consumibles");
-  const consPct = pctEl ? Math.max(0, Math.min(100, round2(Number(pctEl.value) || 0))) : getGlobalConsumablesPct();
-  const consRes = round2(costoMat * (consPct / 100));
-  const util = round2(precio - costoMat - consRes);
-  const pct = precio > 0 ? Math.round((util / precio) * 100) : 0;
-  el.innerHTML = `Mat. Directos: <span style="color:#d97706;">${fmtUsd(costoMat)}</span> · Fondo Insumos (${consPct}%): <span style="color:#0284c7;">−${fmtUsd(consRes)}</span> · Utilidad Neta: <span style="color:${util >= 0 ? "#10b981" : "#dc2626"};">${fmtUsd(util)} (${pct}%)</span>`;
+  updateOrderQuoteCalculator(true);
 }
 
 async function handleTempOrderMediaUpload(input, type) {
@@ -3693,24 +3976,32 @@ function renderTempOrderMediaPreview() {
 }
 
 /**
- * Descuento automático inteligente por delta:
- * - Si se agregó un material o aumentó su cantidad -> descuenta la diferencia del stock.
- * - Si se eliminó un material o disminuyó su cantidad al editar -> devuelve la diferencia al stock.
+ * Descuento automático inteligente por delta (v4.4):
+ * - SOLO descuenta inventario cuando la orden está en Producción o posterior
+ *   (produccion, revision, listo, entregado). En Cotización / En Cola / Anulado NO descuenta.
+ * - Al pasar una cotización a Producción -> descuenta todo su BOM de golpe.
+ * - Al editar materiales en Producción -> ajusta solo la diferencia (delta).
+ * - Al devolver de Producción a Cotización/Cola o anular -> devuelve al stock solo lo descontado.
  */
 function syncOrderStockAutomatically(order, prevBom = []) {
   const prevMap = {};
   (prevBom || []).forEach((m) => {
-    const qty = round2(m.descontado_qty !== undefined ? m.descontado_qty : ((Number(m.cantidad) || 0) + (Number(m.merma) || 0)));
-    prevMap[m.material_id] = round2((prevMap[m.material_id] || 0) + qty);
+    const qty = round2(m.descontado_qty !== undefined && m.descontado_qty !== null
+      ? Number(m.descontado_qty)
+      : ((Number(m.cantidad) || 0) + (Number(m.merma) || 0)));
+    if (qty > 0) prevMap[m.material_id] = round2((prevMap[m.material_id] || 0) + qty);
   });
 
+  const shouldDeduct = isOrderStockDeductibleState(order && order.estado);
   const nextMap = {};
   (order.materiales_usados || []).forEach((m) => {
-    const qty = round2((Number(m.cantidad) || 0) + (Number(m.merma) || 0));
-    nextMap[m.material_id] = round2((nextMap[m.material_id] || 0) + qty);
+    const qty = shouldDeduct ? round2((Number(m.cantidad) || 0) + (Number(m.merma) || 0)) : 0;
+    if (qty > 0) nextMap[m.material_id] = round2((nextMap[m.material_id] || 0) + qty);
     m.descontado_qty = qty;
   });
 
+  let deductedCount = 0;
+  let returnedCount = 0;
   const allMatIds = new Set([...Object.keys(prevMap), ...Object.keys(nextMap)]);
   allMatIds.forEach((mid) => {
     const delta = round2((nextMap[mid] || 0) - (prevMap[mid] || 0));
@@ -3719,6 +4010,8 @@ function syncOrderStockAutomatically(order, prevBom = []) {
     if (!mat) return;
     mat.stock_actual = Math.max(0, round2((Number(mat.stock_actual) || 0) - delta));
     mat.ultima_actualizacion = getTodayISO();
+    if (delta > 0) deductedCount++;
+    else returnedCount++;
     db.movimientos_materiales.unshift({
       id_mov_mat: "MM-" + Date.now() + "-" + Math.random().toString(36).slice(2, 5).toUpperCase(),
       fecha_hora: getLocalDateTimeISO(),
@@ -3731,11 +4024,12 @@ function syncOrderStockAutomatically(order, prevBom = []) {
       costo_total: round2(Math.abs(delta) * (Number(mat.costo_unitario) || 0)),
       orden_id: order.id_orden,
       codigo_orden: order.codigo_orden,
-      motivo: delta > 0 ? `Consumo automático Orden #${order.codigo_orden}` : `Devolución por ajuste Orden #${order.codigo_orden}`,
+      motivo: delta > 0 ? `Consumo automático Orden #${order.codigo_orden} (Producción)` : `Devolución al inventario Orden #${order.codigo_orden}`,
       usuario_nombre: currentUser ? currentUser.nombre : "Sistema",
       stock_resultante: mat.stock_actual
     });
   });
+  return { deductedCount, returnedCount, shouldDeduct };
 }
 
 function saveOrderFromModal(e, existingId, forceProduction = false) {
@@ -3756,10 +4050,14 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
   const horaEntrega = document.getElementById("ord-hora-entrega")?.value || "Por acordar";
   const prioridad = document.getElementById("ord-prioridad").value;
   const precio = round2(document.getElementById("ord-precio").value);
+  const consMode = document.getElementById("ord-cons-mode")?.value === "monto" ? "monto" : "pct";
   const pctConsumiblesEl = document.getElementById("ord-pct-consumibles");
   const pctConsumibles = pctConsumiblesEl
     ? Math.max(0, Math.min(100, round2(Number(pctConsumiblesEl.value) || 0)))
     : getGlobalConsumablesPct();
+  const consMontoFijo = Math.max(0, round2(Number(document.getElementById("ord-cons-monto-fijo")?.value) || 0));
+  const ganMode = document.getElementById("ord-ganancia-mode")?.value === "monto" ? "monto" : "pct";
+  const ganValor = Math.max(0, round2(Number(document.getElementById("ord-ganancia-valor")?.value) || 0));
   const descripcion = (document.getElementById("ord-descripcion")?.value || "").trim();
   const abonoInicial = existingId ? 0 : round2(document.getElementById("ord-abono-inicial")?.value || 0);
 
@@ -3800,7 +4098,11 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
       responsable_nombre: respUser ? respUser.nombre : "", estado,
       fecha_toma_pedido: fechaToma, fecha_entrega: fechaEntrega, hora_entrega: horaEntrega,
       prioridad, precio_venta: precio, descripcion,
+      consumibles_modo: consMode,
       porcentaje_consumibles: pctConsumibles,
+      consumibles_monto_fijo: consMontoFijo,
+      ganancia_modo: ganMode,
+      ganancia_valor: ganValor,
       items: JSON.parse(JSON.stringify(tempOrderItems)),
       materiales_usados: JSON.parse(JSON.stringify(validBom)),
       fotos_referencia: [...tempOrderRefPhotos],
@@ -3817,7 +4119,7 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
       fecha_ingreso: fechaToma, fecha_toma_pedido: fechaToma, fecha_entrega: fechaEntrega, hora_entrega: horaEntrega,
       prioridad, estado, responsable_id: respId, responsable_nombre: respUser ? respUser.nombre : "",
       precio_venta: precio, monto_abonado: abonoInicial, saldo_pendiente: Math.max(0, round2(precio - abonoInicial)),
-      costo_materiales: 0, porcentaje_consumibles: pctConsumibles, fondo_consumibles: 0, utilidad_estimada: 0, tiempo_real_min: 0, tiempo_real_seg: 0, inicio_activo_ts: null,
+      costo_materiales: 0, consumibles_modo: consMode, porcentaje_consumibles: pctConsumibles, consumibles_monto_fijo: consMontoFijo, fondo_consumibles: 0, ganancia_modo: ganMode, ganancia_valor: ganValor, utilidad_estimada: 0, tiempo_real_min: 0, tiempo_real_seg: 0, inicio_activo_ts: null,
       materiales_usados: JSON.parse(JSON.stringify(validBom)),
       fotos_referencia: [...tempOrderRefPhotos],
       videos_enlaces: JSON.parse(JSON.stringify(tempOrderVideosLinks)),
@@ -3841,13 +4143,24 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
     addBitacoraSystemEntry(order, "creacion", `Orden #${order.codigo_orden} creada (${getStateMeta(estado).label}) y asignada a ${order.responsable_nombre}.`);
   }
 
-  setOrderConsumablesPctMap(order.id_orden, pctConsumibles);
-  syncOrderStockAutomatically(order, prevBom);
+  setOrderQuoteMeta(order.id_orden, {
+    cons_modo: consMode,
+    cons_pct: pctConsumibles,
+    cons_monto: consMontoFijo,
+    gan_modo: ganMode,
+    gan_valor: ganValor
+  });
+  const stockRes = syncOrderStockAutomatically(order, prevBom);
   recalcOrderFinancials(order);
   saveDatabase(true, existingId ? `Edición #${order.codigo_orden}` : `Nueva orden #${order.codigo_orden}`);
   closeModal();
   renderApp();
-  showToast(existingId ? `Orden #${order.codigo_orden} actualizada.` : `Orden #${order.codigo_orden} creada con éxito.`, "ok");
+  const stockNote = validBom.length > 0
+    ? (stockRes.shouldDeduct
+      ? (stockRes.deductedCount > 0 ? " · Inventario descontado" : "")
+      : " · Sin descontar inventario (modo cotización)")
+    : "";
+  showToast((existingId ? `Orden #${order.codigo_orden} actualizada` : `Orden #${order.codigo_orden} creada`) + stockNote + ".", "ok");
 }
 
 /* --- PEGADO MÁGICO & BAUHAUS-BOT (VOZ Y TEXTO) --- */
@@ -4003,7 +4316,12 @@ function toggleOrderTimer(orderId) {
     showToast(`⏱️ Pausado (+${formatExactSeconds(elapsedSec)} · Total: ${formatTimerClock(o)})`, "ok");
   } else {
     o.inicio_activo_ts = Date.now();
-    if (o.estado === "cotizacion" || o.estado === "cola") o.estado = "produccion";
+    if (o.estado === "cotizacion" || o.estado === "cola") {
+      const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
+      o.estado = "produccion";
+      const sr = syncOrderStockAutomatically(o, prevBom);
+      if (sr.deductedCount > 0) addBitacoraSystemEntry(o, "materiales", `Inventario descontado automáticamente (${sr.deductedCount} material/es) al iniciar Producción.`);
+    }
     addBitacoraSystemEntry(o, "tiempo", `${currentUser.nombre} inició el trabajo (${formatTimerClock(o)}).`);
     showToast(`▶️ Cronómetro iniciado en #${o.codigo_orden}`, "ok");
   }
@@ -4021,12 +4339,15 @@ function moveOrderStageStep(orderId, delta) {
   if (!next || next.key === o.estado) return;
 
   if (["revision", "listo", "entregado"].includes(next.key) && o.inicio_activo_ts) pauseOrderTimerSilently(o);
+  const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
   o.estado = next.key;
+  const sr = syncOrderStockAutomatically(o, prevBom);
   o.ultima_actualizacion = getLocalDateTimeISO();
-  addBitacoraSystemEntry(o, "estado", `${delta < 0 ? "Devuelta" : "Avanzada"} a ${next.label}.`);
+  addBitacoraSystemEntry(o, "estado", `${delta < 0 ? "Devuelta" : "Avanzada"} a ${next.label}.${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados del inventario)` : sr.returnedCount > 0 ? ` (${sr.returnedCount} material/es devueltos al inventario)` : ""}`);
   saveDatabase(true, `Estado #${o.codigo_orden}`);
   renderApp();
-  showToast(`Orden #${o.codigo_orden} → ${next.label}`, "ok");
+  const extra = sr.deductedCount > 0 ? " · 📦 Inventario descontado" : sr.returnedCount > 0 ? " · ↩️ Stock devuelto" : "";
+  showToast(`Orden #${o.codigo_orden} → ${next.label}${extra}`, "ok");
 }
 
 function confirmDeliverOrder(orderId) {
@@ -4048,7 +4369,9 @@ function confirmDeliverOrder(orderId) {
     if (res.isDenied) { openOrderPaymentModal(orderId); return; }
     if (!res.isConfirmed) return;
     if (o.inicio_activo_ts) pauseOrderTimerSilently(o);
+    const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
     o.estado = "entregado";
+    syncOrderStockAutomatically(o, prevBom);
     o.ultima_actualizacion = getLocalDateTimeISO();
     addBitacoraSystemEntry(o, "entrega", `Orden #${o.codigo_orden} entregada al cliente por ${currentUser.nombre}.`);
     saveDatabase(true, `Entrega #${o.codigo_orden}`);
@@ -4134,10 +4457,12 @@ function confirmReassignOrder(e, orderId) {
   const oldName = o.responsable_nombre || "Sin asignar";
   o.responsable_id = newUid;
   o.responsable_nombre = newU ? newU.nombre : "";
+  const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
   o.estado = document.getElementById("reas-state").value;
+  const sr = syncOrderStockAutomatically(o, prevBom);
   o.ultima_actualizacion = getLocalDateTimeISO();
   const note = document.getElementById("reas-note").value.trim();
-  addBitacoraSystemEntry(o, "reasignacion", `Reasignada de ${oldName} → ${o.responsable_nombre}.${note ? ` ${note}` : ""}`);
+  addBitacoraSystemEntry(o, "reasignacion", `Reasignada de ${oldName} → ${o.responsable_nombre}.${note ? ` ${note}` : ""}${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados)` : ""}`);
   saveDatabase(true, `Reasignación #${o.codigo_orden}`);
   closeModal();
   renderApp();
@@ -4154,7 +4479,7 @@ function openOrderMaterialsQuickModal(orderId) {
         <div class="modal-header"><h3><i class="fas fa-boxes-stacked"></i> Materiales Usados — Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <div class="modal-body">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-            <div><strong>${escapeHtml(o.titulo_trabajo)}</strong><div style="font-size:12px; color:var(--text-muted);">Cada cambio ajusta automáticamente el stock en Control de Inventario.</div></div>
+            <div><strong>${escapeHtml(o.titulo_trabajo)}</strong><div style="font-size:12px; color:var(--text-muted);">${isOrderStockDeductibleState(o.estado) ? "En Producción: cada cambio ajusta automáticamente el stock en Control de Inventario." : "Modo Cotización / Diseño: el stock se descontará automáticamente al pasar la orden a 3. En Producción."}</div></div>
             <button type="button" class="btn btn--plum btn--sm" onclick="addBomRowToOrderModal()"><i class="fas fa-plus"></i> Agregar Material</button>
           </div>
           <div id="ord-bom-rows"></div>
@@ -4190,14 +4515,14 @@ function saveQuickBomForOrder(orderId) {
     o.porcentaje_consumibles = nextPct;
     setOrderConsumablesPctMap(o.id_orden, nextPct);
   }
-  syncOrderStockAutomatically(o, prevBom);
+  const sr = syncOrderStockAutomatically(o, prevBom);
   recalcOrderFinancials(o);
   o.ultima_actualizacion = getLocalDateTimeISO();
   addBitacoraSystemEntry(o, "materiales", `${currentUser.nombre} actualizó materiales (${o.materiales_usados.length} ítems · ${fmtUsd(o.costo_materiales)}).`);
   saveDatabase(true, `Materiales #${o.codigo_orden}`);
   closeModal();
   renderApp();
-  showToast(`Materiales de #${o.codigo_orden} guardados y descontados.`, "ok");
+  showToast(sr.shouldDeduct ? `Materiales de #${o.codigo_orden} guardados y descontados.` : `Materiales de #${o.codigo_orden} guardados (se descontarán al pasar a Producción).`, "ok");
 }
 
 function openOrderPhotosModal(orderId) {
@@ -4399,7 +4724,7 @@ function openOrderDetailModal(orderId) {
             <div class="kpi-grid kpi-grid--5" style="margin-bottom:0;">
               <div class="kpi-card" style="--kpi-accent:#542b5e; padding:11px;"><div><div class="kpi-label">Venta Total</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.precio_venta)}</div><div class="kpi-sub">${fmtBs(o.precio_venta)}</div></div></div>
               <div class="kpi-card" style="--kpi-accent:#d97706; padding:11px;"><div><div class="kpi-label">Mat. Directos</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.costo_materiales)}</div><div class="kpi-sub">${(o.materiales_usados || []).length} ítems</div></div></div>
-              <div class="kpi-card" style="--kpi-accent:#0284c7; padding:11px;"><div><div class="kpi-label">Fondo Insumos (${getOrderConsumablesPct(o)}%)</div><div class="kpi-value" style="font-size:1.05rem; color:#0284c7;">−${fmtUsd(o.fondo_consumibles || 0)}</div><div class="kpi-sub">s/ Mat. Directos</div></div></div>
+              <div class="kpi-card" style="--kpi-accent:#0284c7; padding:11px;"><div><div class="kpi-label">Fondo Insumos (${o.consumibles_modo === "monto" ? "Fijo" : `${getOrderConsumablesPct(o)}%`})</div><div class="kpi-value" style="font-size:1.05rem; color:#0284c7;">−${fmtUsd(o.fondo_consumibles || 0)}</div><div class="kpi-sub">${o.consumibles_modo === "monto" ? "Monto fijo" : "s/ Mat. Directos"}</div></div></div>
               <div class="kpi-card" style="--kpi-accent:#059669; padding:11px;"><div><div class="kpi-label">Utilidad Neta (${marginPct}%)</div><div class="kpi-value" style="font-size:1.05rem; color:#10b981;">${fmtUsd(o.utilidad_estimada)}</div><div class="kpi-sub">Venta − Mat − Fondo</div></div></div>
               <div class="kpi-card" style="--kpi-accent:${o.saldo_pendiente > 0 ? "#dc2626" : "#059669"}; padding:11px;"><div><div class="kpi-label">Saldo Pendiente</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.saldo_pendiente)}</div><div class="kpi-sub">Abonado: ${fmtUsd(o.monto_abonado)}</div></div></div>
             </div>
@@ -4466,12 +4791,16 @@ function changeOrderStateDirect(orderId, newState) {
   const o = getOrderById(orderId);
   if (!o) return;
   if (["revision", "listo", "entregado"].includes(newState) && o.inicio_activo_ts) pauseOrderTimerSilently(o);
+  const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
   o.estado = newState;
+  const sr = syncOrderStockAutomatically(o, prevBom);
   o.ultima_actualizacion = getLocalDateTimeISO();
-  addBitacoraSystemEntry(o, "estado", `Estado cambiado a ${getStateMeta(newState).label}.`);
+  addBitacoraSystemEntry(o, "estado", `Estado cambiado a ${getStateMeta(newState).label}.${sr.deductedCount > 0 ? ` (${sr.deductedCount} material/es descontados del inventario)` : sr.returnedCount > 0 ? ` (${sr.returnedCount} material/es devueltos al inventario)` : ""}`);
   saveDatabase(true, `Estado #${o.codigo_orden}`);
   openOrderDetailModal(orderId);
   renderApp();
+  if (sr.deductedCount > 0) showToast(`📦 Inventario descontado automáticamente (${sr.deductedCount} material/es).`, "ok");
+  else if (sr.returnedCount > 0) showToast(`↩️ Materiales devueltos al inventario (${sr.returnedCount} material/es).`, "ok");
 }
 
 /* ============================================================================
@@ -8016,7 +8345,8 @@ function renderProfitabilityReport() {
             const m = o.precio_venta > 0 ? Math.round((o.utilidad_estimada / o.precio_venta) * 100) : 0;
             const oPct = getOrderConsumablesPct(o);
             const oFund = Number(o.fondo_consumibles || 0);
-            return `<tr><td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td><td><strong>${escapeHtml(o.titulo_trabajo)}</strong></td><td class="mono">${formatTimerClock(o)}</td><td class="mono">${fmtUsd(o.precio_venta)}</td><td class="mono" style="color:#d97706;">${fmtUsd(o.costo_materiales)}</td><td class="mono" style="color:#0284c7;">−${fmtUsd(oFund)} <small style="color:var(--text-muted);">(${oPct}%)</small></td><td class="mono" style="color:#059669; font-weight:800;">${fmtUsd(o.utilidad_estimada)}</td><td><span class="badge ${m >= 50 ? "badge--ok" : "badge--warn"}">${m}%</span></td></tr>`;
+            const oTag = o.consumibles_modo === "monto" ? "Fijo" : `${oPct}%`;
+            return `<tr><td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td><td><strong>${escapeHtml(o.titulo_trabajo)}</strong></td><td class="mono">${formatTimerClock(o)}</td><td class="mono">${fmtUsd(o.precio_venta)}</td><td class="mono" style="color:#d97706;">${fmtUsd(o.costo_materiales)}</td><td class="mono" style="color:#0284c7;">−${fmtUsd(oFund)} <small style="color:var(--text-muted);">(${oTag})</small></td><td class="mono" style="color:#059669; font-weight:800;">${fmtUsd(o.utilidad_estimada)}</td><td><span class="badge ${m >= 50 ? "badge--ok" : "badge--warn"}">${m}%</span></td></tr>`;
           }).join("")}
         </tbody>
       </table></div>
@@ -8729,6 +9059,7 @@ function confirmResetDemoData() {
     db.bitacora = []; db.movimientos_materiales = []; db.lista_compras = [];
     db.config.cuentas_por_cobrar_manuales = [];
     db.config.ordenes_pct_consumibles = {};
+    db.config.ordenes_cotizacion_meta = {};
     db.config.correlativoOrden = 1;
     db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
     showToast("Guardando reinicio en la nube...", "ok");
@@ -8771,6 +9102,7 @@ function confirmFullFactoryReset() {
     db.lista_compras = [];
     db.config.cuentas_por_cobrar_manuales = [];
     db.config.ordenes_pct_consumibles = {};
+    db.config.ordenes_cotizacion_meta = {};
     db.config.correlativoOrden = 1;
     db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
     showToast("Aplicando Reset Total en Google Sheets...", "ok");
