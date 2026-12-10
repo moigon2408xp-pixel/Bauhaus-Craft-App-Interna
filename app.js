@@ -24,7 +24,29 @@ const LAYOUT_KEY = "BAUHAUS_CRAFT_LAYOUT_V1";
 
 const DEFAULT_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
 let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
-const CURRENT_APP_VERSION = "2026.12.09.v4.1";
+const CURRENT_APP_VERSION = "2026.12.09.v4.2";
+
+const DEFAULT_FINANCE_CATEGORIES_EGRESO = [
+  "Compra de Materiales",
+  "Reposición Insumos y Consumibles",
+  "Mantenimiento Máquinas",
+  "Servicios / Local / Internet",
+  "Empaque y Delivery",
+  "Publicidad y Redes",
+  "Pago Personal / Apoyo",
+  "Retiro Socias",
+  "Préstamos",
+  "Pago a Proveedor / CxP",
+  "Otro Gasto"
+];
+
+const DEFAULT_FINANCE_CATEGORIES_INGRESO = [
+  "Venta Directa",
+  "Diseño",
+  "Cobro de Préstamo / CxC",
+  "Aporte de Capital",
+  "Otro Ingreso"
+];
 
 const DEFAULT_CATEGORIES = [
   "Madera y MDF",
@@ -100,6 +122,19 @@ let myTrayFilter = "activos";
 let materialsSubTab = "contable"; // 'contable' | 'consumibles' | 'alertas' | 'compras' | 'kardex'
 let materialsSearchQuery = "";
 let financesSubTab = "diario"; // 'diario' | 'cobrar' | 'pagar' | 'rentabilidad'
+let ledgerSearchQuery = "";
+let ledgerTypeFilter = "all"; // 'all' | 'ingreso' | 'egreso' | 'saldo_inicial' | 'transferencia'
+let ledgerAccountFilter = "all";
+let ledgerCategoryFilter = "all";
+let ledgerClientFilter = "all";
+let ledgerDateFrom = "";
+let ledgerDateTo = "";
+let ledgerWeekOnly = false;
+let ledgerSortOrder = "desc";
+let cxpSubFilter = "activas"; // 'activas' | 'pagadas' | 'todas'
+let cxpSearchQuery = "";
+let cxcManualFilter = "pendientes"; // 'pendientes' | 'cobradas' | 'todas'
+let cxcSearchQuery = "";
 let cloudSyncStatus = GAS_API_URL ? "online" : "local";
 let lastCloudSyncTime = GAS_API_URL ? "Conectado" : "Modo local";
 let lastKnownCloudRevision = Number(localStorage.getItem(CLOUD_REV_KEY) || "0") || 0;
@@ -133,6 +168,12 @@ let tempOrderRefPhotos = [];
 let tempOrderVideosLinks = [];
 let tempTemplateBom = [];
 let tempPaymentLines = [];
+let tempFinMovePhoto = "";
+let tempEditFinPhoto = "";
+let tempTrfPhoto1 = "";
+let tempTrfPhoto2 = "";
+let tempPayCxpPhoto = "";
+let tempManualCxcPhoto = "";
 
 /* ============================================================================
    1. UTILIDADES GENERALES, TELÉFONOS, FECHAS Y CRONÓMETRO EXACTO AL SEGUNDO
@@ -156,7 +197,7 @@ function fmtUsd(n) {
 }
 
 function fmtBs(usd, rate) {
-  const r = Number(rate || (db && db.config && db.config.tasaBcv) || 0);
+  const r = Number(rate || getActiveWorkshopRate() || 0);
   if (!r) return "Bs. 0,00";
   return "Bs. " + ((Number(usd) || 0) * r).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
@@ -391,21 +432,176 @@ function getUserById(uid) { return (db && db.usuarios || []).find((u) => u.id_us
 function getMaterialById(mid) { return (db && db.materiales || []).find((m) => m.id_material === mid) || null; }
 function getOrderById(oid) { return (db && db.ordenes || []).find((o) => o.id_orden === oid) || null; }
 
+function getActiveWorkshopRate() {
+  const cfg = (db && db.config) || {};
+  const manual = Number(cfg.tasaManual) || 0;
+  if (manual > 0) return manual;
+  const eur = Number(cfg.tasaBcv) || 0;
+  if (eur > 0) return eur;
+  const usd = Number(cfg.tasaBcvUsd) || 0;
+  if (usd > 0) return usd;
+  return Number(cfg.tasaBinance) || 0;
+}
+
+function isManualWorkshopRateActive() {
+  return Boolean(db && db.config && Number(db.config.tasaManual) > 0);
+}
+
+function getActiveRateLabel() {
+  const cfg = (db && db.config) || {};
+  if (Number(cfg.tasaManual) > 0) return "Manual";
+  if (Number(cfg.tasaBcv) > 0) return "BCV €";
+  if (Number(cfg.tasaBcvUsd) > 0) return "BCV $";
+  return "BCV";
+}
+
 function getBankAccounts() {
   return (db && db.config && Array.isArray(db.config.bancos_cuentas) && db.config.bancos_cuentas.length)
     ? db.config.bancos_cuentas : getInitialDatabase().config.bancos_cuentas;
 }
 
-function getAccountBalance(accId) {
-  const acc = getBankAccounts().find((a) => a.id === accId);
-  let bal = acc ? Number(acc.saldo_inicial || 0) : 0;
-  (db.finanzas || []).forEach((m) => {
-    if (m.cuenta_id !== accId) return;
-    const amt = Number(m.monto_usd) || 0;
-    if (m.tipo === "ingreso") bal += amt;
-    else if (m.tipo === "egreso") bal -= amt;
+function findBankAccountById(accId) {
+  const accs = getBankAccounts();
+  return accs.find((a) => a.id === accId) || accs.find((a) => normalizeText(a.nombre) === normalizeText(accId)) || null;
+}
+
+function suggestMethodForBankAccount(accId) {
+  const acc = findBankAccountById(accId);
+  if (!acc) return "efectivo_usd";
+  const nm = normalizeText(acc.nombre);
+  if (acc.moneda === "VES") return nm.includes("pago movil") ? "pago_movil" : "transferencia";
+  if (nm.includes("zelle")) return "zelle";
+  if (nm.includes("binance") || nm.includes("usdt")) return "binance";
+  return "efectivo_usd";
+}
+
+function extractTransferGroupId(m) {
+  if (!m) return "";
+  if (m.transfer_group_id) return String(m.transfer_group_id).trim();
+  const match = String(m.referencia || "").match(/\[TRF:([A-Za-z0-9_-]+)\]/);
+  return match ? match[1] : "";
+}
+
+function cleanDisplayReference(ref) {
+  return String(ref || "").replace(/\s*\[TRF:[A-Za-z0-9_-]+\]/g, "").trim();
+}
+
+function isTransferMovement(m) {
+  if (!m) return false;
+  if (m.es_transferencia === true || String(m.es_transferencia).toLowerCase() === "true") return true;
+  if (extractTransferGroupId(m)) return true;
+  const cat = normalizeText(m.categoria || "");
+  return cat.includes("transferencia entre cuentas") || cat === "transferencia interna" || cat.startsWith("transferencia");
+}
+
+function isInitialBalanceMovement(m) {
+  if (!m) return false;
+  if (m.es_saldo_inicial === true || String(m.es_saldo_inicial).toLowerCase() === "true") return true;
+  const cat = normalizeText(m.categoria || "");
+  return cat.startsWith("saldo inicial");
+}
+
+function isNonOperatingMovement(m) {
+  return isTransferMovement(m) || isInitialBalanceMovement(m);
+}
+
+function getMovementPhotos(m) {
+  if (!m) return [];
+  const out = [];
+  const raw1 = String(m.comprobante_foto || "").trim();
+  if (raw1) {
+    if (raw1.startsWith("[")) {
+      const parsed = safeJsonParse(raw1, []);
+      if (Array.isArray(parsed)) parsed.forEach((u) => { if (u && String(u).trim()) out.push(String(u).trim()); });
+    } else {
+      out.push(raw1);
+    }
+  }
+  const raw2 = String(m.comprobante_foto_2 || "").trim();
+  if (raw2 && !out.includes(raw2)) out.push(raw2);
+  return out;
+}
+
+function encodeMovementPhotos(photosArr) {
+  const clean = (Array.isArray(photosArr) ? photosArr : []).map((x) => String(x || "").trim()).filter(Boolean);
+  if (!clean.length) return { comprobante_foto: "", comprobante_foto_2: "" };
+  if (clean.length === 1) return { comprobante_foto: clean[0], comprobante_foto_2: "" };
+  return { comprobante_foto: JSON.stringify(clean.slice(0, 2)), comprobante_foto_2: clean[1] };
+}
+
+function getFinanceCategories(tipo = "egreso") {
+  const cfgCats = (db && db.config && db.config.finanzas_categorias) || {};
+  const isIng = tipo === "ingreso";
+  const base = isIng
+    ? (Array.isArray(cfgCats.ingresos_extra) && cfgCats.ingresos_extra.length ? cfgCats.ingresos_extra : DEFAULT_FINANCE_CATEGORIES_INGRESO)
+    : (Array.isArray(cfgCats.egresos) && cfgCats.egresos.length ? cfgCats.egresos : DEFAULT_FINANCE_CATEGORIES_EGRESO);
+  return base.slice();
+}
+
+function ensureFinanceCategoriesConfig() {
+  if (!db.config.finanzas_categorias || typeof db.config.finanzas_categorias !== "object") {
+    db.config.finanzas_categorias = {
+      egresos: [...DEFAULT_FINANCE_CATEGORIES_EGRESO],
+      ingresos_extra: [...DEFAULT_FINANCE_CATEGORIES_INGRESO]
+    };
+  }
+  if (!Array.isArray(db.config.finanzas_categorias.egresos) || !db.config.finanzas_categorias.egresos.length) {
+    db.config.finanzas_categorias.egresos = [...DEFAULT_FINANCE_CATEGORIES_EGRESO];
+  }
+  if (!Array.isArray(db.config.finanzas_categorias.ingresos_extra) || !db.config.finanzas_categorias.ingresos_extra.length) {
+    db.config.finanzas_categorias.ingresos_extra = [...DEFAULT_FINANCE_CATEGORIES_INGRESO];
+  }
+  return db.config.finanzas_categorias;
+}
+
+function getManualReceivables() {
+  if (!db || !db.config) return [];
+  if (!Array.isArray(db.config.cuentas_por_cobrar_manuales)) db.config.cuentas_por_cobrar_manuales = [];
+  return db.config.cuentas_por_cobrar_manuales;
+}
+
+function getBalancesPorCuenta() {
+  const cuentas = getBankAccounts();
+  const balances = {};
+  cuentas.forEach((c) => {
+    balances[c.id] = Number(c.saldo_inicial || 0);
   });
-  return round2(bal);
+  (db && db.finanzas || []).forEach((m) => {
+    if (!m) return;
+    let cid = m.cuenta_id || "";
+    if (!cid || !(cid in balances)) {
+      const matched = cuentas.find((c) => c.id === cid || normalizeText(c.nombre) === normalizeText(m.cuenta_nombre || ""));
+      if (matched) cid = matched.id;
+    }
+    if (!cid || !(cid in balances)) return;
+    const amt = Number(m.monto_usd) || 0;
+    if (m.tipo === "ingreso") balances[cid] = round2(balances[cid] + amt);
+    else if (m.tipo === "egreso") balances[cid] = round2(balances[cid] - amt);
+  });
+  let totalLiquido = 0;
+  let totalNetoGlobal = 0;
+  cuentas.forEach((c) => {
+    const val = round2(balances[c.id] || 0);
+    balances[c.id] = val;
+    if (val > 0) totalLiquido += val;
+    totalNetoGlobal += val;
+  });
+  return { balances, cuentas, totalLiquido: round2(totalLiquido), totalNetoGlobal: round2(totalNetoGlobal) };
+}
+
+function getAccountBalance(accId) {
+  const info = getBalancesPorCuenta();
+  return round2(info.balances[accId] || 0);
+}
+
+function getTotalPendingReceivables() {
+  const ordPending = (db && db.ordenes || [])
+    .filter((o) => o && o.estado !== "anulado" && Number(o.saldo_pendiente) > 0.01)
+    .reduce((s, o) => s + (Number(o.saldo_pendiente) || 0), 0);
+  const manPending = getManualReceivables()
+    .filter((c) => c && c.estado !== "cobrada" && Number(c.saldo_pendiente) > 0.01)
+    .reduce((s, c) => s + (Number(c.saldo_pendiente) || 0), 0);
+  return round2(ordPending + manPending);
 }
 
 function showToast(msg, type = "ok") {
@@ -504,7 +700,11 @@ function getInitialDatabase() {
       empresa_nombre: "Bauhaus Craft",
       empresa_lema: "Papelería Creativa · Madera · Vinil · Encuadernados · Displays",
       codigoPaisDefault: "58",
+      tasaManual: 0,
       tasaBcv: 0,
+      tasaBcvUsd: 0,
+      tasaBinance: 0,
+      tasaFechaActualizacion: "",
       correlativoOrden: 1,
       porcentaje_consumibles: 5,
       drivePhotosUrl: "",
@@ -514,6 +714,11 @@ function getInitialDatabase() {
       categorias_trabajo: [...DEFAULT_CATEGORIES],
       tematicas: [...DEFAULT_THEMES],
       unidades_material: [...DEFAULT_MATERIAL_UNITS],
+      finanzas_categorias: {
+        egresos: [...DEFAULT_FINANCE_CATEGORIES_EGRESO],
+        ingresos_extra: [...DEFAULT_FINANCE_CATEGORIES_INGRESO]
+      },
+      cuentas_por_cobrar_manuales: [],
       wa_templates: { ...DEFAULT_WA_TEMPLATES },
       bancos_cuentas: [
         { id: "CTA-EFEC-USD", nombre: "Caja Efectivo USD", moneda: "USD", saldo_inicial: 0.00 },
@@ -863,6 +1068,13 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
     if (!Array.isArray(base.config.categorias_trabajo) || !base.config.categorias_trabajo.length) base.config.categorias_trabajo = [...DEFAULT_CATEGORIES];
     if (!Array.isArray(base.config.tematicas) || !base.config.tematicas.length) base.config.tematicas = [...DEFAULT_THEMES];
     if (!Array.isArray(base.config.unidades_material) || !base.config.unidades_material.length) base.config.unidades_material = [...DEFAULT_MATERIAL_UNITS];
+    if (!base.config.finanzas_categorias || typeof base.config.finanzas_categorias !== "object") {
+      base.config.finanzas_categorias = {
+        egresos: [...DEFAULT_FINANCE_CATEGORIES_EGRESO],
+        ingresos_extra: [...DEFAULT_FINANCE_CATEGORIES_INGRESO]
+      };
+    }
+    if (!Array.isArray(base.config.cuentas_por_cobrar_manuales)) base.config.cuentas_por_cobrar_manuales = [];
     if (!base.config.wa_templates) base.config.wa_templates = { ...DEFAULT_WA_TEMPLATES };
   }
 
@@ -988,7 +1200,10 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
         codigo_orden: f.codigo_orden ? formatOrderCode(f.codigo_orden) : "",
         monto_usd: Number(f.monto_usd) || 0,
         monto_bs: Number(f.monto_bs) || 0,
-        tasa_bcv: Number(f.tasa_bcv) || 0
+        tasa_bcv: Number(f.tasa_bcv) || 0,
+        transfer_group_id: extractTransferGroupId(f),
+        es_transferencia: isTransferMovement(f),
+        es_saldo_inicial: isInitialBalanceMovement(f)
       }));
   }
   if (Array.isArray(remote.papelera_respaldo)) {
@@ -1609,26 +1824,87 @@ async function syncNowManual() {
 }
 
 async function fetchLiveBcvRate(silent = true) {
+  if (!db || !db.config) return false;
+  const fetchJson = async (url, timeoutMs = 8000) => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const r = await fetch(url, { cache: "no-cache", signal: ctrl.signal });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch (e) {
+      return null;
+    } finally {
+      clearTimeout(t);
+    }
+  };
+
   try {
-    const res = await fetch("https://ve.dolarapi.com/v1/dolares/oficial", { cache: "no-cache" });
-    if (!res.ok) return;
-    const data = await res.json();
-    const val = Number(data && (data.promedio || data.venta));
-    if (val > 10) {
-      db.config.tasaBcv = round2(val);
-      // Solo guardar en caché local para jamás sobrescribir la nube antes de sincronizar
+    const [eurData, usdData, parData] = await Promise.all([
+      fetchJson("https://ve.dolarapi.com/v1/euros/oficial"),
+      fetchJson("https://ve.dolarapi.com/v1/dolares/oficial"),
+      fetchJson("https://ve.dolarapi.com/v1/dolares/paralelo")
+    ]);
+
+    let eurVal = Number(eurData && (eurData.promedio || eurData.venta)) || 0;
+    let usdVal = Number(usdData && (usdData.promedio || usdData.venta)) || 0;
+    const parVal = Number(parData && (parData.promedio || parData.venta)) || 0;
+
+    if (eurVal <= 10) {
+      const fbEur = await fetchJson("https://open.er-api.com/v6/latest/EUR");
+      if (fbEur && fbEur.rates && Number(fbEur.rates.VES) > 10) eurVal = Number(fbEur.rates.VES);
+    }
+    if (usdVal <= 10) {
+      const fbUsd = await fetchJson("https://open.er-api.com/v6/latest/USD");
+      if (fbUsd && fbUsd.rates && Number(fbUsd.rates.VES) > 10) usdVal = Number(fbUsd.rates.VES);
+    }
+
+    let updated = false;
+    if (eurVal > 10) { db.config.tasaBcv = round2(eurVal); updated = true; }
+    if (usdVal > 10) { db.config.tasaBcvUsd = round2(usdVal); updated = true; }
+    if (parVal > 10) { db.config.tasaBinance = round2(parVal); updated = true; }
+
+    if (updated) {
+      db.config.tasaFechaActualizacion = new Date().toLocaleString("es-VE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+      // JAMÁS sobreescribir db.config.tasaManual ni ensuciar la nube en refresco silencioso
       if (hasSyncedFromCloudOnce || !GAS_API_URL) {
         try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
       }
       updateTopbarRateLabel();
-      if (!silent) showToast(`Tasa BCV actualizada: Bs. ${db.config.tasaBcv.toFixed(2)}`, "ok");
+      if (!silent) {
+        const activeStr = isManualWorkshopRateActive()
+          ? `Tasa Manual fija se mantiene en Bs. ${Number(db.config.tasaManual).toFixed(2)}`
+          : `BCV €: Bs. ${Number(db.config.tasaBcv || 0).toFixed(2)} · BCV $: Bs. ${Number(db.config.tasaBcvUsd || 0).toFixed(2)}`;
+        showToast(`Tasas referenciales actualizadas (${activeStr}).`, "ok");
+      }
+    } else if (!silent) {
+      showToast("No se pudieron consultar las tasas online en este momento.", "warn");
     }
-  } catch (e) {}
+    return updated;
+  } catch (e) {
+    if (!silent) showToast("Error consultando tasas en vivo.", "warn");
+    return false;
+  }
 }
 
 function updateTopbarRateLabel() {
   const el = document.getElementById("topbar-bcv-label");
-  if (el && db && db.config) el.textContent = "Bs. " + Number(db.config.tasaBcv || 0).toFixed(2);
+  if (!el || !db || !db.config) return;
+  const activeRate = getActiveWorkshopRate();
+  const isManual = isManualWorkshopRateActive();
+  const btn = el.closest("button");
+  const prefixEl = document.getElementById("topbar-rate-prefix");
+  if (prefixEl) prefixEl.textContent = isManual ? "★ Manual:" : `${getActiveRateLabel()}:`;
+  el.textContent = "Bs. " + Number(activeRate || 0).toFixed(2);
+  if (btn) {
+    btn.title = [
+      isManual ? `★ Tasa Manual Fija: Bs. ${Number(db.config.tasaManual).toFixed(2)}` : "Sin tasa manual fija (usando BCV)",
+      `BCV €: Bs. ${Number(db.config.tasaBcv || 0).toFixed(2)}`,
+      `BCV $: Bs. ${Number(db.config.tasaBcvUsd || 0).toFixed(2)}`,
+      `Binance/Par: Bs. ${Number(db.config.tasaBinance || 0).toFixed(2)}`,
+      "(Clic para editar tasas)"
+    ].join(" · ");
+  }
 }
 
 /* ============================================================================
@@ -2061,15 +2337,15 @@ function renderModulesLauncherDashboard() {
   const urgentOrders = activeOrders.filter((o) => ["overdue", "today", "soon"].includes(getOrderUrgency(o).level));
   const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
   const pendingShop = (db.lista_compras || []).filter((c) => !c.comprado);
-  const totalDisp = getBankAccounts().reduce((s, a) => s + Math.max(0, getAccountBalance(a.id)), 0);
-  const totalCobrar = db.ordenes.filter((o) => o.estado !== "anulado").reduce((s, o) => s + (Number(o.saldo_pendiente) || 0), 0);
+  const totalDisp = getBalancesPorCuenta().totalLiquido;
+  const totalCobrar = getTotalPendingReceivables();
   const hasDemoOrders = db.ordenes.some((o) => String(o.id_orden || "").includes("DEMO"));
 
   const tiles = [
     { title: "Mi Bandeja de Trabajo", desc: "Tus pedidos asignados con cronómetro exacto al segundo, materiales y fotos/videos.", icon: "fa-inbox", bg: "linear-gradient(135deg,#b24474,#92365e)", badge: `${myActive.length} en mesa`, cta: "Abrir mi bandeja", onclick: "navigateTab('mi_bandeja')" },
     { title: "Órdenes y Producción", desc: "Cotizaciones, multi-trabajos, entregas por horario, reasignación y pedidos anulados.", icon: "fa-clipboard-list", bg: "linear-gradient(135deg,#6e3b7a,#542b5e)", badge: `${activeOrders.length} activas`, cta: "Ver órdenes", onclick: "navigateTab('ordenes')" },
     { title: "Catálogo de Trabajos", desc: "Define tipos de trabajo (Por Cantidad o Unificado), precios sugeridos y recetas base.", icon: "fa-tags", bg: "linear-gradient(135deg,#9333ea,#6b21a8)", badge: `${db.plantillas_productos.length} trabajos`, cta: "Gestionar catálogo", onclick: "navigateTab('catalogo')" },
-    { title: "Control de Inventario", desc: "Inventario Contable (por pedido), Consumibles de Taller (stock mínimo), salida manual y Kardex.", icon: "fa-boxes-stacked", bg: "linear-gradient(135deg,#a66aa8,#7b4680)", badge: lowMaterials.length ? `${lowMaterials.length} bajos` : `${db.materiales.length} insumos`, badgeWarn: lowMaterials.length > 0, cta: "Abrir inventario", onclick: "materialsSubTab='contable'; navigateTab('materiales')" },
+    { title: "Control de Inventario", desc: "Materiales Directos (por pedido), Insumos y Consumibles (stock mínimo), salida manual y Kardex.", icon: "fa-boxes-stacked", bg: "linear-gradient(135deg,#a66aa8,#7b4680)", badge: lowMaterials.length ? `${lowMaterials.length} bajos` : `${db.materiales.length} ítems`, badgeWarn: lowMaterials.length > 0, cta: "Abrir inventario", onclick: "materialsSubTab='contable'; navigateTab('materiales')" },
     { title: "Lista de Compras", desc: "Lista de reposición automática de stock bajo, presupuesto USD/Bs y envío a WhatsApp.", icon: "fa-cart-shopping", bg: "linear-gradient(135deg,#f59e0b,#d97706)", badge: `${pendingShop.length} pendientes`, cta: "Ver compras", onclick: "materialsSubTab='compras'; navigateTab('materiales')" },
     { title: "Finanzas y Cuentas", desc: "Cajas USD/Bs, transferencias, cuentas por cobrar (Partida Doble) y cuentas por pagar.", icon: "fa-wallet", bg: "linear-gradient(135deg,#10b981,#047857)", badge: fmtUsd(totalDisp), cta: "Abrir finanzas", onclick: "navigateTab('finanzas')" },
     { title: "Clientes", desc: "Directorio alfabético con teléfono (+58), historial de pedidos y WhatsApp directo.", icon: "fa-address-book", bg: "linear-gradient(135deg,#0284c7,#0369a1)", badge: `${db.clientes.length} clientes`, cta: "Ver clientes", onclick: "navigateTab('clientes')" },
@@ -2140,8 +2416,8 @@ function renderStudioKanbanDashboard() {
   const scoped = getDateFilteredOrders();
   const activeOrders = scoped.filter((o) => o.estado !== "entregado" && o.estado !== "anulado");
   const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
-  const totalDisp = getBankAccounts().reduce((s, a) => s + Math.max(0, getAccountBalance(a.id)), 0);
-  const totalPending = db.ordenes.filter((o) => o.estado !== "anulado").reduce((s, o) => s + (Number(o.saldo_pendiente) || 0), 0);
+  const totalDisp = getBalancesPorCuenta().totalLiquido;
+  const totalPending = getTotalPendingReceivables();
 
   return `
     <div class="page-header">
@@ -2268,8 +2544,8 @@ function renderExecutiveSidebarDashboard() {
   const dueToday = activeOrders.filter((o) => o.fecha_entrega && o.fecha_entrega <= getTodayISO());
   const runningOrders = activeOrders.filter((o) => Boolean(o.inicio_activo_ts));
   const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
-  const totalPendingCobro = db.ordenes.filter((o) => o.estado !== "anulado").reduce((s, o) => s + (Number(o.saldo_pendiente) || 0), 0);
-  const totalDisponible = getBankAccounts().reduce((s, a) => s + Math.max(0, getAccountBalance(a.id)), 0);
+  const totalPendingCobro = getTotalPendingReceivables();
+  const totalDisponible = getBalancesPorCuenta().totalLiquido;
   const totalMatValor = db.materiales.filter((m) => m.activo !== false && getMaterialInventoryType(m) === "contable").reduce((s, m) => s + (Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0), 0);
 
   const teamLoadHtml = db.usuarios.filter((u) => u.activo !== false).map((u) => {
@@ -2725,8 +3001,8 @@ function openOrderModal(orderId = null, prefillObj = null) {
           <div class="mat-bom-box">
             <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
               <div>
-                <strong style="font-size:13.5px; color:var(--text-brand);"><i class="fas fa-boxes-stacked"></i> Materiales del Trabajo (Inventario Contable · Descuento Automático)</strong>
-                <div style="font-size:11.5px; color:var(--text-muted);">Solo muestra materiales de <strong>Inventario Contable</strong>. Los consumibles (silicón, tintas, pega) se controlan aparte por stock mínimo.</div>
+                <strong style="font-size:13.5px; color:var(--text-brand);"><i class="fas fa-boxes-stacked"></i> Materiales del Trabajo (Materiales Directos · Descuento Automático)</strong>
+                <div style="font-size:11.5px; color:var(--text-muted);">Solo muestra ítems de <strong>Materiales Directos</strong>. Los <strong>Insumos y Consumibles</strong> (silicón, tintas, pega) se controlan aparte por stock mínimo.</div>
               </div>
               <button type="button" class="btn btn--plum btn--xs" onclick="addBomRowToOrderModal()"><i class="fas fa-plus"></i> Agregar Material</button>
             </div>
@@ -2952,7 +3228,11 @@ function getConsumablesReserveStats() {
   const pct = Math.max(0, Math.min(50, round2(Number(rawPct) || 0)));
   const totalSales = round2((db && db.ordenes || []).filter((o) => o && o.estado !== "anulado").reduce((s, o) => s + (Number(o.precio_venta) || 0), 0));
   const accrued = round2(totalSales * (pct / 100));
-  const spent = round2((db && db.finanzas || []).filter((f) => f && f.tipo === "egreso" && normalizeText(f.categoria || "").includes("consumible")).reduce((s, f) => s + (Number(f.monto_usd) || 0), 0));
+  const spent = round2((db && db.finanzas || []).filter((f) => {
+    if (!f || f.tipo !== "egreso" || isNonOperatingMovement(f)) return false;
+    const cat = normalizeText(f.categoria || "");
+    return cat.includes("consumible") || cat.includes("insumo");
+  }).reduce((s, f) => s + (Number(f.monto_usd) || 0), 0));
   const available = round2(accrued - spent);
   return { pct, totalSales, accrued, spent, available };
 }
@@ -3072,7 +3352,7 @@ function selectBomMaterialFromPicker(idx, matId) {
 
 function addBomRowToOrderModal() {
   const activeMats = getActiveMaterialsSorted("contable");
-  if (!activeMats.length) { showToast("Agrega primero materiales en Inventario Contable.", "warn"); return; }
+  if (!activeMats.length) { showToast("Agrega primero ítems en Materiales Directos.", "warn"); return; }
   tempOrderBom.push({
     material_id: "", nombre: "", unidad: "",
     cantidad: 1, merma: 0, costo_unitario: 0,
@@ -3319,12 +3599,13 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
     if (abonoInicial > 0) {
       const accId = document.getElementById("ord-abono-cuenta")?.value;
       const acc = getBankAccounts().find((a) => a.id === accId) || getBankAccounts()[0];
+      const rateNow = getActiveWorkshopRate();
       db.finanzas.unshift({
         id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "ingreso",
         categoria: "Abono de Pedido", concepto: `Abono inicial Orden #${order.codigo_orden} — ${clienteNombre}`,
         orden_id: order.id_orden, codigo_orden: order.codigo_orden,
-        monto_usd: abonoInicial, monto_bs: acc.moneda === "VES" ? round2(abonoInicial * (Number(db.config.tasaBcv) || 0)) : 0,
-        tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd",
+        monto_usd: abonoInicial, monto_bs: acc.moneda === "VES" ? round2(abonoInicial * rateNow) : 0,
+        tasa_bcv: rateNow, metodo_pago: suggestMethodForBankAccount(acc.id),
         cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: "Abono al crear orden", comprobante_foto: "", registrado_por: currentUser.nombre
       });
     }
@@ -3788,8 +4069,33 @@ function deleteMediaFromOrder(orderId, kind, idx) {
   renderApp();
 }
 
-function openLightbox(url, caption = "") {
-  Swal.fire({ imageUrl: url, imageAlt: caption, title: caption, confirmButtonText: "Cerrar", confirmButtonColor: "#542b5e", width: "auto" });
+function openLightbox(url, caption = "", galleryUrls = null, startIndex = 0) {
+  const list = Array.isArray(galleryUrls) && galleryUrls.length
+    ? galleryUrls.map((u) => getCleanDriveImageUrl(u)).filter(Boolean)
+    : [getCleanDriveImageUrl(url)].filter(Boolean);
+  if (!list.length) return;
+  let idx = Math.max(0, Math.min(list.length - 1, Number(startIndex) || 0));
+  if (list.length === 1) {
+    Swal.fire({ imageUrl: list[0], imageAlt: caption, title: caption, confirmButtonText: "Cerrar", confirmButtonColor: "#542b5e", width: "auto" });
+    return;
+  }
+  const renderSwalGallery = () => {
+    Swal.fire({
+      title: `${caption || "Comprobante"} (${idx + 1}/${list.length})`,
+      html: `
+        <div style="display:flex; flex-direction:column; align-items:center; gap:10px;">
+          <img src="${escapeHtml(list[idx])}" alt="${escapeHtml(caption)}" style="max-width:100%; max-height:65vh; border-radius:10px; border:1px solid rgba(148,163,184,0.35);" />
+          <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
+            ${list.map((_, i) => `<button type="button" class="btn ${i === idx ? "btn--berry" : "btn--outline"} btn--xs" onclick="Swal.close(); openLightbox('', '${escapeHtml(caption).replace(/'/g, "\\'")}', ${JSON.stringify(list).replace(/"/g, "&quot;")}, ${i});">Foto ${i + 1}</button>`).join("")}
+          </div>
+        </div>
+      `,
+      confirmButtonText: "Cerrar",
+      confirmButtonColor: "#542b5e",
+      width: "min(760px, 94vw)"
+    });
+  };
+  renderSwalGallery();
 }
 
 function openOrderDetailModal(orderId) {
@@ -4065,7 +4371,7 @@ function selectTemplateMaterialFromPicker(idx, matId) {
 
 function addTemplateBomRow() {
   const mats = getActiveMaterialsSorted("contable");
-  if (!mats.length) { showToast("Agrega primero materiales en Inventario Contable.", "warn"); return; }
+  if (!mats.length) { showToast("Agrega primero ítems en Materiales Directos.", "warn"); return; }
   tempTemplateBom.push({ material_id: "", cantidad: 1 });
   const newIdx = tempTemplateBom.length - 1;
   renderTemplateBomRows();
@@ -4142,17 +4448,17 @@ function renderMaterialsTableRowsHtml(filteredMats) {
     const emptyMsg = qTxt
       ? `No se encontraron productos para "<strong>${escapeHtml(qTxt)}</strong>".`
       : isConsumableView
-        ? `Aún no has cargado consumibles de taller (silicón, tintas, pega, pinturas). Pulsa <strong>"+ Nuevo Consumible"</strong> para empezar.`
+        ? `Aún no has cargado Insumos y Consumibles (silicón, tintas, pega, pinturas). Pulsa <strong>"+ Nuevo Insumo"</strong> para empezar.`
         : isAlertsView
-          ? `¡Excelente! No tienes materiales por debajo del stock mínimo.`
-          : `Tu Inventario Contable está vacío. Pulsa <strong>"+ Nuevo Material"</strong> para agregar tus insumos.`;
+          ? `¡Excelente! No tienes productos por debajo del stock mínimo.`
+          : `Tu inventario de Materiales Directos está vacío. Pulsa <strong>"+ Nuevo Material"</strong> para agregar tus materiales.`;
     return `<tr><td colspan="${colSpan}" style="text-align:center; padding:28px; color:var(--text-muted);">${emptyMsg}</td></tr>`;
   }
   return filteredMats.map((m) => {
     const isLow = Number(m.stock_actual) <= Number(m.stock_minimo);
     const invType = getMaterialInventoryType(m);
     const typePill = isAlertsView
-      ? `<span class="badge ${invType === "consumible" ? "badge--info" : "badge--plum"}" style="margin-left:6px; font-size:10px;">${invType === "consumible" ? "Consumible" : "Contable"}</span>`
+      ? `<span class="badge ${invType === "consumible" ? "badge--info" : "badge--plum"}" style="margin-left:6px; font-size:10px;">${invType === "consumible" ? "Insumo / Consumible" : "Material Directo"}</span>`
       : "";
     return `
       <tr>
@@ -4198,8 +4504,8 @@ function openConsumablesReservePercentModal() {
   const stats = getConsumablesReserveStats();
   Swal.fire({
     icon: "info",
-    title: "Fondo de Reposición de Consumibles",
-    html: `<p style="font-size:13px; text-align:left; line-height:1.5; margin-bottom:10px;">Define qué porcentaje de tus ventas se aparta automáticamente para reponer consumibles de taller (silicón, tintas, pega, pinturas) sin mezclarlos con el inventario contable.</p><label style="font-weight:700; font-size:12.5px; display:block; text-align:left;">Porcentaje de ventas (%):</label>`,
+    title: "Fondo de Reposición de Insumos y Consumibles",
+    html: `<p style="font-size:13px; text-align:left; line-height:1.5; margin-bottom:10px;">Define qué porcentaje de tus ventas se aparta automáticamente para reponer <strong>Insumos y Consumibles</strong> (silicón, tintas, pega, pinturas) sin mezclarlos con <strong>Materiales Directos</strong>.</p><label style="font-weight:700; font-size:12.5px; display:block; text-align:left;">Porcentaje de ventas (%):</label>`,
     input: "number",
     inputValue: stats.pct,
     inputAttributes: { min: "0", max: "50", step: "0.5" },
@@ -4231,26 +4537,26 @@ function renderMaterialsScreen() {
 
   return `
     <div class="page-header">
-      <div><h1 class="page-title"><i class="fas fa-boxes-stacked"></i> Control de Inventario (A–Z)</h1><p class="page-subtitle">Inventario Contable (por pedido) + Consumibles de Taller (stock mínimo) · Salida manual sin orden y Kardex</p></div>
+      <div><h1 class="page-title"><i class="fas fa-boxes-stacked"></i> Control de Inventario (A–Z)</h1><p class="page-subtitle">1. Materiales Directos (por pedido) + 2. Insumos y Consumibles (stock mínimo) · Salida manual sin orden y Kardex</p></div>
       <div class="page-actions">
         <button type="button" class="btn btn--outline btn--sm" onclick="openMaterialExitModal()"><i class="fas fa-minus-circle" style="color:#92365e;"></i> Salida Manual</button>
         ${isManager(currentUser) ? `
           <button type="button" class="btn btn--plum btn--sm" onclick="openMaterialRestockModal()"><i class="fas fa-cart-plus"></i> Comprar / Reponer</button>
-          <button type="button" class="btn btn--berry btn--sm" onclick="openMaterialModal(null, '${isConsumableView ? "consumible" : "contable"}')"><i class="fas fa-plus-circle"></i> ${isConsumableView ? "Nuevo Consumible" : "Nuevo Material"}</button>
+          <button type="button" class="btn btn--berry btn--sm" onclick="openMaterialModal(null, '${isConsumableView ? "consumible" : "contable"}')"><i class="fas fa-plus-circle"></i> ${isConsumableView ? "Nuevo Insumo" : "Nuevo Material"}</button>
         ` : ""}
       </div>
     </div>
 
     <div class="kpi-grid">
-      <div class="kpi-card" style="--kpi-accent:#542b5e; cursor:pointer;" onclick="materialsSubTab='contable'; renderApp();"><div class="kpi-icon"><i class="fas fa-boxes-stacked"></i></div><div><div class="kpi-label">Inv. Contable (${contableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(contableCapitalUsd) : `${contableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Capital en mercancía · ${fmtBs(contableCapitalUsd)}` : "Descuento por pedido"}</div></div></div>
-      <div class="kpi-card" style="--kpi-accent:#0284c7; cursor:pointer;" onclick="materialsSubTab='consumibles'; renderApp();"><div class="kpi-icon"><i class="fas fa-bottle-droplet"></i></div><div><div class="kpi-label">Consumibles (${consumableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(consStats.available) : `${consumableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Fondo ${consStats.pct}% ventas (${fmtUsd(consStats.accrued)} - ${fmtUsd(consStats.spent)})` : "Control por stock mínimo"}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#542b5e; cursor:pointer;" onclick="materialsSubTab='contable'; renderApp();"><div class="kpi-icon"><i class="fas fa-boxes-stacked"></i></div><div><div class="kpi-label">Materiales Directos (${contableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(contableCapitalUsd) : `${contableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Capital en materiales · ${fmtBs(contableCapitalUsd)}` : "Descuento por pedido"}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#0284c7; cursor:pointer;" onclick="materialsSubTab='consumibles'; renderApp();"><div class="kpi-icon"><i class="fas fa-bottle-droplet"></i></div><div><div class="kpi-label">Insumos y Consumibles (${consumableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(consStats.available) : `${consumableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Fondo ${consStats.pct}% ventas (${fmtUsd(consStats.accrued)} - ${fmtUsd(consStats.spent)})` : "Control por stock mínimo"}</div></div></div>
       <div class="kpi-card" style="--kpi-accent:#d97706; cursor:pointer;" onclick="materialsSubTab='alertas'; renderApp();"><div class="kpi-icon"><i class="fas fa-triangle-exclamation"></i></div><div><div class="kpi-label">Stock Bajo</div><div class="kpi-value">${lowList.length}</div><div class="kpi-sub">Alertas de reposición</div></div></div>
       <div class="kpi-card" style="--kpi-accent:#f59e0b; cursor:pointer;" onclick="materialsSubTab='compras'; renderApp();"><div class="kpi-icon"><i class="fas fa-cart-shopping"></i></div><div><div class="kpi-label">Lista de Compras</div><div class="kpi-value">${shopPending.length}</div><div class="kpi-sub">Pendientes por comprar</div></div></div>
     </div>
 
     <div class="filter-bar">
-      <button type="button" class="pill-tab ${materialsSubTab === "contable" ? "active" : ""}" onclick="materialsSubTab='contable'; renderApp();"><i class="fas fa-boxes-stacked"></i> Inv. Contable (${contableMats.length})</button>
-      <button type="button" class="pill-tab ${materialsSubTab === "consumibles" ? "active" : ""}" onclick="materialsSubTab='consumibles'; renderApp();"><i class="fas fa-bottle-droplet"></i> Consumibles Taller (${consumableMats.length})</button>
+      <button type="button" class="pill-tab ${materialsSubTab === "contable" ? "active" : ""}" onclick="materialsSubTab='contable'; renderApp();"><i class="fas fa-boxes-stacked"></i> Materiales Directos (${contableMats.length})</button>
+      <button type="button" class="pill-tab ${materialsSubTab === "consumibles" ? "active" : ""}" onclick="materialsSubTab='consumibles'; renderApp();"><i class="fas fa-bottle-droplet"></i> Insumos y Consumibles (${consumableMats.length})</button>
       <button type="button" class="pill-tab ${materialsSubTab === "alertas" ? "active" : ""}" onclick="materialsSubTab='alertas'; renderApp();">Stock Bajo (${lowList.length})</button>
       <button type="button" class="pill-tab ${materialsSubTab === "compras" ? "active" : ""}" onclick="materialsSubTab='compras'; renderApp();"><i class="fas fa-cart-shopping"></i> Compras (${shopPending.length})</button>
       <button type="button" class="pill-tab ${materialsSubTab === "kardex" ? "active" : ""}" onclick="materialsSubTab='kardex'; renderApp();">Kardex (${db.movimientos_materiales.length})</button>
@@ -4277,8 +4583,8 @@ function renderMaterialsScreen() {
     ${isConsumableView ? `
       <div class="alert-banner alert-banner--info" style="margin-bottom:14px;">
         <div style="font-size:12.5px; line-height:1.45;">
-          <strong><i class="fas fa-bottle-droplet" style="color:#0284c7;"></i> Inventario de Taller / Consumibles (Stock Mínimo):</strong>
-          Pinturas, silicón, pega blanca, tintas. No se descuentan por orden ni se mezclan en el capital contable; usa el botón <strong>➖</strong> cuando se acabe una unidad.
+          <strong><i class="fas fa-bottle-droplet" style="color:#0284c7;"></i> Insumos y Consumibles (Control por Stock Mínimo):</strong>
+          Pinturas, silicón, pega blanca, tintas. No se descuentan por orden ni se mezclan con Materiales Directos; usa el botón <strong>➖</strong> cuando se acabe una unidad.
           ${isManager(currentUser) ? `<div style="margin-top:4px;"><strong>Fondo de Reposición (${consStats.pct}% de ventas):</strong> Apartado <span class="mono">${fmtUsd(consStats.accrued)}</span> · Gastado <span class="mono">${fmtUsd(consStats.spent)}</span> · Disponible <strong class="mono" style="color:${consStats.available >= 0 ? "#059669" : "#dc2626"};">${fmtUsd(consStats.available)}</strong></div>` : ""}
         </div>
         ${isManager(currentUser) ? `<button type="button" class="btn btn--outline btn--sm" onclick="openConsumablesReservePercentModal()"><i class="fas fa-percent"></i> Ajustar ${consStats.pct}%</button>` : ""}
@@ -4287,7 +4593,7 @@ function renderMaterialsScreen() {
 
     ${materialsSubTab === "kardex" ? renderMaterialsKardexTable() : materialsSubTab === "compras" ? renderShoppingListTab() : `
       <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
-        <thead><tr><th>${isConsumableView ? "Consumible de Taller (A–Z)" : "Material (A–Z)"}</th><th>Stock</th><th>Mínimo</th>${showMoneyCols ? `<th>Costo Unit.</th><th>Valor</th>` : ""}<th>Ubicación</th><th>Acciones</th></tr></thead>
+        <thead><tr><th>${isConsumableView ? "Insumo / Consumible (A–Z)" : "Material Directo (A–Z)"}</th><th>Stock</th><th>Mínimo</th>${showMoneyCols ? `<th>Costo Unit.</th><th>Valor</th>` : ""}<th>Ubicación</th><th>Acciones</th></tr></thead>
         <tbody id="materials-table-tbody">
           ${renderMaterialsTableRowsHtml(filteredMats)}
         </tbody>
@@ -4430,8 +4736,9 @@ function markShoppingItemPurchasedAndRestock(compraId) {
     if (document.getElementById("sw-buy-fin")?.checked && paid > 0 && isManager(currentUser)) {
       const acc = getBankAccounts()[0];
       const boughtMat = item.material_id ? getMaterialById(item.material_id) : null;
-      const finCat = boughtMat && getMaterialInventoryType(boughtMat) === "consumible" ? "Reposición Consumibles Taller" : "Compra de Materiales";
-      db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra: ${item.cantidad} ${item.unidad} ${item.nombre}`, orden_id: "", codigo_orden: "", monto_usd: paid, monto_bs: round2(paid * (Number(db.config.tasaBcv) || 0)), tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: item.proveedor || "Lista Compras", comprobante_foto: "", registrado_por: currentUser.nombre });
+      const finCat = boughtMat && getMaterialInventoryType(boughtMat) === "consumible" ? "Reposición Insumos y Consumibles" : "Compra de Materiales";
+      const rateNow = getActiveWorkshopRate();
+      db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra: ${item.cantidad} ${item.unidad} ${item.nombre}`, orden_id: "", codigo_orden: "", monto_usd: paid, monto_bs: round2(paid * rateNow), tasa_bcv: rateNow, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: item.proveedor || "Lista Compras", comprobante_foto: "", registrado_por: currentUser.nombre });
     }
     saveDatabase(true, `Compra ${item.nombre}`);
     renderApp();
@@ -4483,17 +4790,17 @@ function openMaterialModal(matId = null, defaultInvType = null) {
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box">
-        <div class="modal-header"><h3><i class="fas ${invType === "consumible" ? "fa-bottle-droplet" : "fa-boxes-stacked"}"></i> ${m ? "Editar Material" : (invType === "consumible" ? "Nuevo Consumible de Taller" : "Nuevo Material Contable")}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-header"><h3><i class="fas ${invType === "consumible" ? "fa-bottle-droplet" : "fa-boxes-stacked"}"></i> ${m ? "Editar Producto" : (invType === "consumible" ? "Nuevo Insumo / Consumible" : "Nuevo Material Directo")}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="mat-form" class="modal-body" onsubmit="saveMaterialFromModal(event, '${m ? m.id_material : ""}')">
           <div class="form-grid">
             <div class="form-field form-field--full">
               <label>Tipo de Inventario *</label>
               <select id="mat-inv-type" class="form-select" onchange="toggleMaterialTypeModalHint()">
-                <option value="contable" ${invType === "contable" ? "selected" : ""}>📦 Inventario Contable (Descuento por pedido / aparece en órdenes)</option>
-                <option value="consumible" ${invType === "consumible" ? "selected" : ""}>🧴 Consumible de Taller (Silicón, tintas, pega · Control por stock mínimo, no aparece en factura)</option>
+                <option value="contable" ${invType === "contable" ? "selected" : ""}>📦 1. Materiales Directos (Descuento por pedido / aparece en órdenes)</option>
+                <option value="consumible" ${invType === "consumible" ? "selected" : ""}>🧴 2. Insumos y Consumibles (Silicón, tintas, pega · Control por stock mínimo, no aparece en factura)</option>
               </select>
             </div>
-            <div class="form-field form-field--full"><label>Nombre del Material *</label><input id="mat-nombre" class="form-input" required placeholder="Ej: Cartulina Opalina 200g / Silicón líquido" value="${escapeHtml(m ? m.nombre : "")}" /></div>
+            <div class="form-field form-field--full"><label>Nombre del Producto *</label><input id="mat-nombre" class="form-input" required placeholder="Ej: Cartulina Opalina 200g / Silicón líquido" value="${escapeHtml(m ? m.nombre : "")}" /></div>
             <div class="form-field"><label>Código</label><input id="mat-codigo" class="form-input mono" placeholder="Ej: PF-200 / CONS-SIL" value="${escapeHtml(m ? m.codigo : "")}" /></div>
             <div class="form-field"><label>Unidad</label><select id="mat-unidad" class="form-select">${getMaterialUnits().map((u) => `<option value="${escapeHtml(u)}" ${(m && m.unidad === u) ? "selected" : ""}>${escapeHtml(u)}</option>`).join("")}</select></div>
             <div class="form-field"><label>Stock Actual</label><input id="mat-stock" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_actual : 0}" /></div>
@@ -4543,7 +4850,7 @@ function saveMaterialFromModal(e, matId) {
     nombre: document.getElementById("mat-nombre").value.trim(),
     codigo: document.getElementById("mat-codigo").value.trim().toUpperCase(),
     tipo_inventario: invType,
-    categoria: invType === "consumible" ? "Consumible Taller" : "Inventario Contable",
+    categoria: invType === "consumible" ? "Insumos y Consumibles" : "Materiales Directos",
     unidad: document.getElementById("mat-unidad").value,
     stock_actual: Number(document.getElementById("mat-stock").value) || 0,
     stock_minimo: Number(document.getElementById("mat-min").value) || 0,
@@ -4613,8 +4920,9 @@ function confirmMaterialRestock(e) {
   db.movimientos_materiales.unshift({ id_mov_mat: "MM-" + Date.now(), fecha_hora: getLocalDateTimeISO(), material_id: mat.id_material, material_nombre: mat.nombre, tipo: "compra", cantidad: qty, unidad: mat.unidad, costo_unitario: uCost, costo_total: tot, orden_id: "", codigo_orden: "", motivo: document.getElementById("res-note").value.trim() || "Reposición", usuario_nombre: currentUser.nombre, stock_resultante: mat.stock_actual });
   if (document.getElementById("res-to-finance")?.checked && tot > 0) {
     const acc = getBankAccounts().find((a) => a.id === document.getElementById("res-account").value) || getBankAccounts()[0];
-    const finCat = getMaterialInventoryType(mat) === "consumible" ? "Reposición Consumibles Taller" : "Compra de Materiales";
-    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra ${qty} ${mat.unidad} ${mat.nombre}`, orden_id: "", codigo_orden: "", monto_usd: tot, monto_bs: round2(tot * (Number(db.config.tasaBcv) || 0)), tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: document.getElementById("res-note").value.trim() || "Compra", comprobante_foto: "", registrado_por: currentUser.nombre });
+    const finCat = getMaterialInventoryType(mat) === "consumible" ? "Reposición Insumos y Consumibles" : "Compra de Materiales";
+    const rateNow = getActiveWorkshopRate();
+    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra ${qty} ${mat.unidad} ${mat.nombre}`, orden_id: "", codigo_orden: "", monto_usd: tot, monto_bs: round2(tot * rateNow), tasa_bcv: rateNow, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: document.getElementById("res-note").value.trim() || "Compra", comprobante_foto: "", registrado_por: currentUser.nombre });
   }
   saveDatabase(true, `Compra ${mat.nombre}`);
   closeModal();
@@ -4635,7 +4943,7 @@ function openMaterialExitModal(preselectId = "") {
         <div class="modal-header"><h3><i class="fas fa-minus-circle"></i> Salida Manual / Movimiento de Stock</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="mat-exit-form" class="modal-body" onsubmit="confirmMaterialExitModal(event)">
           <div class="form-field">
-            <label>Material / Consumible (A–Z) *</label>
+            <label>Material Directo / Insumo (A–Z) *</label>
             <select id="exit-mat-id" class="form-select" onchange="updateMaterialExitPreview()">
               ${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === selectedMat.id_material ? "selected" : ""}>${getMaterialInventoryType(m) === "consumible" ? "🧴 " : "📦 "}${escapeHtml(formatMaterialPickerLabel(m))} (${m.stock_actual} ${escapeHtml(m.unidad)})</option>`).join("")}
             </select>
@@ -4788,253 +5096,1743 @@ function removeCustomListItem(key, idx) {
 }
 
 /* ============================================================================
-   12. FINANZAS COMPLETAS (CAJAS + TRANSFERENCIAS + CXC + CXP + RENTABILIDAD)
+   12. FINANZAS COMPLETAS — SISTEMA CONTABLE ESTILO RENACER (v4.2)
+   - Multi-tasa: Tasa Manual Fija + BCV € + BCV $ + Paralelo/Binance
+   - Calculadora en vivo Bs → $ en todos los formularios financieros
+   - Saldos Líquidos Globales por Cuenta + Saldo Inicial (sin inflar ingresos)
+   - Libro Diario con búsqueda viva, filtros múltiples, Desktop + Tarjetas Móvil
+   - Edición y Eliminación con reconciliación automática de Órdenes / CxC / CxP
+   - Matriz Editable de Categorías + Combobox buscable con creación en vivo
+   - Transferencias entre Cuentas con monto diferencial y hasta 2 fotos soporte
+   - Cuentas por Cobrar (Órdenes + Préstamos/Migradas) y Cuentas por Pagar
+   - Informes Ejecutivos por Categoría, Rentabilidad, Extracto PDF y CSV
    ============================================================================ */
+
+/* --- CALCULADORA EN VIVO BOLÍVARES (Bs.) → DÓLARES ($) --- */
+function parseFlexibleBsExpression(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return 0;
+  s = s.replace(/bs\.?|ves|\s+/gi, "");
+  // Permitir sumas y restas simples: "12000+3500" o "15.420,50+800,25"
+  const tokens = s.match(/[+-]?[^+-]+/g);
+  if (!tokens) return 0;
+  let total = 0;
+  for (const tok of tokens) {
+    let sign = 1;
+    let part = tok;
+    if (part.startsWith("-")) { sign = -1; part = part.slice(1); }
+    else if (part.startsWith("+")) { part = part.slice(1); }
+    part = part.replace(/[^0-9.,]/g, "");
+    if (!part) continue;
+    const hasComma = part.includes(",");
+    const hasDot = part.includes(".");
+    if (hasComma && hasDot) {
+      if (part.lastIndexOf(",") > part.lastIndexOf(".")) {
+        part = part.replace(/\./g, "").replace(",", ".");
+      } else {
+        part = part.replace(/,/g, "");
+      }
+    } else if (hasComma) {
+      const idx = part.lastIndexOf(",");
+      const decimals = part.length - idx - 1;
+      part = decimals === 3 && part.split(",").length > 2 ? part.replace(/,/g, "") : part.replace(",", ".");
+    } else if (hasDot) {
+      const parts = part.split(".");
+      if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3 && parts[0].length <= 3)) {
+        part = part.replace(/\./g, "");
+      }
+    }
+    const n = parseFloat(part);
+    if (Number.isFinite(n)) total += sign * n;
+  }
+  return Math.max(0, round2(total));
+}
+
+function renderBsToUsdCalculatorWidget(prefix, targetUsdInputId, targetConceptInputId = "") {
+  const cfg = (db && db.config) || {};
+  const activeRate = getActiveWorkshopRate();
+  const manual = Number(cfg.tasaManual) || 0;
+  const eur = Number(cfg.tasaBcv) || 0;
+  const usd = Number(cfg.tasaBcvUsd) || 0;
+  const bin = Number(cfg.tasaBinance) || 0;
+  return `
+    <div id="bs-calc-panel-${prefix}" class="bs-calc-panel hidden">
+      <div class="bs-calc-header">
+        <span class="bs-calc-title"><i class="fas fa-calculator"></i> Calculadora Bolívares (Bs.) → Dólares ($)</span>
+        <div class="bs-calc-chips">
+          ${manual > 0 ? `<button type="button" class="bs-calc-rate-chip bs-calc-rate-chip--manual" onclick="setBsCalcRate('${prefix}', ${manual}, '${targetUsdInputId}')">★ Manual ${manual.toFixed(2)}</button>` : ""}
+          ${eur > 0 ? `<button type="button" class="bs-calc-rate-chip" onclick="setBsCalcRate('${prefix}', ${eur}, '${targetUsdInputId}')">BCV € ${eur.toFixed(2)}</button>` : ""}
+          ${usd > 0 ? `<button type="button" class="bs-calc-rate-chip" onclick="setBsCalcRate('${prefix}', ${usd}, '${targetUsdInputId}')">BCV $ ${usd.toFixed(2)}</button>` : ""}
+          ${bin > 0 ? `<button type="button" class="bs-calc-rate-chip" onclick="setBsCalcRate('${prefix}', ${bin}, '${targetUsdInputId}')">Binance ${bin.toFixed(2)}</button>` : ""}
+        </div>
+      </div>
+      <div class="form-grid" style="margin-top:8px;">
+        <div class="form-field">
+          <label>Monto en Bolívares (acepta + y comas)</label>
+          <input type="text" id="bs-calc-bs-${prefix}" class="form-input mono" placeholder="Ej: 15.420,50 o 12000+3500" oninput="recalcBsToUsd('${prefix}', '${targetUsdInputId}')" />
+        </div>
+        <div class="form-field">
+          <label>Tasa aplicada (Bs / $)</label>
+          <input type="number" step="0.01" min="0.01" id="bs-calc-rate-${prefix}" class="form-input mono" value="${activeRate > 0 ? activeRate.toFixed(2) : ""}" placeholder="Ej: 65.00" oninput="recalcBsToUsd('${prefix}', '${targetUsdInputId}')" />
+        </div>
+      </div>
+      <div class="bs-calc-result-row">
+        <div>
+          <span style="font-size:11.5px; color:var(--text-muted); font-weight:700;">Equivalente USD:</span>
+          <span id="bs-calc-res-${prefix}" class="bs-calc-result-val">$0.00</span>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          ${targetConceptInputId ? `<button type="button" class="btn btn--outline btn--xs" onclick="appendBsCalcNoteToConcept('${prefix}', '${targetConceptInputId}')" title="Agrega referencia (Bs. X @ Y) al concepto/nota"><i class="fas fa-note-sticky"></i> + Nota Bs</button>` : ""}
+          <button type="button" class="btn btn--outline btn--xs" onclick="toggleBsUsdCalc('${prefix}')">Ocultar</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function toggleBsUsdCalc(prefix) {
+  const panel = document.getElementById(`bs-calc-panel-${prefix}`);
+  if (!panel) return;
+  const willShow = panel.classList.contains("hidden");
+  panel.classList.toggle("hidden", !willShow);
+  if (willShow) {
+    const inp = document.getElementById(`bs-calc-bs-${prefix}`);
+    if (inp) setTimeout(() => inp.focus(), 50);
+  }
+}
+
+function setBsCalcRate(prefix, rateVal, targetUsdInputId) {
+  const rInp = document.getElementById(`bs-calc-rate-${prefix}`);
+  if (rInp && Number(rateVal) > 0) {
+    rInp.value = Number(rateVal).toFixed(2);
+    recalcBsToUsd(prefix, targetUsdInputId);
+  }
+}
+
+function recalcBsToUsd(prefix, targetUsdInputId) {
+  const bsRaw = document.getElementById(`bs-calc-bs-${prefix}`)?.value || "";
+  const rate = Number(document.getElementById(`bs-calc-rate-${prefix}`)?.value || 0);
+  const bsVal = parseFlexibleBsExpression(bsRaw);
+  const usdVal = bsVal > 0 && rate > 0 ? round2(bsVal / rate) : 0;
+  const resEl = document.getElementById(`bs-calc-res-${prefix}`);
+  if (resEl) resEl.textContent = fmtUsd(usdVal);
+  const target = document.getElementById(targetUsdInputId);
+  if (target && usdVal > 0) {
+    target.value = usdVal.toFixed(2);
+    target.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+}
+
+function appendBsCalcNoteToConcept(prefix, targetConceptInputId) {
+  const bsRaw = document.getElementById(`bs-calc-bs-${prefix}`)?.value || "";
+  const rate = Number(document.getElementById(`bs-calc-rate-${prefix}`)?.value || 0);
+  const bsVal = parseFlexibleBsExpression(bsRaw);
+  if (bsVal <= 0 || rate <= 0) { showToast("Ingresa un monto en Bs y una tasa válida primero.", "warn"); return; }
+  const target = document.getElementById(targetConceptInputId);
+  if (!target) return;
+  const note = `(Bs. ${bsVal.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} @ ${rate.toFixed(2)})`;
+  const cur = String(target.value || "").trim();
+  target.value = cur ? `${cur} ${note}` : note;
+  target.dispatchEvent(new Event("input", { bubbles: true }));
+  showToast("Nota en Bolívares agregada.", "ok");
+}
+
+/* --- RECONCILIACIÓN AUTOMÁTICA DE SALDOS (ÓRDENES / CXC MANUAL / CXP) --- */
+function reconcileOrderBalanceFromLedger(orderId) {
+  if (!orderId) return false;
+  const o = getOrderById(orderId);
+  if (!o) return false;
+  const totalPaid = round2((db.finanzas || [])
+    .filter((m) => m && m.orden_id === orderId && m.tipo === "ingreso" && !isTransferMovement(m))
+    .reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  o.monto_abonado = totalPaid;
+  o.ultima_actualizacion = getLocalDateTimeISO();
+  recalcOrderFinancials(o);
+  return true;
+}
+
+function reconcileManualCxcFromLedger(cxcId) {
+  if (!cxcId) return false;
+  const cxc = getManualReceivables().find((c) => c.id_cxc === cxcId);
+  if (!cxc) return false;
+  const totalCollected = round2((db.finanzas || [])
+    .filter((m) => m && m.orden_id === cxcId && m.tipo === "ingreso" && !isTransferMovement(m))
+    .reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  cxc.monto_abonado = totalCollected;
+  cxc.saldo_pendiente = Math.max(0, round2((Number(cxc.monto_total) || 0) - totalCollected));
+  cxc.estado = cxc.saldo_pendiente <= 0.01 ? "cobrada" : "activa";
+  return true;
+}
+
+function reconcileCxpFromLedger(cxpId) {
+  if (!cxpId) return false;
+  const cxp = (db.cuentas_por_pagar || []).find((c) => c.id_cxp === cxpId);
+  if (!cxp) return false;
+  const totalPaid = round2((db.finanzas || [])
+    .filter((m) => m && m.orden_id === cxpId && m.tipo === "egreso" && !isTransferMovement(m))
+    .reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  cxp.monto_abonado = totalPaid;
+  cxp.saldo_pendiente = Math.max(0, round2((Number(cxp.monto_total) || 0) - totalPaid));
+  cxp.estado = cxp.saldo_pendiente <= 0.01 ? "pagada" : (totalPaid > 0 ? "parcial" : "pendiente");
+  return true;
+}
+
+/* --- MOTOR DE FILTRADO, BÚSQUEDA VIVA, DESKTOP + MÓVIL Y EXTRACTOS DEL LIBRO DIARIO --- */
+function getLedgerWeekRange() {
+  const now = new Date();
+  const day = now.getDay();
+  const diffMon = day === 0 ? -6 : 1 - day;
+  const mon = new Date(now.getTime() + diffMon * 86400000);
+  const sun = new Date(mon.getTime() + 6 * 86400000);
+  const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return { from: fmt(mon), to: fmt(sun) };
+}
+
+function getLedgerFilteredMovements() {
+  let list = (db && Array.isArray(db.finanzas) ? db.finanzas : []).slice();
+  const effFrom = ledgerWeekOnly ? getLedgerWeekRange().from : (ledgerDateFrom || globalDateFrom || "");
+  const effTo = ledgerWeekOnly ? getLedgerWeekRange().to : (ledgerDateTo || globalDateTo || "");
+
+  if (effFrom || effTo) {
+    list = list.filter((m) => {
+      const d = String(m.fecha_hora || "").slice(0, 10);
+      if (!d) return true;
+      if (effFrom && d < effFrom) return false;
+      if (effTo && d > effTo) return false;
+      return true;
+    });
+  }
+
+  if (ledgerTypeFilter === "ingreso") {
+    list = list.filter((m) => m.tipo === "ingreso" && !isNonOperatingMovement(m));
+  } else if (ledgerTypeFilter === "egreso") {
+    list = list.filter((m) => m.tipo === "egreso" && !isNonOperatingMovement(m));
+  } else if (ledgerTypeFilter === "saldo_inicial") {
+    list = list.filter((m) => isInitialBalanceMovement(m));
+  } else if (ledgerTypeFilter === "transferencia") {
+    list = list.filter((m) => isTransferMovement(m));
+  }
+
+  if (ledgerAccountFilter !== "all") {
+    const accObj = findBankAccountById(ledgerAccountFilter);
+    list = list.filter((m) => m.cuenta_id === ledgerAccountFilter || (accObj && normalizeText(m.cuenta_nombre) === normalizeText(accObj.nombre)));
+  }
+
+  if (ledgerCategoryFilter !== "all") {
+    list = list.filter((m) => normalizeText(m.categoria || "") === normalizeText(ledgerCategoryFilter));
+  }
+
+  if (ledgerClientFilter !== "all") {
+    const cli = (db.clientes || []).find((c) => c.id_cliente === ledgerClientFilter);
+    const cliNorm = cli ? normalizeText(cli.nombre) : "";
+    const cliOrderIds = new Set((db.ordenes || []).filter((o) => o.cliente_id === ledgerClientFilter || (cliNorm && normalizeText(o.nombre_cliente) === cliNorm)).map((o) => o.id_orden));
+    list = list.filter((m) => (m.orden_id && cliOrderIds.has(m.orden_id)) || (cliNorm && normalizeText(m.concepto || "").includes(cliNorm)));
+  }
+
+  const q = normalizeText(ledgerSearchQuery || globalSearchQuery || "");
+  if (q) {
+    list = list.filter((m) => normalizeText(`${m.fecha_hora} ${m.categoria} ${m.concepto} ${m.cuenta_nombre} ${cleanDisplayReference(m.referencia)} ${m.codigo_orden} ${m.registrado_por} ${m.monto_usd}`).includes(q));
+  }
+
+  list.sort((a, b) => {
+    const da = String(a.fecha_hora || "");
+    const dbStr = String(b.fecha_hora || "");
+    if (da !== dbStr) return ledgerSortOrder === "asc" ? da.localeCompare(dbStr) : dbStr.localeCompare(da);
+    return ledgerSortOrder === "asc"
+      ? String(a.id_movimiento || "").localeCompare(String(b.id_movimiento || ""))
+      : String(b.id_movimiento || "").localeCompare(String(a.id_movimiento || ""));
+  });
+
+  return list;
+}
+
+function toggleLedgerWeekFilter() {
+  ledgerWeekOnly = !ledgerWeekOnly;
+  if (ledgerWeekOnly) {
+    const wk = getLedgerWeekRange();
+    ledgerDateFrom = wk.from;
+    ledgerDateTo = wk.to;
+  } else {
+    ledgerDateFrom = "";
+    ledgerDateTo = "";
+  }
+  renderApp();
+}
+
+function toggleLedgerSortOrder() {
+  ledgerSortOrder = ledgerSortOrder === "desc" ? "asc" : "desc";
+  renderApp();
+}
+
+function resetLedgerFilters() {
+  ledgerSearchQuery = "";
+  ledgerTypeFilter = "all";
+  ledgerAccountFilter = "all";
+  ledgerCategoryFilter = "all";
+  ledgerClientFilter = "all";
+  ledgerDateFrom = "";
+  ledgerDateTo = "";
+  ledgerWeekOnly = false;
+  ledgerSortOrder = "desc";
+  renderApp();
+}
+
+function filterLedgerByAccount(accId) {
+  financesSubTab = "diario";
+  ledgerAccountFilter = ledgerAccountFilter === accId ? "all" : accId;
+  renderApp();
+}
+
+function buildLedgerFilteredSummaryHtml(rows) {
+  const ing = round2(rows.filter((m) => m.tipo === "ingreso" && !isNonOperatingMovement(m)).reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  const egr = round2(rows.filter((m) => m.tipo === "egreso" && !isNonOperatingMovement(m)).reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  const trfCount = rows.filter((m) => isTransferMovement(m)).length;
+  const initSum = round2(rows.filter((m) => isInitialBalanceMovement(m)).reduce((s, m) => s + (m.tipo === "ingreso" ? 1 : -1) * (Number(m.monto_usd) || 0), 0));
+  const neto = round2(ing - egr);
+  return `
+    <div class="ledger-summary-banner">
+      <div class="ledger-summary-metrics">
+        <span><strong>${rows.length}</strong> mov.</span>
+        <span style="color:#059669;">Ing. Operativos: <strong class="mono">+${fmtUsd(ing)}</strong></span>
+        <span style="color:#dc2626;">Egr. Operativos: <strong class="mono">-${fmtUsd(egr)}</strong></span>
+        <span style="color:var(--text-brand);">Neto Operativo: <strong class="mono">${neto >= 0 ? "+" : "-"}${fmtUsd(Math.abs(neto))}</strong> <small>(${fmtBs(Math.abs(neto))})</small></span>
+        ${initSum !== 0 ? `<span style="color:#0284c7;">Saldos Iniciales: <strong class="mono">${fmtUsd(initSum)}</strong></span>` : ""}
+        ${trfCount > 0 ? `<span style="color:#7c3aed;">Transferencias: <strong>${trfCount}</strong></span>` : ""}
+      </div>
+      <div class="ledger-summary-lock-note"><i class="fas fa-lock"></i> Saldos de cuentas arriba siempre muestran el acumulado real global.</div>
+    </div>
+  `;
+}
+
+function buildLedgerDesktopRowsHtml(rows) {
+  if (!rows.length) {
+    return `<tr><td colspan="7" style="text-align:center; padding:28px; color:var(--text-muted);">No hay movimientos que coincidan con los filtros actuales.</td></tr>`;
+  }
+  const rate = getActiveWorkshopRate();
+  return rows.map((m) => {
+    const isIng = m.tipo === "ingreso";
+    const isTrf = isTransferMovement(m);
+    const isInit = isInitialBalanceMovement(m);
+    const acc = findBankAccountById(m.cuenta_id);
+    const accName = acc ? acc.nombre : (m.cuenta_nombre || m.cuenta_id || "Caja");
+    const accCur = acc ? acc.moneda : "USD";
+    const photos = getMovementPhotos(m);
+    const cleanRef = cleanDisplayReference(m.referencia);
+    const badgeHtml = isTrf
+      ? `<span class="badge badge--transfer"><i class="fas fa-right-left"></i> ${isIng ? "TRF ENTRADA" : "TRF SALIDA"}</span>`
+      : isInit
+        ? `<span class="badge badge--info"><i class="fas fa-flag-checkered"></i> SALDO INICIAL</span>`
+        : `<span class="badge ${isIng ? "badge--ok" : "badge--danger"}"><i class="fas ${isIng ? "fa-arrow-down" : "fa-arrow-up"}"></i> ${isIng ? "Ingreso" : "Egreso"}</span>`;
+    const amtColor = isTrf || isInit ? "#0284c7" : (isIng ? "#059669" : "#dc2626");
+    const photoBtn = photos.length
+      ? `<button type="button" class="btn btn--outline btn--xs" onclick="openLightbox('', 'Comprobante ${escapeHtml(m.id_movimiento)}', ${JSON.stringify(photos).replace(/"/g, "&quot;")}, 0)" title="Ver ${photos.length} foto(s) comprobante"><i class="fas fa-camera"></i>${photos.length > 1 ? ` <b>${photos.length}</b>` : ""}</button>`
+      : "";
+    return `
+      <tr>
+        <td class="mono" style="font-size:11.5px; white-space:nowrap;">${escapeHtml(m.fecha_hora || "")}</td>
+        <td style="white-space:nowrap;">${badgeHtml}</td>
+        <td>
+          <div style="font-weight:700; font-size:13px;">${escapeHtml(m.concepto || "")}</div>
+          <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">
+            <span style="font-weight:700; color:var(--text-secondary);">${escapeHtml(m.categoria || "General")}</span>
+            ${m.codigo_orden ? ` · <span class="order-code-tag" style="padding:1px 6px; font-size:10px;">#${escapeHtml(m.codigo_orden)}</span>` : ""}
+            ${cleanRef ? ` · Ref: ${escapeHtml(cleanRef)}` : ""}
+            ${m.registrado_por ? ` · ${escapeHtml(m.registrado_por)}` : ""}
+          </div>
+        </td>
+        <td style="white-space:nowrap;">
+          <span class="bank-badge ${accCur === "VES" ? "bank-badge--ves" : "bank-badge--usd"}">
+            <i class="fas ${accCur === "VES" ? "fa-mobile-screen" : "fa-dollar-sign"}"></i> ${escapeHtml(accName)}
+          </span>
+        </td>
+        <td class="mono" style="text-align:right; white-space:nowrap;">
+          <div style="font-weight:800; font-size:13.5px; color:${amtColor};">${isIng ? "+" : "-"}${fmtUsd(m.monto_usd)}</div>
+          <div style="font-size:10.5px; color:var(--text-muted);">${fmtBs(m.monto_usd, m.tasa_bcv > 0 ? m.tasa_bcv : rate)}</div>
+        </td>
+        <td style="white-space:nowrap;">${photoBtn || `<span style="color:var(--text-muted); font-size:11px;">—</span>`}</td>
+        <td style="white-space:nowrap;">
+          <div style="display:flex; gap:5px;">
+            <button type="button" class="btn btn--outline btn--xs" onclick="openEditFinanceMovementModal('${escapeHtml(m.id_movimiento)}')" title="Editar movimiento"><i class="fas fa-pen"></i></button>
+            <button type="button" class="btn btn--danger btn--xs" onclick="deleteFinanceMove('${escapeHtml(m.id_movimiento)}')" title="Eliminar movimiento"><i class="fas fa-trash"></i></button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function buildLedgerMobileCardsHtml(rows) {
+  if (!rows.length) {
+    return `<div class="card" style="text-align:center; padding:26px; color:var(--text-muted);">No hay movimientos con los filtros actuales.</div>`;
+  }
+  const rate = getActiveWorkshopRate();
+  return rows.map((m) => {
+    const isIng = m.tipo === "ingreso";
+    const isTrf = isTransferMovement(m);
+    const isInit = isInitialBalanceMovement(m);
+    const acc = findBankAccountById(m.cuenta_id);
+    const accName = acc ? acc.nombre : (m.cuenta_nombre || m.cuenta_id || "Caja");
+    const accCur = acc ? acc.moneda : "USD";
+    const photos = getMovementPhotos(m);
+    const cleanRef = cleanDisplayReference(m.referencia);
+    const amtColor = isTrf || isInit ? "#0284c7" : (isIng ? "#059669" : "#dc2626");
+    const badgeHtml = isTrf
+      ? `<span class="badge badge--transfer"><i class="fas fa-right-left"></i> ${isIng ? "TRF +" : "TRF −"}</span>`
+      : isInit
+        ? `<span class="badge badge--info">SALDO INI</span>`
+        : `<span class="badge ${isIng ? "badge--ok" : "badge--danger"}">${isIng ? "Ingreso" : "Egreso"}</span>`;
+    return `
+      <div class="ledger-mobile-card">
+        <div class="ledger-mobile-top">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            ${badgeHtml}
+            <span class="bank-badge ${accCur === "VES" ? "bank-badge--ves" : "bank-badge--usd"}">${escapeHtml(accName)}</span>
+          </div>
+          <div class="mono" style="text-align:right;">
+            <div style="font-weight:800; font-size:15px; color:${amtColor};">${isIng ? "+" : "-"}${fmtUsd(m.monto_usd)}</div>
+            <div style="font-size:10.5px; color:var(--text-muted);">${fmtBs(m.monto_usd, m.tasa_bcv > 0 ? m.tasa_bcv : rate)}</div>
+          </div>
+        </div>
+        <div style="font-weight:700; font-size:13.5px; margin-top:6px;">${escapeHtml(m.concepto || "")}</div>
+        <div style="font-size:11.5px; color:var(--text-muted); margin-top:3px;">
+          <strong>${escapeHtml(m.categoria || "General")}</strong>${cleanRef ? ` · Ref: ${escapeHtml(cleanRef)}` : ""}${m.codigo_orden ? ` · #${escapeHtml(m.codigo_orden)}` : ""}
+        </div>
+        <div class="ledger-mobile-foot">
+          <span class="mono" style="font-size:11px; color:var(--text-muted);">${escapeHtml(m.fecha_hora || "")} · ${escapeHtml(m.registrado_por || "")}</span>
+          <div style="display:flex; gap:5px;">
+            ${photos.length ? `<button type="button" class="btn btn--outline btn--xs" onclick="openLightbox('', 'Comprobante', ${JSON.stringify(photos).replace(/"/g, "&quot;")}, 0)"><i class="fas fa-camera"></i>${photos.length > 1 ? ` ${photos.length}` : ""}</button>` : ""}
+            <button type="button" class="btn btn--outline btn--xs" onclick="openEditFinanceMovementModal('${escapeHtml(m.id_movimiento)}')"><i class="fas fa-pen"></i></button>
+            <button type="button" class="btn btn--danger btn--xs" onclick="deleteFinanceMove('${escapeHtml(m.id_movimiento)}')"><i class="fas fa-trash"></i></button>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function onLedgerSearchInput(val) {
+  ledgerSearchQuery = String(val || "");
+  const clr = document.getElementById("ledger-search-clear");
+  if (clr) clr.classList.toggle("hidden", !ledgerSearchQuery.trim());
+  const rows = getLedgerFilteredMovements();
+  const sumEl = document.getElementById("ledger-filtered-summary");
+  const tbody = document.getElementById("ledger-desktop-tbody");
+  const mob = document.getElementById("ledger-mobile-list");
+  if (sumEl) sumEl.innerHTML = buildLedgerFilteredSummaryHtml(rows);
+  if (tbody) tbody.innerHTML = buildLedgerDesktopRowsHtml(rows);
+  if (mob) mob.innerHTML = buildLedgerMobileCardsHtml(rows);
+}
+
+function clearLedgerSearch() {
+  ledgerSearchQuery = "";
+  const inp = document.getElementById("ledger-search-input");
+  if (inp) { inp.value = ""; inp.focus(); }
+  onLedgerSearchInput("");
+}
+
+function printFilteredLedgerExtract() {
+  const rows = getLedgerFilteredMovements();
+  const rate = getActiveWorkshopRate();
+  const labels = [];
+  if (ledgerTypeFilter !== "all") labels.push(`Tipo: ${ledgerTypeFilter.toUpperCase()}`);
+  if (ledgerAccountFilter !== "all") {
+    const ba = findBankAccountById(ledgerAccountFilter);
+    labels.push(`Cuenta: ${ba ? ba.nombre : ledgerAccountFilter}`);
+  }
+  if (ledgerCategoryFilter !== "all") labels.push(`Categoría: ${ledgerCategoryFilter}`);
+  if (ledgerClientFilter !== "all") {
+    const cl = (db.clientes || []).find((c) => c.id_cliente === ledgerClientFilter);
+    labels.push(`Cliente: ${cl ? cl.nombre : ledgerClientFilter}`);
+  }
+  const fFrom = ledgerWeekOnly ? getLedgerWeekRange().from : (ledgerDateFrom || globalDateFrom);
+  const fTo = ledgerWeekOnly ? getLedgerWeekRange().to : (ledgerDateTo || globalDateTo);
+  if (fFrom || fTo) labels.push(`Fechas: ${fFrom || "Inicio"} al ${fTo || "Hoy"}`);
+  if (ledgerSearchQuery.trim()) labels.push(`Búsqueda: "${ledgerSearchQuery.trim()}"`);
+
+  const sumIng = round2(rows.filter((m) => m.tipo === "ingreso" && !isNonOperatingMovement(m)).reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  const sumEgr = round2(rows.filter((m) => m.tipo === "egreso" && !isNonOperatingMovement(m)).reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  const netVal = round2(sumIng - sumEgr);
+  const logoAbs = new URL("./logo_bauhaus.jpg", window.location.href).href;
+
+  const html = `<!doctype html><html lang="es"><head><meta charset="UTF-8" /><title>Extracto Libro Diario — Bauhaus Craft</title>
+    <style>
+      body{font-family:'Segoe UI',Arial,sans-serif;color:#26172b;margin:20px;font-size:12.5px}
+      .top{display:flex;justify-content:space-between;align-items:center;border-bottom:3px solid #542b5e;padding-bottom:10px;margin-bottom:12px;gap:12px}
+      .brand{display:flex;align-items:center;gap:12px}
+      .brand img{width:52px;height:52px;border-radius:12px;object-fit:cover;border:2px solid #a66aa8}
+      .filters,.summary{background:#f9f6fb;border:1px solid #d9c4e2;border-radius:8px;padding:8px 12px;margin-bottom:10px;font-size:12px}
+      .summary{display:flex;gap:16px;flex-wrap:wrap}
+      table{width:100%;border-collapse:collapse}
+      th,td{border:1px solid #d9c4e2;padding:6px 8px;text-align:left;vertical-align:top}
+      th{background:#542b5e;color:#fff;font-size:11px;text-transform:uppercase}
+      @media print{.no-print{display:none!important}body{margin:10px}}
+    </style></head><body>
+    <div class="top">
+      <div class="brand"><img src="${logoAbs}" /><div><div style="font-size:17px;font-weight:900;color:#542b5e;">BAUHAUS CRAFT — EXTRACTO DE LIBRO DIARIO</div><div style="font-size:11px;color:#7c6883;">Generado el ${escapeHtml(getLocalDateTimeISO())} · Tasa ${escapeHtml(getActiveRateLabel())}: Bs. ${rate.toFixed(2)}</div></div></div>
+      <div class="no-print"><button type="button" onclick="window.print()" style="padding:7px 14px;font-weight:800;background:#542b5e;color:#fff;border:none;border-radius:8px;cursor:pointer;">Imprimir / PDF</button></div>
+    </div>
+    <div class="filters"><strong>Filtro aplicado:</strong> ${escapeHtml(labels.length ? labels.join(" · ") : "Todos los movimientos registrados")}</div>
+    <div class="summary">
+      <span><strong>Movimientos:</strong> ${rows.length}</span>
+      <span><strong>Ingresos Operativos:</strong> <strong style="color:#059669;">+${fmtUsd(sumIng)}</strong></span>
+      <span><strong>Egresos Operativos:</strong> <strong style="color:#dc2626;">-${fmtUsd(sumEgr)}</strong></span>
+      <span><strong>Balance Neto:</strong> <strong>${netVal >= 0 ? "+" : "-"}${fmtUsd(Math.abs(netVal))}</strong> (${fmtBs(Math.abs(netVal))})</span>
+    </div>
+    <table><thead><tr><th>Fecha</th><th>Tipo</th><th>Concepto / Categoría</th><th>Cuenta</th><th style="text-align:right;">Monto ($)</th></tr></thead><tbody>
+      ${rows.length ? rows.map((m) => {
+        const isIng = m.tipo === "ingreso";
+        const isTrf = isTransferMovement(m);
+        const isInit = isInitialBalanceMovement(m);
+        const acc = findBankAccountById(m.cuenta_id);
+        const tipoTxt = isTrf ? (isIng ? "TRF +" : "TRF -") : isInit ? "SALDO INI" : (isIng ? "INGRESO" : "EGRESO");
+        const color = isTrf || isInit ? "#0284c7" : (isIng ? "#059669" : "#dc2626");
+        const ref = cleanDisplayReference(m.referencia);
+        return `<tr><td style="white-space:nowrap;">${escapeHtml(m.fecha_hora)}</td><td style="font-weight:700;white-space:nowrap;">${tipoTxt}</td><td><strong>${escapeHtml(m.concepto)}</strong><div style="font-size:11px;color:#64748b;">${escapeHtml(m.categoria || "General")}${ref ? ` · Ref: ${escapeHtml(ref)}` : ""}</div></td><td style="white-space:nowrap;">${escapeHtml(acc ? acc.nombre : (m.cuenta_nombre || m.cuenta_id))}</td><td style="text-align:right;font-family:monospace;font-weight:800;color:${color};white-space:nowrap;">${isIng ? "+" : "-"}${fmtUsd(m.monto_usd)}</td></tr>`;
+      }).join("") : `<tr><td colspan="5" style="text-align:center;padding:18px;color:#64748b;">Sin movimientos.</td></tr>`}
+    </tbody></table>
+    <script>window.onload=function(){setTimeout(function(){window.print();},320);};</script>
+    </body></html>`;
+  const win = window.open("", "_blank");
+  if (!win) { showToast("Permite las ventanas emergentes para imprimir o guardar el PDF.", "warn"); return; }
+  win.document.write(html);
+  win.document.close();
+}
+
+function exportFilteredLedgerCsv() {
+  const rows = getLedgerFilteredMovements();
+  const esc = (v) => `"${String(v === undefined || v === null ? "" : v).replace(/"/g, '""')}"`;
+  const header = ["Fecha_Hora", "Tipo", "Clasificacion", "Categoria", "Concepto", "Cuenta", "Monto_USD", "Monto_Bs", "Tasa", "Referencia", "Orden", "Registrado_Por"];
+  const lines = [header.map(esc).join(",")];
+  rows.forEach((m) => {
+    const acc = findBankAccountById(m.cuenta_id);
+    const clasif = isTransferMovement(m) ? "Transferencia" : isInitialBalanceMovement(m) ? "Saldo Inicial" : "Operativo";
+    lines.push([
+      m.fecha_hora, m.tipo, clasif, m.categoria, m.concepto,
+      acc ? acc.nombre : (m.cuenta_nombre || m.cuenta_id),
+      Number(m.monto_usd || 0).toFixed(2),
+      Number(m.monto_bs || 0).toFixed(2),
+      Number(m.tasa_bcv || getActiveWorkshopRate() || 0).toFixed(2),
+      cleanDisplayReference(m.referencia),
+      m.codigo_orden || "",
+      m.registrado_por || ""
+    ].map(esc).join(","));
+  });
+  const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `BauhausCraft_LibroDiario_${getTodayISO()}.csv`;
+  a.click();
+  showToast(`CSV exportado (${rows.length} movimientos).`, "ok");
+}
+
+/* --- PANTALLA PRINCIPAL DE FINANZAS (5 KPIs + CAJAS GLOBALES + 4 PESTAÑAS) --- */
 function renderFinancesScreen() {
-  const accounts = getBankAccounts();
-  const totalDisp = accounts.reduce((s, a) => s + Math.max(0, getAccountBalance(a.id)), 0);
-  const movs = (db.finanzas || []).filter((m) => matchesGlobalDateRange(m.fecha_hora));
-  const ing = round2(movs.filter((m) => m.tipo === "ingreso").reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
-  const egr = round2(movs.filter((m) => m.tipo === "egreso").reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
-  const pendingOrders = db.ordenes.filter((o) => o.estado !== "anulado" && Number(o.saldo_pendiente) > 0.01);
-  const totalCobrar = round2(pendingOrders.reduce((s, o) => s + Number(o.saldo_pendiente), 0));
+  const balInfo = getBalancesPorCuenta();
+  const accounts = balInfo.cuentas;
+  const totalDisp = balInfo.totalLiquido;
+  const rate = getActiveWorkshopRate();
+  const isManual = isManualWorkshopRateActive();
+
+  const scopedPeriodMovs = (db.finanzas || []).filter((m) => matchesGlobalDateRange(m.fecha_hora));
+  const ingOp = round2(scopedPeriodMovs.filter((m) => m.tipo === "ingreso" && !isNonOperatingMovement(m)).reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  const egrOp = round2(scopedPeriodMovs.filter((m) => m.tipo === "egreso" && !isNonOperatingMovement(m)).reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+
+  const pendingOrders = (db.ordenes || []).filter((o) => o.estado !== "anulado" && Number(o.saldo_pendiente) > 0.01);
+  const manualPending = getManualReceivables().filter((c) => c.estado !== "cobrada" && Number(c.saldo_pendiente) > 0.01);
+  const totalCobrar = getTotalPendingReceivables();
+  const cxcCount = pendingOrders.length + manualPending.length;
+
   const cxpPending = (db.cuentas_por_pagar || []).filter((c) => Number(c.saldo_pendiente) > 0.01);
-  const totalPagar = round2(cxpPending.reduce((s, c) => s + Number(c.saldo_pendiente), 0));
+  const totalPagar = round2(cxpPending.reduce((s, c) => s + (Number(c.saldo_pendiente) || 0), 0));
+
+  const filteredLedgerRows = getLedgerFilteredMovements();
 
   return `
     <div class="page-header">
       <div>
-        <h1 class="page-title"><i class="fas fa-wallet"></i> Finanzas, Cuentas y Rentabilidad</h1>
-        <p class="page-subtitle">Cajas USD/Bs (BCV: Bs. ${Number(db.config.tasaBcv || 0).toFixed(2)}) · ${globalDateFrom || globalDateTo ? `${globalDateFrom || "Inicio"} → ${globalDateTo || "Hoy"}` : "Todo el historial"}</p>
+        <h1 class="page-title"><i class="fas fa-wallet"></i> Finanzas, Contabilidad y Cajas</h1>
+        <p class="page-subtitle">
+          ${isManual ? `★ Tasa Manual Fija: <strong>Bs. ${rate.toFixed(2)}</strong>` : `Tasa ${escapeHtml(getActiveRateLabel())}: <strong>Bs. ${rate.toFixed(2)}</strong>`}
+          ${Number(db.config.tasaBcvUsd) > 0 ? ` · BCV $: Bs. ${Number(db.config.tasaBcvUsd).toFixed(2)}` : ""}
+          ${Number(db.config.tasaBcv) > 0 ? ` · BCV €: Bs. ${Number(db.config.tasaBcv).toFixed(2)}` : ""}
+          ${Number(db.config.tasaBinance) > 0 ? ` · Binance: Bs. ${Number(db.config.tasaBinance).toFixed(2)}` : ""}
+        </p>
       </div>
       <div class="page-actions">
-        <button type="button" class="btn btn--outline btn--sm" onclick="openManageAccountsModal()"><i class="fas fa-building-columns"></i> Cuentas</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openRatesModal()"><i class="fas fa-coins" style="color:#d97706;"></i> Tasas</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openManageAccountsModal()"><i class="fas fa-building-columns"></i> Cuentas / Saldo Ini.</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openManageFinanceCategoriesModal()"><i class="fas fa-tags"></i> Categorías</button>
         <button type="button" class="btn btn--outline btn--sm" onclick="openAccountTransferModal()"><i class="fas fa-right-left"></i> Transferir</button>
-        <button type="button" class="btn btn--success btn--sm" onclick="openFinanceMoveModal('ingreso')"><i class="fas fa-plus"></i> Ingreso</button>
-        <button type="button" class="btn btn--berry btn--sm" onclick="openFinanceMoveModal('egreso')"><i class="fas fa-minus"></i> Gasto</button>
+        <button type="button" class="btn btn--success btn--sm" onclick="openFinanceMoveModal('ingreso')"><i class="fas fa-plus"></i> Ingreso Extra</button>
+        <button type="button" class="btn btn--berry btn--sm" onclick="openFinanceMoveModal('egreso')"><i class="fas fa-minus"></i> Registrar Gasto</button>
       </div>
     </div>
 
-    <div class="kpi-grid">
-      <div class="kpi-card" style="--kpi-accent:#542b5e;"><div class="kpi-icon"><i class="fas fa-vault"></i></div><div><div class="kpi-label">Total Disponible</div><div class="kpi-value">${fmtUsd(totalDisp)}</div><div class="kpi-sub">${fmtBs(totalDisp)}</div></div></div>
-      ${accounts.map((a) => {
-        const b = getAccountBalance(a.id);
-        return `<div class="kpi-card" style="--kpi-accent:${a.moneda === "VES" ? "#0284c7" : "#059669"};"><div class="kpi-icon"><i class="fas ${a.moneda === "VES" ? "fa-mobile-screen" : "fa-dollar-sign"}"></i></div><div><div class="kpi-label">${escapeHtml(a.nombre)}</div><div class="kpi-value" style="font-size:1.2rem;">${fmtUsd(b)}</div><div class="kpi-sub">${a.moneda === "VES" ? fmtBs(b) : "Divisa USD"}</div></div></div>`;
-      }).join("")}
+    <!-- 5 KPIs EJECUTIVOS (EXACTO RENACER) -->
+    <div class="kpi-grid kpi-grid--5">
+      <div class="kpi-card" style="--kpi-accent:#059669;">
+        <div class="kpi-icon"><i class="fas fa-arrow-trend-up"></i></div>
+        <div>
+          <div class="kpi-label">Ingresos Operativos</div>
+          <div class="kpi-value" style="color:#059669;">+${fmtUsd(ingOp)}</div>
+          <div class="kpi-sub">${fmtBs(ingOp)} · excl. trf/arranque</div>
+        </div>
+      </div>
+      <div class="kpi-card" style="--kpi-accent:#dc2626;">
+        <div class="kpi-icon"><i class="fas fa-arrow-trend-down"></i></div>
+        <div>
+          <div class="kpi-label">Egresos Operativos</div>
+          <div class="kpi-value" style="color:#dc2626;">-${fmtUsd(egrOp)}</div>
+          <div class="kpi-sub">${fmtBs(egrOp)} · excl. transferencias</div>
+        </div>
+      </div>
+      <div class="kpi-card" style="--kpi-accent:#d97706; cursor:pointer;" onclick="financesSubTab='cobrar'; renderApp();">
+        <div class="kpi-icon"><i class="fas fa-hand-holding-dollar"></i></div>
+        <div>
+          <div class="kpi-label">Cuentas por Cobrar (${cxcCount})</div>
+          <div class="kpi-value">${fmtUsd(totalCobrar)}</div>
+          <div class="kpi-sub">${pendingOrders.length} órd. + ${manualPending.length} manuales</div>
+        </div>
+      </div>
+      <div class="kpi-card" style="--kpi-accent:#92365e; cursor:pointer;" onclick="financesSubTab='pagar'; renderApp();">
+        <div class="kpi-icon"><i class="fas fa-file-invoice-dollar"></i></div>
+        <div>
+          <div class="kpi-label">Cuentas por Pagar (${cxpPending.length})</div>
+          <div class="kpi-value">${fmtUsd(totalPagar)}</div>
+          <div class="kpi-sub">${fmtBs(totalPagar)}</div>
+        </div>
+      </div>
+      <div class="kpi-card" style="--kpi-accent:#542b5e;">
+        <div class="kpi-icon"><i class="fas fa-vault"></i></div>
+        <div>
+          <div class="kpi-label">Disponibilidad Líquida Real</div>
+          <div class="kpi-value" style="color:var(--text-brand);">${fmtUsd(totalDisp)}</div>
+          <div class="kpi-sub">${fmtBs(totalDisp)} · saldo real global</div>
+        </div>
+      </div>
     </div>
 
+    <!-- FRANJA DE SALDOS LÍQUIDOS REALES POR CUENTA / CAJA (SIEMPRE GLOBAL ACUMULADO) -->
+    <div class="card" style="padding:14px 16px; margin-bottom:16px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <div>
+          <strong style="font-size:13.5px; color:var(--text-brand);"><i class="fas fa-building-columns"></i> Saldos Líquidos por Cuenta y Caja (Acumulado Real)</strong>
+          <div style="font-size:11.5px; color:var(--text-muted);">Toca una cuenta para filtrar sus movimientos en el Libro Diario</div>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button type="button" class="btn btn--outline btn--xs" onclick="openManageAccountsModal()"><i class="fas fa-sliders"></i> Gestionar / Saldo Inicial</button>
+          <button type="button" class="btn btn--outline btn--xs" onclick="printFilteredLedgerExtract()"><i class="fas fa-print"></i> Imprimir / PDF</button>
+          <button type="button" class="btn btn--outline btn--xs" onclick="exportFilteredLedgerCsv()"><i class="fas fa-file-csv"></i> CSV</button>
+        </div>
+      </div>
+      <div class="bank-strip-grid">
+        ${accounts.map((a) => {
+          const b = balInfo.balances[a.id] || 0;
+          const isSelected = ledgerAccountFilter === a.id && financesSubTab === "diario";
+          return `
+            <button type="button" class="bank-strip-card ${isSelected ? "is-selected" : ""}" onclick="filterLedgerByAccount('${escapeHtml(a.id)}')">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <span style="font-weight:800; font-size:12.5px; text-align:left;">${escapeHtml(a.nombre)}</span>
+                <span class="badge ${a.moneda === "VES" ? "badge--info" : "badge--ok"}" style="font-size:10px;">${escapeHtml(a.moneda)}</span>
+              </div>
+              <div class="mono" style="font-size:1.15rem; font-weight:800; margin-top:5px; color:${b < 0 ? "#dc2626" : "var(--text-main)"};">${fmtUsd(b)}</div>
+              <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">${a.moneda === "VES" ? fmtBs(b) : `≈ ${fmtBs(b)}`}</div>
+            </button>
+          `;
+        }).join("")}
+      </div>
+    </div>
+
+    <!-- PESTAÑAS DEL MÓDULO FINANCIERO -->
     <div class="filter-bar">
-      <button type="button" class="pill-tab ${financesSubTab === "diario" ? "active" : ""}" onclick="financesSubTab='diario'; renderApp();">Libro Diario (${movs.length})</button>
-      <button type="button" class="pill-tab ${financesSubTab === "cobrar" ? "active" : ""}" onclick="financesSubTab='cobrar'; renderApp();">Por Cobrar (${pendingOrders.length} · ${fmtUsd(totalCobrar)})</button>
-      <button type="button" class="pill-tab ${financesSubTab === "pagar" ? "active" : ""}" onclick="financesSubTab='pagar'; renderApp();">Por Pagar Proveedores (${cxpPending.length} · ${fmtUsd(totalPagar)})</button>
-      <button type="button" class="pill-tab ${financesSubTab === "rentabilidad" ? "active" : ""}" onclick="financesSubTab='rentabilidad'; renderApp();">Rentabilidad por Orden</button>
+      <button type="button" class="pill-tab ${financesSubTab === "diario" ? "active" : ""}" onclick="financesSubTab='diario'; renderApp();"><i class="fas fa-book"></i> Libro Diario (${filteredLedgerRows.length})</button>
+      <button type="button" class="pill-tab ${financesSubTab === "cobrar" ? "active" : ""}" onclick="financesSubTab='cobrar'; renderApp();"><i class="fas fa-hand-holding-dollar"></i> Por Cobrar (${cxcCount} · ${fmtUsd(totalCobrar)})</button>
+      <button type="button" class="pill-tab ${financesSubTab === "pagar" ? "active" : ""}" onclick="financesSubTab='pagar'; renderApp();"><i class="fas fa-file-invoice-dollar"></i> Por Pagar (${cxpPending.length} · ${fmtUsd(totalPagar)})</button>
+      <button type="button" class="pill-tab ${financesSubTab === "rentabilidad" ? "active" : ""}" onclick="financesSubTab='rentabilidad'; renderApp();"><i class="fas fa-chart-pie"></i> Informes y Rentabilidad</button>
     </div>
 
-    ${financesSubTab === "diario" ? `
-      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px,1fr)); gap:12px; margin-bottom:14px;">
-        <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">INGRESOS PERÍODO</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#10b981;">+${fmtUsd(ing)}</div></div>
-        <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">EGRESOS PERÍODO</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#dc2626;">-${fmtUsd(egr)}</div></div>
-        <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">BALANCE NETO</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:var(--text-brand);">${fmtUsd(round2(ing - egr))}</div></div>
-      </div>
-      <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
-        <thead><tr><th>Fecha</th><th>Tipo</th><th>Concepto</th><th>Cuenta</th><th>Monto</th><th>Ref.</th><th></th></tr></thead>
-        <tbody>
-          ${!movs.length ? `<tr><td colspan="7" style="text-align:center; padding:26px; color:var(--text-muted);">Sin movimientos en este rango.</td></tr>` : movs.map((m) => `
-            <tr>
-              <td class="mono" style="font-size:11.5px;">${escapeHtml(m.fecha_hora)}</td>
-              <td><span class="badge ${m.tipo === "ingreso" ? "badge--ok" : "badge--danger"}">${m.tipo === "ingreso" ? "Ingreso" : "Egreso"}</span></td>
-              <td><strong>${escapeHtml(m.concepto)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(m.categoria)} · ${escapeHtml(m.registrado_por || "")}</div></td>
-              <td>${escapeHtml(m.cuenta_nombre || m.cuenta_id)}</td>
-              <td class="mono" style="font-weight:800; color:${m.tipo === "ingreso" ? "#10b981" : "#dc2626"};">${m.tipo === "ingreso" ? "+" : "-"}${fmtUsd(m.monto_usd)}</td>
-              <td style="font-size:12px;">${escapeHtml(m.referencia || "—")} ${m.comprobante_foto ? `<button type="button" class="btn btn--outline btn--xs" onclick="openLightbox('${escapeHtml(getCleanDriveImageUrl(m.comprobante_foto))}','Comprobante')"><i class="fas fa-image"></i></button>` : ""}</td>
-              <td><button type="button" class="btn btn--danger btn--xs" onclick="deleteFinanceMove('${m.id_movimiento}')"><i class="fas fa-trash"></i></button></td>
-            </tr>
-          `).join("")}
-        </tbody>
-      </table></div></div>
-    ` : financesSubTab === "cobrar" ? `
-      <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
-        <thead><tr><th>#</th><th>Cliente</th><th>Trabajo</th><th>Total</th><th>Abonado</th><th>Saldo</th><th>Acciones</th></tr></thead>
-        <tbody>
-          ${!pendingOrders.length ? `<tr><td colspan="7" style="text-align:center; padding:26px; color:#10b981; font-weight:700;">¡Cero saldos pendientes!</td></tr>` : pendingOrders.map((o) => `
-            <tr>
-              <td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td>
-              <td><strong>${escapeHtml(o.nombre_cliente)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(o.telefono_cliente || "")}</div></td>
-              <td>${escapeHtml(o.titulo_trabajo)}</td>
-              <td class="mono">${fmtUsd(o.precio_venta)}</td>
-              <td class="mono" style="color:#10b981;">${fmtUsd(o.monto_abonado)}</td>
-              <td class="mono" style="color:#dc2626; font-weight:800;">${fmtUsd(o.saldo_pendiente)}</td>
-              <td><div style="display:flex; gap:6px;"><button type="button" class="btn btn--success btn--xs" onclick="openOrderPaymentModal('${o.id_orden}')"><i class="fas fa-dollar-sign"></i> Cobrar</button><button type="button" class="btn btn--outline btn--xs" onclick="openWhatsAppOrderModal('${o.id_orden}')"><i class="fab fa-whatsapp" style="color:#16a34a;"></i></button></div></td>
-            </tr>
-          `).join("")}
-        </tbody>
-      </table></div></div>
-    ` : financesSubTab === "pagar" ? renderCuentasPorPagarTab() : renderProfitabilityReport()}
+    ${financesSubTab === "diario"
+      ? renderLedgerSubTab(filteredLedgerRows)
+      : financesSubTab === "cobrar"
+        ? renderCuentasPorCobrarTab()
+        : financesSubTab === "pagar"
+          ? renderCuentasPorPagarTab()
+          : renderProfitabilityReport()}
   `;
 }
 
-function renderCuentasPorPagarTab() {
-  const list = db.cuentas_por_pagar || [];
+function renderLedgerSubTab(filteredRows) {
+  const accs = getBankAccounts();
+  const allCatsSet = new Set([...getFinanceCategories("egreso"), ...getFinanceCategories("ingreso")]);
+  (db.finanzas || []).forEach((m) => { if (m && m.categoria) allCatsSet.add(m.categoria); });
+  const allCats = Array.from(allCatsSet).sort((a, b) => a.localeCompare(b, "es"));
+  const clientsSorted = (db.clientes || []).slice().sort((a, b) => String(a.nombre || "").localeCompare(String(b.nombre || ""), "es"));
+  const hasActiveFilters = Boolean(ledgerSearchQuery || ledgerTypeFilter !== "all" || ledgerAccountFilter !== "all" || ledgerCategoryFilter !== "all" || ledgerClientFilter !== "all" || ledgerDateFrom || ledgerDateTo || ledgerWeekOnly);
+
   return `
-    <div class="card">
-      <div class="card-header">
-        <h2 class="card-title"><i class="fas fa-truck-loading"></i> Cuentas por Pagar / Facturas a Proveedores</h2>
-        <button type="button" class="btn btn--berry btn--sm" onclick="openNewCxpModal()"><i class="fas fa-plus"></i> Nueva Cuenta por Pagar</button>
+    <!-- BARRA DE BÚSQUEDA VIVA + FILTROS MULTI-CRITERIO -->
+    <div class="card" style="padding:14px 16px; margin-bottom:14px;">
+      <div class="ledger-filters-grid">
+        <div class="inv-search-box" style="max-width:none; margin-left:0; flex:1; min-width:220px;">
+          <i class="fas fa-search search-icon"></i>
+          <input
+            type="search"
+            id="ledger-search-input"
+            class="inv-search-input"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Buscar concepto, referencia, #orden, categoría..."
+            value="${escapeHtml(ledgerSearchQuery)}"
+            oninput="onLedgerSearchInput(this.value)"
+          />
+          <button type="button" id="ledger-search-clear" class="inv-search-clear ${ledgerSearchQuery.trim() ? "" : "hidden"}" onclick="clearLedgerSearch()" title="Limpiar búsqueda">
+            <i class="fas fa-times-circle"></i>
+          </button>
+        </div>
+
+        <select class="form-select ledger-filter-select" onchange="ledgerTypeFilter=this.value; renderApp();" title="Filtrar por tipo">
+          <option value="all" ${ledgerTypeFilter === "all" ? "selected" : ""}>Tipo: Todos</option>
+          <option value="ingreso" ${ledgerTypeFilter === "ingreso" ? "selected" : ""}>Ingresos Operativos</option>
+          <option value="egreso" ${ledgerTypeFilter === "egreso" ? "selected" : ""}>Egresos Operativos</option>
+          <option value="saldo_inicial" ${ledgerTypeFilter === "saldo_inicial" ? "selected" : ""}>Saldos Iniciales</option>
+          <option value="transferencia" ${ledgerTypeFilter === "transferencia" ? "selected" : ""}>Transferencias</option>
+        </select>
+
+        <select class="form-select ledger-filter-select" onchange="ledgerAccountFilter=this.value; renderApp();" title="Filtrar por cuenta/caja">
+          <option value="all" ${ledgerAccountFilter === "all" ? "selected" : ""}>Cuenta: Todas</option>
+          ${accs.map((a) => `<option value="${escapeHtml(a.id)}" ${ledgerAccountFilter === a.id ? "selected" : ""}>${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}
+        </select>
+
+        <select class="form-select ledger-filter-select" onchange="ledgerCategoryFilter=this.value; renderApp();" title="Filtrar por categoría">
+          <option value="all" ${ledgerCategoryFilter === "all" ? "selected" : ""}>Categoría: Todas</option>
+          ${allCats.map((c) => `<option value="${escapeHtml(c)}" ${ledgerCategoryFilter === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
+        </select>
+
+        <select class="form-select ledger-filter-select" onchange="ledgerClientFilter=this.value; renderApp();" title="Filtrar por cliente">
+          <option value="all" ${ledgerClientFilter === "all" ? "selected" : ""}>Cliente: Todos</option>
+          ${clientsSorted.map((c) => `<option value="${escapeHtml(c.id_cliente)}" ${ledgerClientFilter === c.id_cliente ? "selected" : ""}>${escapeHtml(c.nombre)}</option>`).join("")}
+        </select>
       </div>
-      ${!list.length ? `<p style="text-align:center; padding:24px; color:var(--text-muted); font-size:13px;">No hay cuentas por pagar pendientes.</p>` : `
-        <div class="table-wrap"><table class="bc-table">
-          <thead><tr><th>Proveedor</th><th>Concepto</th><th>Total</th><th>Abonado</th><th>Saldo</th><th>Estado</th><th>Acciones</th></tr></thead>
-          <tbody>
-            ${list.map((c) => `
-              <tr>
-                <td><strong>${escapeHtml(c.proveedor)}</strong><div style="font-size:11px; color:var(--text-muted);">Vence: ${formatShortDate(c.fecha_vencimiento)}</div></td>
-                <td>${escapeHtml(c.concepto)}</td>
-                <td class="mono">${fmtUsd(c.monto_total)}</td>
-                <td class="mono" style="color:#10b981;">${fmtUsd(c.monto_abonado)}</td>
-                <td class="mono" style="color:${c.saldo_pendiente > 0 ? "#dc2626" : "#10b981"}; font-weight:800;">${fmtUsd(c.saldo_pendiente)}</td>
-                <td><span class="badge ${c.saldo_pendiente <= 0.01 ? "badge--ok" : "badge--warn"}">${c.saldo_pendiente <= 0.01 ? "Pagada" : "Pendiente"}</span></td>
-                <td><div style="display:flex; gap:5px;">
-                  ${c.saldo_pendiente > 0.01 ? `<button type="button" class="btn btn--success btn--xs" onclick="payCxpModal('${c.id_cxp}')">Abonar</button>` : ""}
-                  <button type="button" class="btn btn--danger btn--xs" onclick="deleteCxp('${c.id_cxp}')"><i class="fas fa-trash"></i></button>
-                </div></td>
-              </tr>
-            `).join("")}
-          </tbody>
-        </table></div>
-      `}
+
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:10px;">
+        <div class="date-pill-box">
+          <span>DESDE</span>
+          <input type="date" value="${escapeHtml(ledgerDateFrom)}" onchange="ledgerWeekOnly=false; ledgerDateFrom=this.value; renderApp();" />
+        </div>
+        <div class="date-pill-box">
+          <span>HASTA</span>
+          <input type="date" value="${escapeHtml(ledgerDateTo)}" onchange="ledgerWeekOnly=false; ledgerDateTo=this.value; renderApp();" />
+        </div>
+        <button type="button" class="btn ${ledgerWeekOnly ? "btn--plum" : "btn--outline"} btn--xs" onclick="toggleLedgerWeekFilter()"><i class="fas fa-calendar-week"></i> Semana Actual</button>
+        <button type="button" class="btn btn--outline btn--xs" onclick="toggleLedgerSortOrder()" title="Cambiar orden cronológico"><i class="fas ${ledgerSortOrder === "desc" ? "fa-arrow-down-wide-short" : "fa-arrow-up-short-wide"}"></i> Fecha ${ledgerSortOrder === "desc" ? "↓ Recientes" : "↑ Antiguos"}</button>
+        ${hasActiveFilters ? `<button type="button" class="btn btn--danger btn--xs" onclick="resetLedgerFilters()"><i class="fas fa-filter-circle-xmark"></i> Limpiar Filtros</button>` : ""}
+      </div>
     </div>
+
+    <!-- RESUMEN FILTRADO EN VIVO -->
+    <div id="ledger-filtered-summary">${buildLedgerFilteredSummaryHtml(filteredRows)}</div>
+
+    <!-- TABLA DESKTOP -->
+    <div class="card ledger-desktop-wrap" style="padding:0; overflow:hidden;">
+      <div class="table-wrap" style="border:none;">
+        <table class="bc-table">
+          <thead><tr><th>Fecha</th><th>Tipo</th><th>Concepto / Categoría</th><th>Cuenta</th><th style="text-align:right;">Monto</th><th>Soporte</th><th>Acciones</th></tr></thead>
+          <tbody id="ledger-desktop-tbody">${buildLedgerDesktopRowsHtml(filteredRows)}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- TARJETAS MÓVILES (CERO SCROLL HORIZONTAL EN TELÉFONOS) -->
+    <div id="ledger-mobile-list" class="ledger-mobile-list">${buildLedgerMobileCardsHtml(filteredRows)}</div>
   `;
 }
 
-function openNewCxpModal() {
+/* --- MATRIZ EDITABLE DE CATEGORÍAS FINANCIERAS --- */
+function openManageFinanceCategoriesModal() {
+  const matrix = ensureFinanceCategoriesConfig();
+  const renderBucket = (bucket, title, icon, accent) => `
+    <div class="mat-bom-box">
+      <strong style="color:${accent}; font-size:13px;"><i class="fas ${icon}"></i> ${title} (${matrix[bucket].length})</strong>
+      <div style="display:flex; flex-direction:column; gap:6px; max-height:38dvh; overflow:auto;">
+        ${matrix[bucket].map((cat, idx) => `
+          <div class="cat-matrix-row">
+            <span style="font-weight:700; font-size:12.5px; word-break:break-word;">${escapeHtml(cat)}</span>
+            <div style="display:flex; gap:5px; flex-shrink:0;">
+              <button type="button" class="btn btn--outline btn--xs" onclick="renameFinanceCategoryItem('${bucket}', ${idx})" title="Renombrar"><i class="fas fa-pen"></i></button>
+              ${matrix[bucket].length > 1 ? `<button type="button" class="btn btn--danger btn--xs" onclick="deleteFinanceCategoryItem('${bucket}', ${idx})" title="Eliminar"><i class="fas fa-trash"></i></button>` : ""}
+            </div>
+          </div>
+        `).join("")}
+      </div>
+      <div style="display:flex; gap:6px; margin-top:4px;">
+        <input id="new-fin-cat-${bucket}" class="form-input" placeholder="Nueva categoría..." onkeydown="if(event.key==='Enter'){ event.preventDefault(); addFinanceCategoryItem('${bucket}'); }" />
+        <button type="button" class="btn btn--plum btn--sm" onclick="addFinanceCategoryItem('${bucket}')"><i class="fas fa-plus"></i> Agregar</button>
+      </div>
+    </div>
+  `;
+
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box modal-box--sm">
-        <div class="modal-header"><h3><i class="fas fa-file-invoice-dollar"></i> Nueva Cuenta por Pagar</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <form id="cxp-form" class="modal-body" onsubmit="saveNewCxp(event)">
-          <div class="form-field"><label>Proveedor / Acreedor *</label><input id="cxp-prov" class="form-input" required placeholder="Ej: Maderas del Zulia / Importadora Vinil" /></div>
-          <div class="form-field"><label>Concepto *</label><input id="cxp-conc" class="form-input" required placeholder="Ej: Factura 5 láminas MDF + viniles" /></div>
+      <div class="modal-box modal-box--lg">
+        <div class="modal-header"><h3><i class="fas fa-tags"></i> Matriz de Categorías Financieras</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          <p style="font-size:12.5px; color:var(--text-muted); margin:0;">Personaliza las categorías de Egresos e Ingresos Extra. Al renombrar una categoría también se actualizan los movimientos históricos que la usen.</p>
           <div class="form-grid">
-            <div class="form-field"><label>Monto Total ($) *</label><input id="cxp-tot" type="number" min="0.01" step="0.01" required class="form-input mono" /></div>
-            <div class="form-field"><label>Fecha Vencimiento</label><input id="cxp-vence" type="date" class="form-input mono" value="${getTodayISO()}" /></div>
+            ${renderBucket("egresos", "Categorías de Gastos / Egresos", "fa-arrow-trend-down", "#dc2626")}
+            ${renderBucket("ingresos_extra", "Categorías de Ingresos Extra", "fa-arrow-trend-up", "#059669")}
           </div>
-        </form>
-        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="cxp-form" class="btn btn--berry">Guardar</button></div>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn--plum" onclick="closeModal(); renderApp();">Listo</button></div>
       </div>
     </div>
   `);
 }
 
-function saveNewCxp(e) {
-  e.preventDefault();
-  if (!Array.isArray(db.cuentas_por_pagar)) db.cuentas_por_pagar = [];
-  const tot = round2(document.getElementById("cxp-tot").value);
-  db.cuentas_por_pagar.unshift({ id_cxp: "CXP-" + Date.now(), proveedor: document.getElementById("cxp-prov").value.trim(), concepto: document.getElementById("cxp-conc").value.trim(), monto_total: tot, monto_abonado: 0, saldo_pendiente: tot, estado: "pendiente", fecha_registro: getTodayISO(), fecha_vencimiento: document.getElementById("cxp-vence").value, abonos: [] });
-  saveDatabase(true, "Nueva CxP");
-  closeModal();
-  renderApp();
+function addFinanceCategoryItem(bucket) {
+  const inp = document.getElementById(`new-fin-cat-${bucket}`);
+  const val = String(inp?.value || "").trim();
+  if (!val) return;
+  const matrix = ensureFinanceCategoriesConfig();
+  if (matrix[bucket].some((c) => normalizeText(c) === normalizeText(val))) {
+    showToast("Esa categoría ya existe.", "warn");
+    return;
+  }
+  matrix[bucket].push(val);
+  saveDatabase(true, `Nueva categoría financiera: ${val}`);
+  openManageFinanceCategoriesModal();
+  showToast(`Categoría "${val}" agregada.`, "ok");
 }
 
-function payCxpModal(cxpId) {
-  const c = (db.cuentas_por_pagar || []).find((x) => x.id_cxp === cxpId);
-  if (!c) return;
-  const accs = getBankAccounts();
+function renameFinanceCategoryItem(bucket, idx) {
+  const matrix = ensureFinanceCategoriesConfig();
+  const oldName = matrix[bucket][idx];
+  if (!oldName) return;
   Swal.fire({
-    title: `Abonar a ${c.proveedor}`,
-    html: `<div style="text-align:left; font-size:13px;"><p>Saldo: <strong>${fmtUsd(c.saldo_pendiente)}</strong></p><label style="font-weight:700;">Monto a pagar ($):</label><input id="sw-cxp-amt" type="number" step="0.01" value="${c.saldo_pendiente}" class="swal2-input" style="margin:6px 0; width:100%;" /><label style="font-weight:700;">Cuenta:</label><select id="sw-cxp-acc" class="swal2-input" style="margin:6px 0; width:100%;">${accs.map((a) => `<option value="${a.id}">${escapeHtml(a.nombre)}</option>`).join("")}</select></div>`,
-    showCancelButton: true, confirmButtonColor: "#059669", confirmButtonText: "Registrar Pago"
+    title: "Renombrar Categoría",
+    input: "text",
+    inputValue: oldName,
+    showCancelButton: true,
+    confirmButtonColor: "#542b5e",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Guardar Nombre"
   }).then((res) => {
     if (!res.isConfirmed) return;
-    const amt = round2(document.getElementById("sw-cxp-amt")?.value || 0);
-    if (amt <= 0) return;
-    const acc = accs.find((a) => a.id === document.getElementById("sw-cxp-acc")?.value) || accs[0];
-    c.monto_abonado = round2((Number(c.monto_abonado) || 0) + amt);
-    c.saldo_pendiente = Math.max(0, round2(c.monto_total - c.monto_abonado));
-    c.estado = c.saldo_pendiente <= 0.01 ? "pagada" : "parcial";
-    if (!Array.isArray(c.abonos)) c.abonos = [];
-    c.abonos.push({ fecha: getTodayISO(), monto: amt, cuenta: acc.nombre });
-    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: "Pago a Proveedor", concepto: `Abono CxP: ${c.proveedor} (${c.concepto})`, orden_id: "", codigo_orden: "", monto_usd: amt, monto_bs: acc.moneda === "VES" ? round2(amt * (Number(db.config.tasaBcv) || 0)) : 0, tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: "Pago Proveedor", comprobante_foto: "", registrado_por: currentUser.nombre });
-    saveDatabase(true, `Pago CxP ${c.proveedor}`);
+    const next = String(res.value || "").trim();
+    if (!next || next === oldName) return;
+    matrix[bucket][idx] = next;
+    (db.finanzas || []).forEach((m) => {
+      if (normalizeText(m.categoria) === normalizeText(oldName)) m.categoria = next;
+    });
+    saveDatabase(true, `Renombrar categoría ${oldName} -> ${next}`);
+    openManageFinanceCategoriesModal();
     renderApp();
-    showToast(`Pago de ${fmtUsd(amt)} asentado.`, "ok");
+    showToast(`Categoría actualizada a "${next}".`, "ok");
   });
 }
 
-function deleteCxp(cxpId) {
-  const c = (db.cuentas_por_pagar || []).find((x) => x.id_cxp === cxpId);
-  if (!c) return;
-  archiveToRecycleBin("cxp", c.id_cxp, `${c.proveedor}: ${c.concepto}`, c);
-  recordExplicitDelete("cuentas_por_pagar", c.id_cxp);
-  db.cuentas_por_pagar = db.cuentas_por_pagar.filter((x) => x.id_cxp !== cxpId);
-  saveDatabase(true, "Eliminar CxP");
-  renderApp();
+function deleteFinanceCategoryItem(bucket, idx) {
+  const matrix = ensureFinanceCategoriesConfig();
+  if (matrix[bucket].length <= 1) { showToast("Deja al menos 1 categoría.", "warn"); return; }
+  const removed = matrix[bucket].splice(idx, 1)[0];
+  saveDatabase(true, `Quitar categoría financiera: ${removed}`);
+  openManageFinanceCategoriesModal();
+  showToast(`Categoría "${removed}" quitada.`, "ok");
 }
 
-function openAccountTransferModal() {
+/* --- COMBOBOX BUSCABLE DE CATEGORÍAS --- */
+function filterFinCatCombobox(tipo, query) {
+  const dd = document.getElementById("fm-cat-dropdown");
+  if (!dd) return;
+  const cats = getFinanceCategories(tipo);
+  const qNorm = normalizeText(query);
+  const matches = qNorm ? cats.filter((c) => normalizeText(c).includes(qNorm)) : cats;
+  const exactExists = cats.some((c) => normalizeText(c) === qNorm);
+  let html = matches.map((c) => `
+    <div class="fin-cat-option" onmousedown="event.preventDefault(); selectFinCatOption('${escapeHtml(c).replace(/'/g, "\\'")}')">
+      <i class="fas fa-tag" style="color:var(--text-accent); font-size:11px;"></i> ${escapeHtml(c)}
+    </div>
+  `).join("");
+  if (String(query || "").trim() && !exactExists) {
+    const cleanQ = String(query).trim();
+    html += `
+      <div class="fin-cat-option fin-cat-option--create" onmousedown="event.preventDefault(); createFinCatFromCombobox('${tipo}', '${escapeHtml(cleanQ).replace(/'/g, "\\'")}')">
+        <i class="fas fa-plus-circle"></i> + Crear categoría "<strong>${escapeHtml(cleanQ)}</strong>"
+      </div>
+    `;
+  }
+  dd.innerHTML = html || `<div style="padding:10px; font-size:12px; color:var(--text-muted);">Escribe para buscar o crear...</div>`;
+  dd.classList.remove("hidden");
+}
+
+function selectFinCatOption(catName) {
+  const inp = document.getElementById("fm-cat-input");
+  if (inp) inp.value = catName;
+  document.getElementById("fm-cat-dropdown")?.classList.add("hidden");
+}
+
+function createFinCatFromCombobox(tipo, newName) {
+  const clean = String(newName || "").trim();
+  if (!clean) return;
+  const matrix = ensureFinanceCategoriesConfig();
+  const bucket = tipo === "ingreso" ? "ingresos_extra" : "egresos";
+  if (!matrix[bucket].some((c) => normalizeText(c) === normalizeText(clean))) {
+    matrix[bucket].push(clean);
+    saveDatabase(true, `Nueva categoría financiera: ${clean}`);
+  }
+  selectFinCatOption(clean);
+  showToast(`Categoría "${clean}" creada y seleccionada.`, "ok");
+}
+
+function closeAllFinCatDropdowns() {
+  document.getElementById("fm-cat-dropdown")?.classList.add("hidden");
+}
+
+/* --- NUEVO MOVIMIENTO FINANCIERO (CON COMBOBOX, CALC BS→$, SALDO INICIAL Y FOTO) --- */
+function openFinanceMoveModal(tipo = "egreso") {
+  const isIng = tipo === "ingreso";
+  const cats = getFinanceCategories(tipo);
   const accs = getBankAccounts();
-  if (accs.length < 2) { showToast("Necesitas al menos 2 cuentas para transferir.", "warn"); return; }
+  tempFinMovePhoto = "";
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box modal-box--sm">
-        <div class="modal-header"><h3><i class="fas fa-right-left"></i> Transferir entre Cuentas</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <form id="trf-form" class="modal-body" onsubmit="confirmAccountTransfer(event)">
-          <div class="form-field"><label>Desde (Sale dinero)</label><select id="trf-from" class="form-select">${accs.map((a) => `<option value="${a.id}">${escapeHtml(a.nombre)} (${fmtUsd(getAccountBalance(a.id))})</option>`).join("")}</select></div>
-          <div class="form-field"><label>Hacia (Entra dinero)</label><select id="trf-to" class="form-select">${accs.map((a, i) => `<option value="${a.id}" ${i === 1 ? "selected" : ""}>${escapeHtml(a.nombre)} (${fmtUsd(getAccountBalance(a.id))})</option>`).join("")}</select></div>
-          <div class="form-field"><label>Monto equivalente ($ USD) *</label><input id="trf-amt" type="number" min="0.01" step="0.01" required class="form-input mono" /></div>
-          <div class="form-field"><label>Nota</label><input id="trf-note" class="form-input" placeholder="Ej: Cambio de Bs a divisas" /></div>
+      <div class="modal-box">
+        <div class="modal-header">
+          <h3><i class="fas ${isIng ? "fa-circle-plus" : "fa-circle-minus"}"></i> Registrar ${isIng ? "Ingreso Extra" : "Gasto / Egreso"}</h3>
+          <button type="button" class="modal-close-btn" onclick="closeModal()">×</button>
+        </div>
+        <form id="fin-move-form" class="modal-body" onsubmit="saveFinanceMoveModal(event, '${tipo}')">
+          <div class="form-grid">
+            <div class="form-field">
+              <label style="display:flex; justify-content:space-between; align-items:center;">
+                <span>Categoría *</span>
+                <button type="button" class="btn btn--outline btn--xs" onclick="openManageFinanceCategoriesModal()" style="padding:2px 7px; font-size:10.5px;">Editar lista</button>
+              </label>
+              <div class="fin-cat-combobox">
+                <input
+                  type="text"
+                  id="fm-cat-input"
+                  class="form-input"
+                  autocomplete="off"
+                  required
+                  value="${escapeHtml(cats[0] || "")}"
+                  placeholder="Busca o crea categoría..."
+                  onfocus="filterFinCatCombobox('${tipo}', '')"
+                  oninput="filterFinCatCombobox('${tipo}', this.value)"
+                  onblur="setTimeout(closeAllFinCatDropdowns, 180)"
+                />
+                <div id="fm-cat-dropdown" class="fin-cat-dropdown hidden"></div>
+              </div>
+            </div>
+            <div class="form-field">
+              <label>Fecha *</label>
+              <input id="fm-fecha" type="date" class="form-input mono" value="${getTodayISO()}" required />
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label>Concepto / Detalle *</label>
+            <input id="fm-concepto" class="form-input" required placeholder="${isIng ? "Ej: Venta directa de toppers / Diseño logo" : "Ej: Compra de cartulinas / Servicio internet"}" />
+          </div>
+
+          <div class="form-grid">
+            <div class="form-field">
+              <label>Cuenta / Caja *</label>
+              <select id="fm-cuenta" class="form-select">${accs.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select>
+            </div>
+            <div class="form-field">
+              <label style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <span>Monto ($ USD) *</span>
+                <button type="button" class="btn btn--outline btn--xs bs-calc-toggle-btn" onclick="toggleBsUsdCalc('newfin')"><i class="fas fa-calculator"></i> Calc. Bs → $</button>
+              </label>
+              <input id="fm-monto" type="number" min="0.01" step="0.01" required class="form-input mono" placeholder="0.00" />
+            </div>
+          </div>
+
+          ${renderBsToUsdCalculatorWidget("newfin", "fm-monto", "fm-concepto")}
+
+          <div class="form-field">
+            <label>Referencia / Comprobante N° (Opcional)</label>
+            <input id="fm-ref" class="form-input" placeholder="Ej: Pago Móvil #4829 / Efectivo" />
+          </div>
+
+          ${isIng ? `
+            <label style="display:flex; align-items:flex-start; gap:8px; padding:10px 12px; border-radius:10px; background:var(--bg-subtle); border:1px solid var(--border-subtle); font-size:12.5px; cursor:pointer;">
+              <input type="checkbox" id="fm-es-saldo-inicial" style="width:17px; height:17px; margin-top:1px;" />
+              <span><strong>Marcar como Saldo Inicial / Arranque de Cuenta</strong><br/><small style="color:var(--text-muted);">Suma al saldo real de la caja SIN inflar los Ingresos Operativos del período.</small></span>
+            </label>
+          ` : ""}
+
+          <div class="mat-bom-box" style="padding:11px;">
+            <div style="font-size:12px; font-weight:800; color:var(--text-brand); margin-bottom:6px;"><i class="fas fa-camera"></i> Comprobante Fotográfico (Opcional · Se guarda en Drive)</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <label class="btn btn--plum btn--xs" style="cursor:pointer;"><i class="fas fa-camera"></i> Tomar Foto <input type="file" accept="image/*" capture="environment" style="display:none;" onchange="handleFinMovePhotoUpload(this)" /></label>
+              <label class="btn btn--outline btn--xs" style="cursor:pointer;"><i class="fas fa-images"></i> Galería / Capture <input type="file" accept="image/*" style="display:none;" onchange="handleFinMovePhotoUpload(this)" /></label>
+            </div>
+            <div id="fm-photo-preview" style="margin-top:8px;"></div>
+          </div>
         </form>
-        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="trf-form" class="btn btn--plum">Transferir</button></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button>
+          <button type="submit" form="fin-move-form" class="btn ${isIng ? "btn--success" : "btn--berry"}"><i class="fas fa-check"></i> Guardar ${isIng ? "Ingreso" : "Gasto"}</button>
+        </div>
       </div>
     </div>
   `);
+}
+
+async function handleFinMovePhotoUpload(input) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const prev = document.getElementById("fm-photo-preview");
+  if (prev) prev.innerHTML = `<span style="font-size:12px; color:var(--text-muted);"><i class="fas fa-spinner fa-spin"></i> Comprimiendo y subiendo a Drive...</span>`;
+  try {
+    const compressed = await compressImageFile(f);
+    const up = await uploadMediaSmart(compressed, "comprobante", "fin", "jpg");
+    tempFinMovePhoto = up.url;
+    if (prev) {
+      prev.innerHTML = `
+        <div style="display:flex; align-items:center; gap:10px;">
+          <img src="${escapeHtml(getCleanDriveImageUrl(up.url))}" style="width:58px; height:58px; object-fit:cover; border-radius:8px; border:1px solid var(--border-color); cursor:pointer;" onclick="openLightbox('${escapeHtml(getCleanDriveImageUrl(up.url))}', 'Comprobante')" />
+          <button type="button" class="btn btn--danger btn--xs" onclick="clearFinMovePhoto()"><i class="fas fa-trash"></i> Quitar</button>
+        </div>
+      `;
+    }
+    showToast("Comprobante cargado.", "ok");
+  } catch (err) {
+    if (prev) prev.innerHTML = "";
+    showToast("Error cargando foto.", "error");
+  }
+}
+
+function clearFinMovePhoto() {
+  tempFinMovePhoto = "";
+  const prev = document.getElementById("fm-photo-preview");
+  if (prev) prev.innerHTML = "";
+}
+
+function saveFinanceMoveModal(e, tipo) {
+  e.preventDefault();
+  const acc = findBankAccountById(document.getElementById("fm-cuenta")?.value) || getBankAccounts()[0];
+  const amt = round2(document.getElementById("fm-monto")?.value || 0);
+  if (amt <= 0) { showToast("Ingresa un monto válido mayor a 0.", "warn"); return; }
+  const isSaldoIni = Boolean(tipo === "ingreso" && document.getElementById("fm-es-saldo-inicial")?.checked);
+  const rawCat = String(document.getElementById("fm-cat-input")?.value || "").trim();
+  const cat = isSaldoIni ? "Saldo Inicial / Arranque de Cuenta" : (rawCat || (tipo === "ingreso" ? "Otro Ingreso" : "Otro Gasto"));
+  const dateStr = document.getElementById("fm-fecha")?.value || getTodayISO();
+  const timeNow = getLocalDateTimeISO().slice(11, 16) || "00:00";
+  const rate = getActiveWorkshopRate();
+
+  db.finanzas.unshift({
+    id_movimiento: "FIN-" + Date.now(),
+    fecha_hora: `${dateStr} ${timeNow}`,
+    tipo,
+    categoria: cat,
+    concepto: String(document.getElementById("fm-concepto")?.value || "").trim(),
+    orden_id: "",
+    codigo_orden: "",
+    monto_usd: amt,
+    monto_bs: acc.moneda === "VES" ? round2(amt * rate) : 0,
+    tasa_bcv: rate,
+    metodo_pago: suggestMethodForBankAccount(acc.id),
+    cuenta_id: acc.id,
+    cuenta_nombre: acc.nombre,
+    referencia: String(document.getElementById("fm-ref")?.value || "").trim(),
+    comprobante_foto: tempFinMovePhoto || "",
+    comprobante_foto_2: "",
+    es_saldo_inicial: isSaldoIni,
+    es_transferencia: false,
+    transfer_group_id: "",
+    registrado_por: currentUser ? currentUser.nombre : "Sistema"
+  });
+  tempFinMovePhoto = "";
+  saveDatabase(true, `Finanzas ${tipo}: ${cat}`);
+  closeModal();
+  renderApp();
+  showToast(`${tipo === "ingreso" ? "Ingreso" : "Gasto"} de ${fmtUsd(amt)} registrado.`, "ok");
+}
+
+/* --- EDITAR MOVIMIENTO FINANCIERO (CON RECONCILIACIÓN AUTOMÁTICA DE SALDOS) --- */
+function openEditFinanceMovementModal(movId) {
+  const m = (db.finanzas || []).find((x) => x.id_movimiento === movId);
+  if (!m) return;
+  const accs = getBankAccounts();
+  const photos = getMovementPhotos(m);
+  tempEditFinPhoto = photos[0] || "";
+  const datePart = String(m.fecha_hora || getTodayISO()).slice(0, 10);
+  const timePart = String(m.fecha_hora || "").slice(11, 16) || "12:00";
+  const cleanRef = cleanDisplayReference(m.referencia);
+  const isTrf = isTransferMovement(m);
+  const isInit = isInitialBalanceMovement(m);
+
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header">
+          <h3><i class="fas fa-pen-to-square"></i> Editar Movimiento — ${escapeHtml(m.id_movimiento)}</h3>
+          <button type="button" class="modal-close-btn" onclick="closeModal()">×</button>
+        </div>
+        <form id="edit-fin-form" class="modal-body" onsubmit="saveEditedFinanceMovement(event, '${escapeHtml(m.id_movimiento)}')">
+          ${isTrf ? `<div class="alert-banner alert-banner--info" style="margin-bottom:4px; font-size:12px;"><i class="fas fa-right-left"></i> Este movimiento forma parte de una transferencia interna entre cuentas.</div>` : ""}
+          ${m.orden_id ? `<div class="alert-banner alert-banner--info" style="margin-bottom:4px; font-size:12px;"><i class="fas fa-link"></i> Vinculado a <strong>${m.codigo_orden ? `Orden #${escapeHtml(m.codigo_orden)}` : escapeHtml(m.orden_id)}</strong>. Al cambiar el monto se recalculará el saldo automáticamente.</div>` : ""}
+          <div class="form-grid">
+            <div class="form-field"><label>Fecha *</label><input id="ef-fecha" type="date" class="form-input mono" value="${escapeHtml(datePart)}" required /></div>
+            <div class="form-field"><label>Hora</label><input id="ef-hora" type="time" class="form-input mono" value="${escapeHtml(timePart)}" /></div>
+            <div class="form-field">
+              <label>Tipo *</label>
+              <select id="ef-tipo" class="form-select">
+                <option value="ingreso" ${m.tipo === "ingreso" ? "selected" : ""}>Ingreso (+)</option>
+                <option value="egreso" ${m.tipo === "egreso" ? "selected" : ""}>Egreso (−)</option>
+              </select>
+            </div>
+            <div class="form-field"><label>Categoría *</label><input id="ef-cat" class="form-input" value="${escapeHtml(m.categoria || "")}" required /></div>
+          </div>
+
+          <div class="form-field"><label>Concepto *</label><input id="ef-concepto" class="form-input" value="${escapeHtml(m.concepto || "")}" required /></div>
+
+          <div class="form-grid">
+            <div class="form-field">
+              <label>Cuenta / Caja *</label>
+              <select id="ef-cuenta" class="form-select">
+                ${accs.map((a) => `<option value="${escapeHtml(a.id)}" ${a.id === m.cuenta_id ? "selected" : ""}>${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}
+              </select>
+            </div>
+            <div class="form-field">
+              <label style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <span>Monto ($ USD) *</span>
+                <button type="button" class="btn btn--outline btn--xs bs-calc-toggle-btn" onclick="toggleBsUsdCalc('editfin')"><i class="fas fa-calculator"></i> Calc. Bs → $</button>
+              </label>
+              <input id="ef-monto" type="number" min="0.01" step="0.01" class="form-input mono" value="${Number(m.monto_usd || 0).toFixed(2)}" required />
+            </div>
+          </div>
+
+          ${renderBsToUsdCalculatorWidget("editfin", "ef-monto", "ef-concepto")}
+
+          <div class="form-field"><label>Referencia</label><input id="ef-ref" class="form-input" value="${escapeHtml(cleanRef)}" /></div>
+
+          ${!isTrf ? `
+            <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; font-weight:700; cursor:pointer;">
+              <input type="checkbox" id="ef-saldo-ini" ${isInit ? "checked" : ""} style="width:16px; height:16px;" />
+              Es Saldo Inicial / Arranque de Cuenta (no suma a Ingresos Operativos)
+            </label>
+          ` : ""}
+
+          <div class="mat-bom-box" style="padding:11px;">
+            <div style="font-size:12px; font-weight:800; color:var(--text-brand); margin-bottom:6px;"><i class="fas fa-camera"></i> Comprobante Fotográfico</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <label class="btn btn--plum btn--xs" style="cursor:pointer;"><i class="fas fa-camera"></i> Tomar Foto <input type="file" accept="image/*" capture="environment" style="display:none;" onchange="handleEditFinPhotoUpload(this)" /></label>
+              <label class="btn btn--outline btn--xs" style="cursor:pointer;"><i class="fas fa-images"></i> Galería <input type="file" accept="image/*" style="display:none;" onchange="handleEditFinPhotoUpload(this)" /></label>
+            </div>
+            <div id="ef-photo-preview" style="margin-top:8px;">
+              ${tempEditFinPhoto ? `<div style="display:flex; align-items:center; gap:10px;"><img src="${escapeHtml(getCleanDriveImageUrl(tempEditFinPhoto))}" style="width:58px; height:58px; object-fit:cover; border-radius:8px; border:1px solid var(--border-color); cursor:pointer;" onclick="openLightbox('${escapeHtml(getCleanDriveImageUrl(tempEditFinPhoto))}', 'Comprobante')" /><button type="button" class="btn btn--danger btn--xs" onclick="clearEditFinPhoto()"><i class="fas fa-trash"></i> Quitar</button></div>` : `<span style="font-size:11.5px; color:var(--text-muted);">Sin foto adjunta.</span>`}
+            </div>
+          </div>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button>
+          <button type="submit" form="edit-fin-form" class="btn btn--berry"><i class="fas fa-save"></i> Guardar Cambios</button>
+        </div>
+      </div>
+    </div>
+  `);
+}
+
+async function handleEditFinPhotoUpload(input) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const prev = document.getElementById("ef-photo-preview");
+  if (prev) prev.innerHTML = `<span style="font-size:12px; color:var(--text-muted);"><i class="fas fa-spinner fa-spin"></i> Subiendo...</span>`;
+  try {
+    const up = await uploadMediaSmart(await compressImageFile(f), "comprobante", "fin_edit", "jpg");
+    tempEditFinPhoto = up.url;
+    if (prev) {
+      prev.innerHTML = `<div style="display:flex; align-items:center; gap:10px;"><img src="${escapeHtml(getCleanDriveImageUrl(up.url))}" style="width:58px; height:58px; object-fit:cover; border-radius:8px; border:1px solid var(--border-color);" /><button type="button" class="btn btn--danger btn--xs" onclick="clearEditFinPhoto()"><i class="fas fa-trash"></i> Quitar</button></div>`;
+    }
+    showToast("Foto actualizada.", "ok");
+  } catch (e) {
+    showToast("Error subiendo foto.", "error");
+  }
+}
+
+function clearEditFinPhoto() {
+  tempEditFinPhoto = "";
+  const prev = document.getElementById("ef-photo-preview");
+  if (prev) prev.innerHTML = `<span style="font-size:11.5px; color:var(--text-muted);">Sin foto adjunta.</span>`;
+}
+
+function saveEditedFinanceMovement(e, movId) {
+  e.preventDefault();
+  const m = (db.finanzas || []).find((x) => x.id_movimiento === movId);
+  if (!m) return;
+  const amt = round2(document.getElementById("ef-monto")?.value || 0);
+  if (amt <= 0) { showToast("Monto inválido.", "warn"); return; }
+
+  const acc = findBankAccountById(document.getElementById("ef-cuenta")?.value) || getBankAccounts()[0];
+  const datePart = document.getElementById("ef-fecha")?.value || getTodayISO();
+  const timePart = document.getElementById("ef-hora")?.value || "12:00";
+  const rate = Number(m.tasa_bcv) > 0 ? Number(m.tasa_bcv) : getActiveWorkshopRate();
+  const trfGroupId = extractTransferGroupId(m);
+  const userRef = String(document.getElementById("ef-ref")?.value || "").trim();
+  const finalRef = trfGroupId ? `${userRef ? userRef + " " : ""}[TRF:${trfGroupId}]` : userRef;
+  const isSaldoIni = Boolean(document.getElementById("ef-saldo-ini")?.checked);
+  let nextCat = String(document.getElementById("ef-cat")?.value || "").trim() || m.categoria;
+  if (isSaldoIni && !normalizeText(nextCat).startsWith("saldo inicial")) nextCat = "Saldo Inicial / Arranque de Cuenta";
+
+  m.fecha_hora = `${datePart} ${timePart}`;
+  m.tipo = document.getElementById("ef-tipo")?.value || m.tipo;
+  m.categoria = nextCat;
+  m.concepto = String(document.getElementById("ef-concepto")?.value || "").trim() || m.concepto;
+  m.cuenta_id = acc.id;
+  m.cuenta_nombre = acc.nombre;
+  m.metodo_pago = suggestMethodForBankAccount(acc.id);
+  m.monto_usd = amt;
+  m.monto_bs = acc.moneda === "VES" ? round2(amt * rate) : 0;
+  m.tasa_bcv = rate;
+  m.referencia = finalRef;
+  m.es_saldo_inicial = isSaldoIni;
+
+  const existingPhotos = getMovementPhotos(m);
+  const nextPhotos = tempEditFinPhoto ? [tempEditFinPhoto, ...(existingPhotos[1] && existingPhotos[1] !== tempEditFinPhoto ? [existingPhotos[1]] : [])] : [];
+  const encoded = encodeMovementPhotos(nextPhotos);
+  m.comprobante_foto = encoded.comprobante_foto;
+  m.comprobante_foto_2 = encoded.comprobante_foto_2;
+
+  if (m.orden_id) {
+    reconcileOrderBalanceFromLedger(m.orden_id);
+    reconcileManualCxcFromLedger(m.orden_id);
+    reconcileCxpFromLedger(m.orden_id);
+  }
+
+  tempEditFinPhoto = "";
+  saveDatabase(true, `Editar movimiento ${m.id_movimiento}`);
+  closeModal();
+  renderApp();
+  showToast("Movimiento actualizado y saldos reconciliados.", "ok");
+}
+
+function deleteFinanceMove(id) {
+  const m = (db.finanzas || []).find((x) => x.id_movimiento === id);
+  if (!m) return;
+  const trfGroupId = extractTransferGroupId(m);
+  const pairedLegs = trfGroupId ? (db.finanzas || []).filter((x) => extractTransferGroupId(x) === trfGroupId) : [m];
+  const isPaired = pairedLegs.length > 1;
+  const linkedTxt = m.orden_id ? " El saldo vinculado se recalculará automáticamente." : "";
+
+  Swal.fire({
+    icon: "warning",
+    title: isPaired ? "¿Eliminar transferencia completa?" : "¿Eliminar este movimiento?",
+    text: isPaired
+      ? `Se eliminarán ambos lados (entrada y salida) de esta transferencia (${fmtUsd(m.monto_usd)}). Quedará respaldada en Papelera.`
+      : `"${m.concepto}" (${fmtUsd(m.monto_usd)}).${linkedTxt} Quedará respaldado en Papelera.`,
+    showCancelButton: true,
+    confirmButtonColor: "#dc2626",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, eliminar"
+  }).then((res) => {
+    if (!res.isConfirmed) return;
+    if (isPaired) {
+      archiveToRecycleBin("transferencia", trfGroupId, `Transferencia: ${m.concepto} (${fmtUsd(m.monto_usd)})`, { legs: pairedLegs }, "Eliminación de transferencia emparejada");
+      pairedLegs.forEach((leg) => recordExplicitDelete("finanzas", leg.id_movimiento));
+      const idsToDrop = new Set(pairedLegs.map((l) => l.id_movimiento));
+      db.finanzas = db.finanzas.filter((x) => !idsToDrop.has(x.id_movimiento));
+    } else {
+      archiveToRecycleBin("finanza", m.id_movimiento, `${m.concepto} (${fmtUsd(m.monto_usd)})`, m, "Eliminación de movimiento");
+      recordExplicitDelete("finanzas", m.id_movimiento);
+      db.finanzas = db.finanzas.filter((x) => x.id_movimiento !== id);
+      if (m.orden_id) {
+        reconcileOrderBalanceFromLedger(m.orden_id);
+        reconcileManualCxcFromLedger(m.orden_id);
+        reconcileCxpFromLedger(m.orden_id);
+      }
+    }
+    saveDatabase(true, isPaired ? "Eliminar transferencia" : "Eliminar movimiento");
+    renderApp();
+    showToast(isPaired ? "Transferencia completa eliminada (recuperable en Papelera)." : "Movimiento eliminado y saldos actualizados.", "ok");
+  });
+}
+const deleteFinanceMovement = deleteFinanceMove;
+
+/* --- TRANSFERENCIA ENTRE CUENTAS (DIFERENCIAL DE MONTO + HASTA 2 FOTOS SOPORTE) --- */
+function openAccountTransferModal() {
+  const accs = getBankAccounts();
+  if (accs.length < 2) { showToast("Necesitas al menos 2 cuentas para transferir.", "warn"); return; }
+  const balInfo = getBalancesPorCuenta();
+  tempTrfPhoto1 = "";
+  tempTrfPhoto2 = "";
+
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-right-left"></i> Transferencia entre Cuentas / Cajas</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="trf-form" class="modal-body" onsubmit="confirmAccountTransfer(event)">
+          <div style="font-size:12px; color:var(--text-muted); background:var(--bg-subtle); padding:9px 12px; border-radius:10px;">
+            <i class="fas fa-info-circle" style="color:var(--text-accent);"></i> Las transferencias internas ajustan tus saldos reales <strong>sin inflar</strong> Ingresos ni Egresos Operativos.
+          </div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label>Cuenta Origen (Sale dinero) *</label>
+              <select id="trf-from" class="form-select">${accs.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.nombre)} (${fmtUsd(balInfo.balances[a.id])})</option>`).join("")}</select>
+            </div>
+            <div class="form-field">
+              <label>Cuenta Destino (Entra dinero) *</label>
+              <select id="trf-to" class="form-select">${accs.map((a, i) => `<option value="${escapeHtml(a.id)}" ${i === 1 ? "selected" : ""}>${escapeHtml(a.nombre)} (${fmtUsd(balInfo.balances[a.id])})</option>`).join("")}</select>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="form-field">
+              <label style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <span>Monto que sale ($ USD) *</span>
+                <button type="button" class="btn btn--outline btn--xs bs-calc-toggle-btn" onclick="toggleBsUsdCalc('trf')"><i class="fas fa-calculator"></i> Calc. Bs → $</button>
+              </label>
+              <input id="trf-amt" type="number" min="0.01" step="0.01" required class="form-input mono" placeholder="0.00" oninput="updateTransferBsPreview()" />
+              <div id="trf-bs-preview" style="font-size:11.5px; color:var(--text-muted); margin-top:3px;">≈ Bs. 0,00</div>
+            </div>
+            <div class="form-field">
+              <label>Fecha *</label>
+              <input id="trf-fecha" type="date" class="form-input mono" value="${getTodayISO()}" required />
+            </div>
+          </div>
+
+          ${renderBsToUsdCalculatorWidget("trf", "trf-amt", "trf-note")}
+
+          <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; font-weight:700; cursor:pointer;">
+            <input type="checkbox" id="trf-diff-toggle" onchange="toggleTransferDiffInput()" style="width:16px; height:16px;" />
+            ¿Entró un monto distinto en la cuenta destino (diferencial de tasa o comisión)?
+          </label>
+          <div id="trf-diff-box" class="form-field hidden">
+            <label>Monto real que ENTRA en la cuenta destino ($ USD) *</label>
+            <input id="trf-amt-in" type="number" min="0.01" step="0.01" class="form-input mono" placeholder="Ej: 98.50" />
+          </div>
+
+          <div class="form-grid">
+            <div class="form-field"><label>Concepto / Nota</label><input id="trf-note" class="form-input" placeholder="Ej: Cambio de Bs a divisas / Depósito" /></div>
+            <div class="form-field"><label>Referencia (Opcional)</label><input id="trf-ref" class="form-input" placeholder="Ej: Pago móvil #9921" /></div>
+          </div>
+
+          <!-- HASTA 2 FOTOS SOPORTE OPCIONALES (EJ: CAPTURE + BILLETES) -->
+          <div class="mat-bom-box" style="padding:11px;">
+            <div style="font-size:12px; font-weight:800; color:var(--text-brand); margin-bottom:8px;"><i class="fas fa-images"></i> Fotos Soporte (Hasta 2 opcionales · Capture + Efectivo)</div>
+            <div class="form-grid">
+              <div class="trf-photo-slot">
+                <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">Foto Soporte #1</div>
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                  <label class="btn btn--plum btn--xs" style="cursor:pointer;"><i class="fas fa-camera"></i> Cámara <input type="file" accept="image/*" capture="environment" style="display:none;" onchange="handleTrfPhotoUpload(1, this)" /></label>
+                  <label class="btn btn--outline btn--xs" style="cursor:pointer;"><i class="fas fa-image"></i> Galería <input type="file" accept="image/*" style="display:none;" onchange="handleTrfPhotoUpload(1, this)" /></label>
+                </div>
+                <div id="trf-photo-prev-1" style="margin-top:6px;"></div>
+              </div>
+              <div class="trf-photo-slot">
+                <div style="font-size:11.5px; font-weight:700; margin-bottom:5px;">Foto Soporte #2</div>
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                  <label class="btn btn--plum btn--xs" style="cursor:pointer;"><i class="fas fa-camera"></i> Cámara <input type="file" accept="image/*" capture="environment" style="display:none;" onchange="handleTrfPhotoUpload(2, this)" /></label>
+                  <label class="btn btn--outline btn--xs" style="cursor:pointer;"><i class="fas fa-image"></i> Galería <input type="file" accept="image/*" style="display:none;" onchange="handleTrfPhotoUpload(2, this)" /></label>
+                </div>
+                <div id="trf-photo-prev-2" style="margin-top:6px;"></div>
+              </div>
+            </div>
+          </div>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button>
+          <button type="submit" form="trf-form" class="btn btn--plum"><i class="fas fa-right-left"></i> Ejecutar Transferencia</button>
+        </div>
+      </div>
+    </div>
+  `);
+}
+const openTransferBetweenAccountsModal = openAccountTransferModal;
+
+function updateTransferBsPreview() {
+  const amt = Number(document.getElementById("trf-amt")?.value || 0);
+  const el = document.getElementById("trf-bs-preview");
+  if (el) el.textContent = `≈ ${fmtBs(amt)} (a ${getActiveRateLabel()} Bs. ${getActiveWorkshopRate().toFixed(2)})`;
+}
+
+function toggleTransferDiffInput() {
+  const checked = Boolean(document.getElementById("trf-diff-toggle")?.checked);
+  const box = document.getElementById("trf-diff-box");
+  if (box) box.classList.toggle("hidden", !checked);
+  if (checked) {
+    const outAmt = document.getElementById("trf-amt")?.value || "";
+    const inInp = document.getElementById("trf-amt-in");
+    if (inInp && !inInp.value) inInp.value = outAmt;
+  }
+}
+
+async function handleTrfPhotoUpload(slot, input) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const prev = document.getElementById(`trf-photo-prev-${slot}`);
+  if (prev) prev.innerHTML = `<span style="font-size:11px; color:var(--text-muted);"><i class="fas fa-spinner fa-spin"></i> Subiendo...</span>`;
+  try {
+    const up = await uploadMediaSmart(await compressImageFile(f), "comprobante", `trf_${slot}`, "jpg");
+    if (slot === 1) tempTrfPhoto1 = up.url;
+    else tempTrfPhoto2 = up.url;
+    if (prev) {
+      prev.innerHTML = `<div style="display:flex; align-items:center; gap:8px;"><img src="${escapeHtml(getCleanDriveImageUrl(up.url))}" style="width:48px; height:48px; object-fit:cover; border-radius:7px; border:1px solid var(--border-color);" /><button type="button" class="btn btn--danger btn--xs" onclick="clearTrfPhoto(${slot})"><i class="fas fa-times"></i></button></div>`;
+    }
+    showToast(`Foto soporte #${slot} lista.`, "ok");
+  } catch (e) {
+    if (prev) prev.innerHTML = "";
+    showToast("Error subiendo foto.", "error");
+  }
+}
+
+function clearTrfPhoto(slot) {
+  if (slot === 1) tempTrfPhoto1 = "";
+  else tempTrfPhoto2 = "";
+  const prev = document.getElementById(`trf-photo-prev-${slot}`);
+  if (prev) prev.innerHTML = "";
 }
 
 function confirmAccountTransfer(e) {
   e.preventDefault();
-  const fromId = document.getElementById("trf-from").value;
-  const toId = document.getElementById("trf-to").value;
-  const amt = round2(document.getElementById("trf-amt").value);
-  if (fromId === toId || amt <= 0) { showToast("Elige dos cuentas distintas y monto mayor a 0.", "warn"); return; }
-  const accFrom = getBankAccounts().find((a) => a.id === fromId);
-  const accTo = getBankAccounts().find((a) => a.id === toId);
+  const fromId = document.getElementById("trf-from")?.value;
+  const toId = document.getElementById("trf-to")?.value;
+  const amtOut = round2(document.getElementById("trf-amt")?.value || 0);
+  const hasDiff = Boolean(document.getElementById("trf-diff-toggle")?.checked);
+  const amtIn = hasDiff ? round2(document.getElementById("trf-amt-in")?.value || 0) : amtOut;
+
+  if (!fromId || !toId || fromId === toId) { showToast("Elige dos cuentas distintas.", "warn"); return; }
+  if (amtOut <= 0 || amtIn <= 0) { showToast("Ingresa montos válidos mayores a 0.", "warn"); return; }
+  const accFrom = findBankAccountById(fromId);
+  const accTo = findBankAccountById(toId);
   if (!accFrom || !accTo) { showToast("Selecciona dos cuentas válidas.", "warn"); return; }
-  const note = document.getElementById("trf-note").value.trim() || "Transferencia interna";
-  const now = getLocalDateTimeISO();
-  const rate = Number(db.config.tasaBcv) || 0;
+
+  const note = String(document.getElementById("trf-note")?.value || "").trim() || "Transferencia interna";
+  const userRef = String(document.getElementById("trf-ref")?.value || "").trim();
+  const ts = Date.now();
+  const trfGroupId = "TRF-" + ts;
+  const refEncoded = `${userRef ? userRef + " " : ""}[TRF:${trfGroupId}]`;
+  const dateStr = document.getElementById("trf-fecha")?.value || getTodayISO();
+  const timeNow = getLocalDateTimeISO().slice(11, 16) || "12:00";
+  const nowStr = `${dateStr} ${timeNow}`;
+  const rate = getActiveWorkshopRate();
+  const photosEnc = encodeMovementPhotos([tempTrfPhoto1, tempTrfPhoto2]);
+  const diffLabel = hasDiff && Math.abs(amtIn - amtOut) > 0.005 ? ` (sale ${fmtUsd(amtOut)} → entra ${fmtUsd(amtIn)})` : "";
+
   db.finanzas.unshift(
-    { id_movimiento: "FIN-" + Date.now() + "B", fecha_hora: now, tipo: "ingreso", categoria: "Transferencia Interna", concepto: `Recibido de ${accFrom.nombre}: ${note}`, orden_id: "", codigo_orden: "", monto_usd: amt, monto_bs: accTo.moneda === "VES" ? round2(amt * rate) : 0, tasa_bcv: rate, metodo_pago: "transferencia", cuenta_id: accTo.id, cuenta_nombre: accTo.nombre, referencia: "Traspaso", comprobante_foto: "", registrado_por: currentUser.nombre },
-    { id_movimiento: "FIN-" + Date.now() + "A", fecha_hora: now, tipo: "egreso", categoria: "Transferencia Interna", concepto: `Enviado a ${accTo.nombre}: ${note}`, orden_id: "", codigo_orden: "", monto_usd: amt, monto_bs: accFrom.moneda === "VES" ? round2(amt * rate) : 0, tasa_bcv: rate, metodo_pago: "transferencia", cuenta_id: accFrom.id, cuenta_nombre: accFrom.nombre, referencia: "Traspaso", comprobante_foto: "", registrado_por: currentUser.nombre }
+    {
+      id_movimiento: `FIN-${ts}B`, fecha_hora: nowStr, tipo: "ingreso",
+      categoria: "Transferencia entre Cuentas", concepto: `Recibido de ${accFrom.nombre}: ${note}${diffLabel}`,
+      orden_id: "", codigo_orden: "", monto_usd: amtIn,
+      monto_bs: accTo.moneda === "VES" ? round2(amtIn * rate) : 0, tasa_bcv: rate,
+      metodo_pago: "transferencia", cuenta_id: accTo.id, cuenta_nombre: accTo.nombre,
+      referencia: refEncoded, comprobante_foto: photosEnc.comprobante_foto, comprobante_foto_2: photosEnc.comprobante_foto_2,
+      es_transferencia: true, es_saldo_inicial: false, transfer_group_id: trfGroupId,
+      registrado_por: currentUser ? currentUser.nombre : "Sistema"
+    },
+    {
+      id_movimiento: `FIN-${ts}A`, fecha_hora: nowStr, tipo: "egreso",
+      categoria: "Transferencia entre Cuentas", concepto: `Enviado a ${accTo.nombre}: ${note}${diffLabel}`,
+      orden_id: "", codigo_orden: "", monto_usd: amtOut,
+      monto_bs: accFrom.moneda === "VES" ? round2(amtOut * rate) : 0, tasa_bcv: rate,
+      metodo_pago: "transferencia", cuenta_id: accFrom.id, cuenta_nombre: accFrom.nombre,
+      referencia: refEncoded, comprobante_foto: photosEnc.comprobante_foto, comprobante_foto_2: photosEnc.comprobante_foto_2,
+      es_transferencia: true, es_saldo_inicial: false, transfer_group_id: trfGroupId,
+      registrado_por: currentUser ? currentUser.nombre : "Sistema"
+    }
   );
-  saveDatabase(true, "Transferencia entre cuentas");
+  tempTrfPhoto1 = "";
+  tempTrfPhoto2 = "";
+  saveDatabase(true, `Transferencia ${accFrom.nombre} -> ${accTo.nombre}`);
   closeModal();
   renderApp();
-  showToast(`Transferencia de ${fmtUsd(amt)} realizada.`, "ok");
+  showToast(`Transferencia registrada (${fmtUsd(amtOut)} → ${fmtUsd(amtIn)}).`, "ok");
 }
 
-function renderProfitabilityReport() {
-  const ords = getDateFilteredOrders().filter((o) => o.estado !== "anulado");
-  const totVenta = round2(ords.reduce((s, o) => s + Number(o.precio_venta || 0), 0));
-  const totMat = round2(ords.reduce((s, o) => s + Number(o.costo_materiales || 0), 0));
-  const totUtil = round2(totVenta - totMat);
-  const avgM = totVenta > 0 ? Math.round((totUtil / totVenta) * 100) : 0;
-  return `
-    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px,1fr)); gap:12px; margin-bottom:14px;">
-      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">VENTAS</small><div class="mono" style="font-size:1.25rem; font-weight:800;">${fmtUsd(totVenta)}</div></div>
-      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">MATERIALES</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#d97706;">${fmtUsd(totMat)}</div></div>
-      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">UTILIDAD NETA</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#10b981;">${fmtUsd(totUtil)} (${avgM}%)</div></div>
+/* --- GESTIÓN DINÁMICA DE CUENTAS BANCARIAS Y CAJAS (SUMAR / RESTAR / SALDO INICIAL / AGREGAR / QUITAR) --- */
+function openManageAccountsModal() {
+  const balInfo = getBalancesPorCuenta();
+  const accs = balInfo.cuentas;
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--lg">
+        <div class="modal-header"><h3><i class="fas fa-building-columns"></i> Gestionar Cuentas, Cajas y Saldo Inicial</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          <div style="font-size:12.5px; color:var(--text-muted); background:var(--bg-subtle); padding:10px 12px; border-radius:10px;">
+            Disponibilidad Líquida Total: <strong class="mono" style="color:var(--text-brand);">${fmtUsd(balInfo.totalLiquido)}</strong> (${fmtBs(balInfo.totalLiquido)}). Usa <strong>+ Sumar</strong> para cargar saldo inicial sin inflar ingresos operativos.
+          </div>
+          <div style="display:flex; flex-direction:column; gap:8px;">
+            ${accs.map((a) => {
+              const bal = balInfo.balances[a.id] || 0;
+              return `
+                <div class="bank-manage-row">
+                  <div>
+                    <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+                      <strong>${escapeHtml(a.nombre)}</strong>
+                      <span class="badge ${a.moneda === "VES" ? "badge--info" : "badge--ok"}" style="font-size:10px;">${escapeHtml(a.moneda)}</span>
+                    </div>
+                    <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">
+                      Saldo Real: <strong class="mono" style="color:${bal < 0 ? "#dc2626" : "var(--text-main)"};">${fmtUsd(bal)}</strong> (${fmtBs(bal)})
+                    </div>
+                  </div>
+                  <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                    <button type="button" class="btn btn--success btn--xs" onclick="adjustBankAccountBalancePrompt('${escapeHtml(a.id)}', 'ingreso')" title="Sumar saldo o cargar saldo inicial"><i class="fas fa-plus"></i> Sumar</button>
+                    <button type="button" class="btn btn--warning btn--xs" onclick="adjustBankAccountBalancePrompt('${escapeHtml(a.id)}', 'egreso')" title="Restar o ajustar salida"><i class="fas fa-minus"></i> Restar</button>
+                    ${accs.length > 1 ? `<button type="button" class="btn btn--danger btn--xs" onclick="removeBankAccount('${escapeHtml(a.id)}')" title="Quitar cuenta"><i class="fas fa-trash"></i></button>` : ""}
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+
+          <form onsubmit="addBankAccountModal(event)" class="mat-bom-box" style="margin-top:6px;">
+            <strong style="color:var(--text-brand); font-size:13px;"><i class="fas fa-plus-circle"></i> Agregar Nueva Cuenta o Caja</strong>
+            <div class="form-grid form-grid--3">
+              <div class="form-field"><label>Nombre *</label><input id="new-acc-name" class="form-input" required placeholder="Ej: Banesco Pago Móvil" /></div>
+              <div class="form-field"><label>Moneda</label><select id="new-acc-cur" class="form-select"><option value="USD">USD ($)</option><option value="VES">VES (Bs.)</option></select></div>
+              <div class="form-field"><label>Saldo Inicial ($)</label><input id="new-acc-init" type="number" min="0" step="0.01" class="form-input mono" value="0" /></div>
+            </div>
+            <button type="submit" class="btn btn--plum btn--sm" style="align-self:flex-start;"><i class="fas fa-plus"></i> Agregar Cuenta</button>
+          </form>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cerrar</button></div>
+      </div>
     </div>
-    <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
-      <thead><tr><th>#</th><th>Trabajo</th><th>Tiempo</th><th>Venta</th><th>Materiales</th><th>Utilidad</th><th>Margen</th></tr></thead>
-      <tbody>
-        ${ords.map((o) => {
-          const m = o.precio_venta > 0 ? Math.round((o.utilidad_estimada / o.precio_venta) * 100) : 0;
-          return `<tr><td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td><td><strong>${escapeHtml(o.titulo_trabajo)}</strong></td><td class="mono">${formatTimerClock(o)}</td><td class="mono">${fmtUsd(o.precio_venta)}</td><td class="mono" style="color:#d97706;">${fmtUsd(o.costo_materiales)}</td><td class="mono" style="color:#10b981; font-weight:800;">${fmtUsd(o.utilidad_estimada)}</td><td><span class="badge ${m >= 50 ? "badge--ok" : "badge--warn"}">${m}%</span></td></tr>`;
-        }).join("")}
-      </tbody>
-    </table></div></div>
-  `;
+  `);
+}
+const openManageBankAccountsModal = openManageAccountsModal;
+
+function adjustBankAccountBalancePrompt(accId, tipo = "ingreso") {
+  const acc = findBankAccountById(accId);
+  if (!acc) return;
+  const isSum = tipo === "ingreso";
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) openManageAccountsModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header">
+          <h3><i class="fas ${isSum ? "fa-plus-circle" : "fa-minus-circle"}"></i> ${isSum ? "Sumar Saldo" : "Restar / Ajustar"} — ${escapeHtml(acc.nombre)}</h3>
+          <button type="button" class="modal-close-btn" onclick="openManageAccountsModal()">×</button>
+        </div>
+        <form id="adj-acc-form" class="modal-body" onsubmit="saveAccountBalanceAdjustment(event, '${escapeHtml(acc.id)}', '${tipo}')">
+          <div style="padding:10px 12px; border-radius:10px; background:var(--bg-subtle); font-size:12.5px;">
+            Saldo actual en <strong>${escapeHtml(acc.nombre)}</strong>: <strong class="mono">${fmtUsd(getAccountBalance(acc.id))}</strong>
+          </div>
+          <div class="form-field">
+            <label style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+              <span>Monto a ${isSum ? "sumar" : "restar"} ($ USD) *</span>
+              <button type="button" class="btn btn--outline btn--xs bs-calc-toggle-btn" onclick="toggleBsUsdCalc('adjacc')"><i class="fas fa-calculator"></i> Calc. Bs → $</button>
+            </label>
+            <input id="adj-acc-amt" type="number" min="0.01" step="0.01" required class="form-input mono" placeholder="0.00" />
+          </div>
+          ${renderBsToUsdCalculatorWidget("adjacc", "adj-acc-amt", "adj-acc-note")}
+          <div class="form-field">
+            <label>Motivo / Nota</label>
+            <input id="adj-acc-note" class="form-input" value="${isSum ? `Saldo inicial / arranque — ${acc.nombre}` : `Ajuste de salida — ${acc.nombre}`}" required />
+          </div>
+          ${isSum ? `
+            <label style="display:flex; align-items:flex-start; gap:8px; font-size:12.5px; cursor:pointer; background:var(--bg-subtle); padding:9px 11px; border-radius:9px;">
+              <input type="checkbox" id="adj-acc-is-init" checked style="width:16px; height:16px; margin-top:2px;" />
+              <span><strong>Es Saldo Inicial / Arranque de Cuenta</strong><br/><small style="color:var(--text-muted);">No infla los Ingresos Operativos ni la rentabilidad del período.</small></span>
+            </label>
+          ` : ""}
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn--outline" onclick="openManageAccountsModal()">Volver</button>
+          <button type="submit" form="adj-acc-form" class="btn ${isSum ? "btn--success" : "btn--warning"}"><i class="fas fa-check"></i> Aplicar Ajuste</button>
+        </div>
+      </div>
+    </div>
+  `);
 }
 
+function saveAccountBalanceAdjustment(e, accId, tipo) {
+  e.preventDefault();
+  const acc = findBankAccountById(accId);
+  if (!acc) return;
+  const amt = round2(document.getElementById("adj-acc-amt")?.value || 0);
+  if (amt <= 0) { showToast("Ingresa un monto válido.", "warn"); return; }
+  const isInit = Boolean(tipo === "ingreso" && document.getElementById("adj-acc-is-init")?.checked);
+  const note = String(document.getElementById("adj-acc-note")?.value || "").trim() || (isInit ? `Saldo inicial — ${acc.nombre}` : `Ajuste — ${acc.nombre}`);
+  const rate = getActiveWorkshopRate();
+
+  db.finanzas.unshift({
+    id_movimiento: "FIN-" + Date.now(),
+    fecha_hora: getLocalDateTimeISO(),
+    tipo,
+    categoria: isInit ? "Saldo Inicial / Arranque de Cuenta" : (tipo === "ingreso" ? "Ajuste de Caja (+)" : "Ajuste de Caja (−)"),
+    concepto: note,
+    orden_id: "",
+    codigo_orden: "",
+    monto_usd: amt,
+    monto_bs: acc.moneda === "VES" ? round2(amt * rate) : 0,
+    tasa_bcv: rate,
+    metodo_pago: suggestMethodForBankAccount(acc.id),
+    cuenta_id: acc.id,
+    cuenta_nombre: acc.nombre,
+    referencia: isInit ? "Arranque" : "Ajuste Manual",
+    comprobante_foto: "",
+    comprobante_foto_2: "",
+    es_saldo_inicial: isInit,
+    es_transferencia: false,
+    transfer_group_id: "",
+    registrado_por: currentUser ? currentUser.nombre : "Sistema"
+  });
+  saveDatabase(true, `Ajuste saldo ${acc.nombre}`);
+  openManageAccountsModal();
+  renderApp();
+  showToast(`Saldo de ${acc.nombre} actualizado (${tipo === "ingreso" ? "+" : "-"}${fmtUsd(amt)}).`, "ok");
+}
+
+function addBankAccountModal(e) {
+  e.preventDefault();
+  const name = String(document.getElementById("new-acc-name")?.value || "").trim();
+  const cur = document.getElementById("new-acc-cur")?.value || "USD";
+  const initBal = round2(document.getElementById("new-acc-init")?.value || 0);
+  if (!name) return;
+  const newAcc = { id: "CTA-" + Date.now(), nombre: name, moneda: cur, saldo_inicial: 0 };
+  db.config.bancos_cuentas.push(newAcc);
+  if (initBal > 0) {
+    const rate = getActiveWorkshopRate();
+    db.finanzas.unshift({
+      id_movimiento: "FIN-" + Date.now(),
+      fecha_hora: getLocalDateTimeISO(),
+      tipo: "ingreso",
+      categoria: "Saldo Inicial / Arranque de Cuenta",
+      concepto: `Saldo inicial de apertura — ${name}`,
+      orden_id: "",
+      codigo_orden: "",
+      monto_usd: initBal,
+      monto_bs: cur === "VES" ? round2(initBal * rate) : 0,
+      tasa_bcv: rate,
+      metodo_pago: suggestMethodForBankAccount(newAcc.id),
+      cuenta_id: newAcc.id,
+      cuenta_nombre: newAcc.nombre,
+      referencia: "Apertura",
+      comprobante_foto: "",
+      comprobante_foto_2: "",
+      es_saldo_inicial: true,
+      es_transferencia: false,
+      transfer_group_id: "",
+      registrado_por: currentUser ? currentUser.nombre : "Sistema"
+    });
+  }
+  saveDatabase(true, `Nueva cuenta: ${name}`);
+  openManageAccountsModal();
+  renderApp();
+  showToast(`Cuenta "${name}" agregada.`, "ok");
+}
+
+function removeBankAccount(id) {
+  const acc = findBankAccountById(id);
+  if (!acc || getBankAccounts().length <= 1) return;
+  Swal.fire({
+    icon: "warning",
+    title: `¿Quitar cuenta "${acc.nombre}"?`,
+    text: "Los movimientos históricos en el Libro Diario se conservarán y la cuenta quedará respaldada en Papelera.",
+    showCancelButton: true,
+    confirmButtonColor: "#dc2626",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, quitar"
+  }).then((res) => {
+    if (!res.isConfirmed) return;
+    archiveToRecycleBin("cuenta_bancaria", acc.id, `${acc.nombre} (${acc.moneda})`, acc, "Eliminación de cuenta bancaria/caja");
+    db.config.bancos_cuentas = db.config.bancos_cuentas.filter((a) => a.id !== id);
+    saveDatabase(true, `Quitar cuenta ${acc.nombre}`);
+    openManageAccountsModal();
+    renderApp();
+    showToast(`Cuenta "${acc.nombre}" retirada.`, "ok");
+  });
+}
+
+/* --- MODAL MULTI-TASA (TASA MANUAL PRINCIPAL FIJA + BCV € + BCV $ + BINANCE/PARALELO) --- */
+function openRatesModal() {
+  const cfg = (db && db.config) || {};
+  const manual = Number(cfg.tasaManual) || 0;
+  const eur = Number(cfg.tasaBcv) || 0;
+  const usd = Number(cfg.tasaBcvUsd) || 0;
+  const bin = Number(cfg.tasaBinance) || 0;
+
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header">
+          <h3><i class="fas fa-coins"></i> Control de Tasas de Cambio (Manual / BCV / Binance)</h3>
+          <button type="button" class="modal-close-btn" onclick="closeModal()">×</button>
+        </div>
+        <form id="rates-form" class="modal-body" onsubmit="saveRatesModal(event)">
+          <div class="mat-bom-box" style="border-color:rgba(217,119,6,0.45); background:rgba(245,158,11,0.08);">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+              <strong style="color:#b45309; font-size:13.5px;"><i class="fas fa-star"></i> Tasa Manual Principal del Taller (Fija)</strong>
+              <span class="badge ${manual > 0 ? "badge--warn" : "badge--muted"}">${manual > 0 ? "ACTIVA" : "Usando BCV automático"}</span>
+            </div>
+            <p style="font-size:12px; color:var(--text-secondary); margin:0;">
+              Si defines una tasa aquí, se mantiene fija en toda la app y <strong>nunca</strong> se sobrescribe al actualizar las tasas referenciales. Déjala en <strong>0</strong> para usar BCV automáticamente.
+            </p>
+            <input id="rate-manual-input" type="number" min="0" step="0.01" class="form-input mono" style="font-size:1.15rem; font-weight:800;" value="${manual > 0 ? manual.toFixed(2) : ""}" placeholder="0 = Usar BCV automático" />
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              ${eur > 0 ? `<button type="button" class="btn btn--outline btn--xs" onclick="copyRefRateToManual('rate-bcv-eur')">Usar BCV € (${eur.toFixed(2)})</button>` : ""}
+              ${usd > 0 ? `<button type="button" class="btn btn--outline btn--xs" onclick="copyRefRateToManual('rate-bcv-usd')">Usar BCV $ (${usd.toFixed(2)})</button>` : ""}
+              ${bin > 0 ? `<button type="button" class="btn btn--outline btn--xs" onclick="copyRefRateToManual('rate-binance')">Usar Binance (${bin.toFixed(2)})</button>` : ""}
+              <button type="button" class="btn btn--outline btn--xs" onclick="document.getElementById('rate-manual-input').value='';">Sin fija (Usar BCV)</button>
+            </div>
+          </div>
+
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <strong style="font-size:13px; color:var(--text-brand);">Tasas Referenciales en Vivo</strong>
+            <button type="button" class="btn btn--plum btn--xs" onclick="refreshRatesFromModal()"><i class="fas fa-sync-alt"></i> Consultar Online Ahora</button>
+          </div>
+
+          <div class="form-grid form-grid--3">
+            <div class="form-field">
+              <label>BCV Euro (€)</label>
+              <input id="rate-bcv-eur" type="number" min="0" step="0.01" class="form-input mono" value="${eur > 0 ? eur.toFixed(2) : ""}" placeholder="0.00" />
+            </div>
+            <div class="form-field">
+              <label>BCV Dólar ($)</label>
+              <input id="rate-bcv-usd" type="number" min="0" step="0.01" class="form-input mono" value="${usd > 0 ? usd.toFixed(2) : ""}" placeholder="0.00" />
+            </div>
+            <div class="form-field">
+              <label>Binance / Paralelo</label>
+              <input id="rate-binance" type="number" min="0" step="0.01" class="form-input mono" value="${bin > 0 ? bin.toFixed(2) : ""}" placeholder="0.00" />
+            </div>
+          </div>
+
+          ${cfg.tasaFechaActualizacion ? `<div style="font-size:11.5px; color:var(--text-muted);">Última consulta online: <strong class="mono">${escapeHtml(cfg.tasaFechaActualizacion)}</strong></div>` : ""}
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button>
+          <button type="submit" form="rates-form" class="btn btn--berry"><i class="fas fa-save"></i> Guardar Tasas</button>
+        </div>
+      </div>
+    </div>
+  `);
+}
+
+function copyRefRateToManual(sourceId) {
+  const src = document.getElementById(sourceId);
+  const dst = document.getElementById("rate-manual-input");
+  if (src && dst && Number(src.value) > 0) dst.value = Number(src.value).toFixed(2);
+}
+
+async function refreshRatesFromModal() {
+  showToast("Consultando tasas BCV € / BCV $ / Paralelo...", "ok");
+  await fetchLiveBcvRate(false);
+  openRatesModal();
+}
+
+function saveRatesModal(e) {
+  e.preventDefault();
+  const manual = Math.max(0, round2(document.getElementById("rate-manual-input")?.value || 0));
+  const eur = Math.max(0, round2(document.getElementById("rate-bcv-eur")?.value || 0));
+  const usd = Math.max(0, round2(document.getElementById("rate-bcv-usd")?.value || 0));
+  const bin = Math.max(0, round2(document.getElementById("rate-binance")?.value || 0));
+
+  db.config.tasaManual = manual;
+  if (eur > 0) db.config.tasaBcv = eur;
+  if (usd > 0) db.config.tasaBcvUsd = usd;
+  if (bin > 0) db.config.tasaBinance = bin;
+  db.config.tasaFechaActualizacion = new Date().toLocaleString("es-VE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+
+  saveDatabase(true, manual > 0 ? `Tasa manual -> ${manual}` : "Actualizar tasas referenciales");
+  updateTopbarRateLabel();
+  closeModal();
+  renderApp();
+  showToast(manual > 0 ? `★ Tasa Manual fijada en Bs. ${manual.toFixed(2)}.` : `Tasas guardadas · Activa: ${getActiveRateLabel()} Bs. ${getActiveWorkshopRate().toFixed(2)}.`, "ok");
+}
+
+/* --- COBRO DE ÓRDENES (PARTIDA DOBLE USD + BS + CALC BS→$ + COMPROBANTE) --- */
 function openOrderPaymentModal(orderId) {
   const o = getOrderById(orderId);
   if (!o) return;
@@ -5045,9 +6843,13 @@ function openOrderPaymentModal(orderId) {
       <div class="modal-box">
         <div class="modal-header"><h3><i class="fas fa-hand-holding-dollar"></i> Cobrar / Abonar — Orden #${escapeHtml(o.codigo_orden)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <div class="modal-body">
-          <div style="display:flex; justify-content:space-between; padding:12px; border-radius:12px; background:var(--bg-subtle);">
+          <div style="display:flex; justify-content:space-between; align-items:center; padding:12px; border-radius:12px; background:var(--bg-subtle); gap:10px;">
             <div><strong>${escapeHtml(o.nombre_cliente)}</strong><div style="font-size:12px; color:var(--text-muted);">${escapeHtml(o.titulo_trabajo)}</div></div>
-            <div style="text-align:right;"><small style="color:var(--text-muted);">Saldo</small><div class="mono" style="font-size:1.2rem; font-weight:800; color:#dc2626;">${fmtUsd(o.saldo_pendiente)}</div></div>
+            <div style="text-align:right;">
+              <small style="color:var(--text-muted);">Saldo Pendiente</small>
+              <div class="mono" style="font-size:1.25rem; font-weight:800; color:#dc2626;">${fmtUsd(o.saldo_pendiente)}</div>
+              <div class="mono" style="font-size:11px; color:#0284c7;">≈ ${fmtBs(o.saldo_pendiente)}</div>
+            </div>
           </div>
           <div id="payment-lines-container" style="display:flex; flex-direction:column; gap:10px;"></div>
           <button type="button" class="btn btn--outline btn--sm" onclick="addPaymentSplitLine('${o.id_orden}')" style="align-self:flex-start;"><i class="fas fa-plus"></i> Partida Doble (USD + Bs)</button>
@@ -5068,13 +6870,20 @@ function renderPaymentLinesUI(saldoTotal) {
     const acc = accs.find((a) => a.id === line.cuenta_id) || accs[0];
     return `
       <div class="mat-bom-box" style="padding:11px;">
-        <div style="display:flex; justify-content:space-between;"><strong style="color:var(--text-brand); font-size:12px;">Pago #${i + 1}</strong>${tempPaymentLines.length > 1 ? `<button type="button" class="btn btn--danger btn--xs" onclick="tempPaymentLines.splice(${i},1); renderPaymentLinesUI(${saldoTotal});">Quitar</button>` : ""}</div>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong style="color:var(--text-brand); font-size:12px;">Pago #${i + 1}</strong>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button type="button" class="btn btn--outline btn--xs bs-calc-toggle-btn" onclick="toggleBsUsdCalc('ordpay${i}')"><i class="fas fa-calculator"></i> Calc. Bs → $</button>
+            ${tempPaymentLines.length > 1 ? `<button type="button" class="btn btn--danger btn--xs" onclick="tempPaymentLines.splice(${i},1); renderPaymentLinesUI(${saldoTotal});">Quitar</button>` : ""}
+          </div>
+        </div>
         <div class="form-grid">
-          <div class="form-field"><label>Cuenta</label><select class="form-select" onchange="tempPaymentLines[${i}].cuenta_id=this.value; renderPaymentLinesUI(${saldoTotal});">${accs.map((a) => `<option value="${a.id}" ${a.id === line.cuenta_id ? "selected" : ""}>${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select></div>
-          <div class="form-field"><label>Monto $ ${acc.moneda === "VES" ? `(${fmtBs(line.monto_usd)})` : ""}</label><input type="number" min="0" step="0.01" class="form-input mono" value="${line.monto_usd}" oninput="tempPaymentLines[${i}].monto_usd=Number(this.value)||0; updatePaymentSplitTotal(${saldoTotal});" /></div>
-          <div class="form-field"><label>Referencia</label><input class="form-input" value="${escapeHtml(line.referencia)}" oninput="tempPaymentLines[${i}].referencia=this.value;" /></div>
+          <div class="form-field"><label>Cuenta</label><select class="form-select" onchange="tempPaymentLines[${i}].cuenta_id=this.value; renderPaymentLinesUI(${saldoTotal});">${accs.map((a) => `<option value="${escapeHtml(a.id)}" ${a.id === line.cuenta_id ? "selected" : ""}>${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select></div>
+          <div class="form-field"><label>Monto $ ${acc.moneda === "VES" ? `(${fmtBs(line.monto_usd)})` : ""}</label><input id="ord-pay-amt-${i}" type="number" min="0" step="0.01" class="form-input mono" value="${line.monto_usd}" oninput="tempPaymentLines[${i}].monto_usd=Number(this.value)||0; updatePaymentSplitTotal(${saldoTotal});" /></div>
+          <div class="form-field"><label>Referencia</label><input id="ord-pay-ref-${i}" class="form-input" value="${escapeHtml(line.referencia)}" oninput="tempPaymentLines[${i}].referencia=this.value;" /></div>
           <div class="form-field"><label>Comprobante</label><input type="file" accept="image/*" class="form-input" style="padding:6px;" onchange="uploadPaymentLineProof(${i}, this)" /></div>
         </div>
+        ${renderBsToUsdCalculatorWidget(`ordpay${i}`, `ord-pay-amt-${i}`, `ord-pay-ref-${i}`)}
       </div>
     `;
   }).join("");
@@ -5111,13 +6920,34 @@ function confirmOrderPayment(orderId) {
   if (!o) return;
   const valid = tempPaymentLines.filter((l) => Number(l.monto_usd) > 0);
   if (!valid.length) return;
-  const rate = Number(db.config.tasaBcv) || 0;
+  const rate = getActiveWorkshopRate();
   let totalPaid = 0;
-  valid.forEach((l) => {
+  valid.forEach((l, idx) => {
     const amt = round2(l.monto_usd);
-    const acc = getBankAccounts().find((a) => a.id === l.cuenta_id) || getBankAccounts()[0];
+    const acc = findBankAccountById(l.cuenta_id) || getBankAccounts()[0];
     totalPaid += amt;
-    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now() + Math.random().toString(36).slice(2, 4), fecha_hora: getLocalDateTimeISO(), tipo: "ingreso", categoria: totalPaid >= o.saldo_pendiente ? "Liquidación de Pedido" : "Abono de Pedido", concepto: `Pago Orden #${o.codigo_orden} — ${o.nombre_cliente}`, orden_id: o.id_orden, codigo_orden: o.codigo_orden, monto_usd: amt, monto_bs: acc.moneda === "VES" ? round2(amt * rate) : 0, tasa_bcv: rate, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: l.referencia || "Pago", comprobante_foto: l.comprobante_foto || "", registrado_por: currentUser.nombre });
+    db.finanzas.unshift({
+      id_movimiento: "FIN-" + (Date.now() + idx) + Math.random().toString(36).slice(2, 4),
+      fecha_hora: getLocalDateTimeISO(),
+      tipo: "ingreso",
+      categoria: totalPaid >= o.saldo_pendiente ? "Liquidación de Pedido" : "Abono de Pedido",
+      concepto: `Pago Orden #${o.codigo_orden} — ${o.nombre_cliente}`,
+      orden_id: o.id_orden,
+      codigo_orden: o.codigo_orden,
+      monto_usd: amt,
+      monto_bs: acc.moneda === "VES" ? round2(amt * rate) : 0,
+      tasa_bcv: rate,
+      metodo_pago: suggestMethodForBankAccount(acc.id),
+      cuenta_id: acc.id,
+      cuenta_nombre: acc.nombre,
+      referencia: l.referencia || "Pago",
+      comprobante_foto: l.comprobante_foto || "",
+      comprobante_foto_2: "",
+      es_transferencia: false,
+      es_saldo_inicial: false,
+      transfer_group_id: "",
+      registrado_por: currentUser ? currentUser.nombre : "Sistema"
+    });
   });
   o.monto_abonado = round2((Number(o.monto_abonado) || 0) + totalPaid);
   o.ultima_actualizacion = getLocalDateTimeISO();
@@ -5129,115 +6959,788 @@ function confirmOrderPayment(orderId) {
   showToast(`Cobro de ${fmtUsd(totalPaid)} registrado.`, "ok");
 }
 
-function openFinanceMoveModal(tipo = "egreso") {
-  const isIng = tipo === "ingreso";
-  const cats = isIng ? ["Venta Directa", "Abono de Pedido", "Diseño", "Otro Ingreso"] : ["Compra de Materiales", "Reposición Consumibles Taller", "Mantenimiento Máquinas", "Servicios / Local / Internet", "Empaque y Delivery", "Publicidad", "Pago Personal / Apoyo", "Retiro Socias", "Otro Gasto"];
+/* --- CUENTAS POR COBRAR (ÓRDENES + PRÉSTAMOS / CUENTAS MIGRADAS INDEPENDIENTES) --- */
+function renderCuentasPorCobrarTab() {
+  const q = normalizeText(cxcSearchQuery || globalSearchQuery || "");
+  const pendingOrders = (db.ordenes || [])
+    .filter((o) => o.estado !== "anulado" && Number(o.saldo_pendiente) > 0.01)
+    .filter((o) => !q || normalizeText(`${o.codigo_orden} ${o.nombre_cliente} ${o.titulo_trabajo} ${o.telefono_cliente}`).includes(q));
+  const ordSum = round2(pendingOrders.reduce((s, o) => s + (Number(o.saldo_pendiente) || 0), 0));
+
+  return `
+    <div class="card" style="padding:12px 16px; margin-bottom:14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+      <div class="inv-search-box" style="max-width:380px; margin-left:0; flex:1;">
+        <i class="fas fa-search search-icon"></i>
+        <input type="search" id="cxc-search-input" class="inv-search-input" placeholder="Buscar cliente, deudor, #orden o concepto..." value="${escapeHtml(cxcSearchQuery)}" oninput="onCxcSearchInput(this.value)" />
+        <button type="button" id="cxc-search-clear" class="inv-search-clear ${cxcSearchQuery.trim() ? "" : "hidden"}" onclick="clearCxcSearch()"><i class="fas fa-times-circle"></i></button>
+      </div>
+      <button type="button" class="btn btn--berry btn--sm" onclick="openNewManualReceivableModal()"><i class="fas fa-plus-circle"></i> + Préstamo / Cuenta por Cobrar</button>
+    </div>
+
+    <!-- SECCIÓN 1: ÓRDENES CON SALDO PENDIENTE -->
+    <div class="card" style="padding:0; overflow:hidden; margin-bottom:16px;">
+      <div class="card-header" style="padding:14px 16px; margin:0; border-bottom:1px solid var(--border-subtle);">
+        <h2 class="card-title"><i class="fas fa-clipboard-list"></i> Órdenes de Taller con Saldo Pendiente (${pendingOrders.length})</h2>
+        <span class="mono" style="font-weight:800; color:#dc2626;">${fmtUsd(ordSum)} <small style="color:var(--text-muted);">(${fmtBs(ordSum)})</small></span>
+      </div>
+      <div class="table-wrap" style="border:none;"><table class="bc-table">
+        <thead><tr><th>#</th><th>Cliente</th><th>Trabajo</th><th>Total</th><th>Abonado</th><th>Saldo</th><th>Acciones</th></tr></thead>
+        <tbody>
+          ${!pendingOrders.length ? `<tr><td colspan="7" style="text-align:center; padding:24px; color:#10b981; font-weight:700;">¡Cero saldos pendientes en órdenes!</td></tr>` : pendingOrders.map((o) => `
+            <tr>
+              <td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td>
+              <td><strong>${escapeHtml(o.nombre_cliente)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(o.telefono_cliente || "")}</div></td>
+              <td>${escapeHtml(o.titulo_trabajo)}</td>
+              <td class="mono">${fmtUsd(o.precio_venta)}</td>
+              <td class="mono" style="color:#10b981;">${fmtUsd(o.monto_abonado)}</td>
+              <td class="mono"><div style="color:#dc2626; font-weight:800;">${fmtUsd(o.saldo_pendiente)}</div><div style="font-size:10.5px; color:#0284c7;">${fmtBs(o.saldo_pendiente)}</div></td>
+              <td><div style="display:flex; gap:6px;"><button type="button" class="btn btn--success btn--xs" onclick="openOrderPaymentModal('${o.id_orden}')"><i class="fas fa-dollar-sign"></i> Cobrar</button><button type="button" class="btn btn--outline btn--xs" onclick="openWhatsAppOrderModal('${o.id_orden}')"><i class="fab fa-whatsapp" style="color:#16a34a;"></i></button></div></td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table></div>
+    </div>
+
+    <!-- SECCIÓN 2: PRÉSTAMOS Y CUENTAS POR COBRAR INDEPENDIENTES -->
+    ${renderManualReceivablesSectionHtml()}
+  `;
+}
+
+function onCxcSearchInput(val) {
+  cxcSearchQuery = String(val || "");
+  renderApp();
+  const inp = document.getElementById("cxc-search-input");
+  if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+}
+
+function clearCxcSearch() {
+  cxcSearchQuery = "";
+  renderApp();
+}
+
+function formatManualCxcTypeLabel(tipo) {
+  if (tipo === "prestamo") return { label: "PRÉSTAMO OTORGADO", badge: "badge--plum", icon: "fa-hand-holding-dollar" };
+  if (tipo === "otro") return { label: "SALDO POR COBRAR", badge: "badge--info", icon: "fa-file-invoice-dollar" };
+  return { label: "MIGRACIÓN / CUENTA VIEJA", badge: "badge--warn", icon: "fa-clock-rotate-left" };
+}
+
+function renderManualReceivablesSectionHtml() {
+  const q = normalizeText(cxcSearchQuery || globalSearchQuery || "");
+  let list = getManualReceivables().slice();
+  const pendCount = list.filter((c) => c.estado !== "cobrada" && Number(c.saldo_pendiente) > 0.01).length;
+  const doneCount = list.length - pendCount;
+
+  if (cxcManualFilter === "pendientes") list = list.filter((c) => c.estado !== "cobrada" && Number(c.saldo_pendiente) > 0.01);
+  else if (cxcManualFilter === "cobradas") list = list.filter((c) => c.estado === "cobrada" || Number(c.saldo_pendiente) <= 0.01);
+  if (q) list = list.filter((c) => normalizeText(`${c.deudor} ${c.concepto} ${c.tipo} ${c.telefono}`).includes(q));
+
+  const pendSum = round2(list.filter((c) => c.estado !== "cobrada" && Number(c.saldo_pendiente) > 0.01).reduce((s, c) => s + (Number(c.saldo_pendiente) || 0), 0));
+
+  return `
+    <div class="card" style="padding:0; overflow:hidden; border-color:rgba(217,119,6,0.38);">
+      <div class="card-header" style="padding:14px 16px; margin:0; border-bottom:1px solid var(--border-subtle); flex-wrap:wrap; gap:10px;">
+        <div>
+          <span style="font-size:10.5px; font-weight:800; color:#d97706; text-transform:uppercase; letter-spacing:0.5px;">INDEPENDIENTES DE ÓRDENES</span>
+          <h2 class="card-title"><i class="fas fa-hand-holding-usd" style="color:#d97706;"></i> Préstamos y Cuentas por Cobrar Migradas (${list.length})</h2>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <button type="button" class="pill-tab ${cxcManualFilter === "pendientes" ? "active" : ""}" onclick="cxcManualFilter='pendientes'; renderApp();">Pendientes (${pendCount})</button>
+          <button type="button" class="pill-tab ${cxcManualFilter === "cobradas" ? "active" : ""}" onclick="cxcManualFilter='cobradas'; renderApp();">Cobradas (${doneCount})</button>
+          <button type="button" class="pill-tab ${cxcManualFilter === "todas" ? "active" : ""}" onclick="cxcManualFilter='todas'; renderApp();">Todas</button>
+          <span class="mono" style="font-weight:800; color:#dc2626; margin-left:6px;">${fmtUsd(pendSum)}</span>
+        </div>
+      </div>
+      <div class="table-wrap" style="border:none;"><table class="bc-table">
+        <thead><tr><th>Deudor / Tipo</th><th>Concepto / Fecha</th><th>Total</th><th>Cobrado</th><th>Saldo</th><th>Estado</th><th>Acciones</th></tr></thead>
+        <tbody>
+          ${!list.length ? `<tr><td colspan="7" style="text-align:center; padding:24px; color:var(--text-muted);">No hay préstamos ni cuentas independientes aquí. Pulsa <strong>+ Préstamo / Cuenta por Cobrar</strong> para registrar deudas anteriores o préstamos otorgados.</td></tr>` : list.map((c) => {
+            const tInfo = formatManualCxcTypeLabel(c.tipo);
+            const isDone = c.estado === "cobrada" || Number(c.saldo_pendiente) <= 0.01;
+            return `
+              <tr>
+                <td>
+                  <strong>${escapeHtml(c.deudor)}</strong>
+                  <div style="margin-top:3px;"><span class="badge ${tInfo.badge}" style="font-size:9.5px;"><i class="fas ${tInfo.icon}"></i> ${tInfo.label}</span></div>
+                </td>
+                <td>
+                  <div style="font-weight:700;">${escapeHtml(c.concepto)}</div>
+                  <div style="font-size:11px; color:var(--text-muted);">${formatShortDate(c.fecha_registro)}${c.telefono ? ` · <i class="fas fa-phone"></i> ${escapeHtml(c.telefono)}` : ""}</div>
+                </td>
+                <td class="mono">${fmtUsd(c.monto_total)}</td>
+                <td class="mono" style="color:#059669;">${fmtUsd(c.monto_abonado)}</td>
+                <td class="mono">${isDone ? `<span style="color:#059669; font-weight:800;">$0.00</span>` : `<div style="color:#dc2626; font-weight:800;">${fmtUsd(c.saldo_pendiente)}</div><div style="font-size:10.5px; color:#0284c7;">${fmtBs(c.saldo_pendiente)}</div>`}</td>
+                <td><span class="badge ${isDone ? "badge--ok" : "badge--warn"}">${isDone ? "Cobrada" : "Pendiente"}</span></td>
+                <td>
+                  <div style="display:flex; gap:5px; flex-wrap:nowrap;">
+                    ${!isDone ? `<button type="button" class="btn btn--success btn--xs" onclick="openCollectManualReceivableModal('${escapeHtml(c.id_cxc)}')"><i class="fas fa-dollar-sign"></i> Cobrar</button><button type="button" class="btn btn--outline btn--xs" onclick="sendManualReceivableWhatsApp('${escapeHtml(c.id_cxc)}')" title="Recordar por WhatsApp"><i class="fab fa-whatsapp" style="color:#16a34a;"></i></button>` : ""}
+                    <button type="button" class="btn btn--outline btn--xs" onclick="openEditManualReceivableModal('${escapeHtml(c.id_cxc)}')" title="Editar"><i class="fas fa-pen"></i></button>
+                    <button type="button" class="btn btn--danger btn--xs" onclick="deleteManualReceivable('${escapeHtml(c.id_cxc)}')" title="Eliminar"><i class="fas fa-trash"></i></button>
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join("")}
+        </tbody>
+      </table></div>
+    </div>
+  `;
+}
+
+function openNewManualReceivableModal() {
   const accs = getBankAccounts();
-  window.__tempFinPhoto = "";
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box modal-box--sm">
-        <div class="modal-header"><h3>Registrar ${isIng ? "Ingreso" : "Gasto"}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <form id="fin-move-form" class="modal-body" onsubmit="saveFinanceMoveModal(event, '${tipo}')">
-          <div class="form-field"><label>Categoría</label><select id="fm-cat" class="form-select">${cats.map((c) => `<option>${escapeHtml(c)}</option>`).join("")}</select></div>
-          <div class="form-field"><label>Concepto *</label><input id="fm-concepto" class="form-input" required /></div>
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-hand-holding-usd"></i> Nuevo Préstamo / Cuenta por Cobrar</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="cxc-man-form" class="modal-body" onsubmit="saveNewManualReceivable(event)">
           <div class="form-grid">
-            <div class="form-field"><label>Cuenta</label><select id="fm-cuenta" class="form-select">${accs.map((a) => `<option value="${a.id}">${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select></div>
-            <div class="form-field"><label>Monto ($) *</label><input id="fm-monto" type="number" min="0.01" step="0.01" required class="form-input mono" /></div>
+            <div class="form-field"><label>Deudor / Persona / Cliente *</label><input id="cxc-man-debtor" class="form-input" required placeholder="Ej: María Pérez / Proveedor" /></div>
+            <div class="form-field">
+              <label>Tipo *</label>
+              <select id="cxc-man-type" class="form-select">
+                <option value="prestamo">Préstamo Otorgado</option>
+                <option value="migracion">Cuenta Vieja Migrada</option>
+                <option value="otro">Otro Saldo por Cobrar</option>
+              </select>
+            </div>
+            <div class="form-field"><label>Teléfono / WhatsApp</label><input id="cxc-man-phone" class="form-input" placeholder="0414-5551234" /></div>
+            <div class="form-field"><label>Fecha</label><input id="cxc-man-date" type="date" class="form-input mono" value="${getTodayISO()}" /></div>
           </div>
-          <div class="form-field"><label>Referencia</label><input id="fm-ref" class="form-input" /></div>
-          <div class="form-field"><label>Comprobante</label><input type="file" accept="image/*" class="form-input" onchange="uploadTempFinanceProof(this)" /></div>
+          <div class="form-field"><label>Concepto *</label><input id="cxc-man-concept" class="form-input" required placeholder="Ej: Préstamo personal / Saldo pendiente pedido anterior" /></div>
+          <div class="form-field">
+            <label style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+              <span>Monto Total ($ USD) *</span>
+              <button type="button" class="btn btn--outline btn--xs bs-calc-toggle-btn" onclick="toggleBsUsdCalc('newcxc')"><i class="fas fa-calculator"></i> Calc. Bs → $</button>
+            </label>
+            <input id="cxc-man-total" type="number" min="0.01" step="0.01" required class="form-input mono" placeholder="0.00" />
+          </div>
+          ${renderBsToUsdCalculatorWidget("newcxc", "cxc-man-total", "cxc-man-concept")}
+          <label style="display:flex; align-items:flex-start; gap:8px; padding:10px 12px; border-radius:10px; background:var(--bg-subtle); font-size:12.5px; cursor:pointer;">
+            <input type="checkbox" id="cxc-man-deduct" onchange="document.getElementById('cxc-man-deduct-box').classList.toggle('hidden', !this.checked)" style="width:16px; height:16px; margin-top:2px;" />
+            <span><strong>¿Descontar este dinero de Caja/Banco hoy?</strong><br/><small style="color:var(--text-muted);">Actívalo si estás entregando dinero hoy (ej: préstamo). Déjalo apagado si es una deuda vieja migrada.</small></span>
+          </label>
+          <div id="cxc-man-deduct-box" class="form-field hidden">
+            <label>Cuenta Origen de la Salida</label>
+            <select id="cxc-man-acc" class="form-select">${accs.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select>
+          </div>
         </form>
-        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="fin-move-form" class="btn ${isIng ? "btn--success" : "btn--berry"}">Guardar</button></div>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="cxc-man-form" class="btn btn--berry"><i class="fas fa-save"></i> Guardar</button></div>
       </div>
     </div>
   `);
 }
 
-async function uploadTempFinanceProof(input) {
-  const f = input.files && input.files[0];
-  if (!f) return;
-  const up = await uploadMediaSmart(await compressImageFile(f), "comprobante", "fin", "jpg");
-  window.__tempFinPhoto = up.url;
-  showToast("Comprobante adjunto.", "ok");
-}
-
-function saveFinanceMoveModal(e, tipo) {
+function saveNewManualReceivable(e) {
   e.preventDefault();
-  const acc = getBankAccounts().find((a) => a.id === document.getElementById("fm-cuenta").value) || getBankAccounts()[0];
-  const amt = round2(document.getElementById("fm-monto").value);
-  const rate = Number(db.config.tasaBcv) || 0;
-  db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo, categoria: document.getElementById("fm-cat").value, concepto: document.getElementById("fm-concepto").value.trim(), orden_id: "", codigo_orden: "", monto_usd: amt, monto_bs: acc.moneda === "VES" ? round2(amt * rate) : 0, tasa_bcv: rate, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: document.getElementById("fm-ref").value.trim(), comprobante_foto: window.__tempFinPhoto || "", registrado_por: currentUser.nombre });
-  saveDatabase(true, `Finanzas ${tipo}`);
+  const deudor = String(document.getElementById("cxc-man-debtor")?.value || "").trim();
+  const tipo = document.getElementById("cxc-man-type")?.value || "prestamo";
+  const telefono = String(document.getElementById("cxc-man-phone")?.value || "").trim();
+  const fecha = document.getElementById("cxc-man-date")?.value || getTodayISO();
+  const concepto = String(document.getElementById("cxc-man-concept")?.value || "").trim();
+  const total = round2(document.getElementById("cxc-man-total")?.value || 0);
+  if (!deudor || !concepto || total <= 0) { showToast("Completa deudor, concepto y monto.", "warn"); return; }
+
+  const idCxc = "CXC-" + Date.now();
+  const list = getManualReceivables();
+  list.unshift({
+    id_cxc: idCxc, deudor, tipo, telefono, fecha_registro: fecha, concepto,
+    monto_total: total, monto_abonado: 0, saldo_pendiente: total, estado: "activa", historial_abonos: []
+  });
+
+  if (document.getElementById("cxc-man-deduct")?.checked) {
+    const acc = findBankAccountById(document.getElementById("cxc-man-acc")?.value) || getBankAccounts()[0];
+    const rate = getActiveWorkshopRate();
+    db.finanzas.unshift({
+      id_movimiento: "FIN-" + Date.now(),
+      fecha_hora: `${fecha} ${getLocalDateTimeISO().slice(11, 16)}`,
+      tipo: "egreso",
+      categoria: "Préstamos",
+      concepto: `Préstamo otorgado a ${deudor} — ${concepto}`,
+      orden_id: idCxc,
+      codigo_orden: "",
+      monto_usd: total,
+      monto_bs: acc.moneda === "VES" ? round2(total * rate) : 0,
+      tasa_bcv: rate,
+      metodo_pago: suggestMethodForBankAccount(acc.id),
+      cuenta_id: acc.id,
+      cuenta_nombre: acc.nombre,
+      referencia: "Préstamo",
+      comprobante_foto: "",
+      comprobante_foto_2: "",
+      es_transferencia: false,
+      es_saldo_inicial: false,
+      transfer_group_id: "",
+      registrado_por: currentUser ? currentUser.nombre : "Sistema"
+    });
+  }
+  saveDatabase(true, `Nueva CxC manual: ${deudor}`);
   closeModal();
   renderApp();
+  showToast(`Cuenta por cobrar registrada para ${deudor}.`, "ok");
 }
 
-function deleteFinanceMove(id) {
-  const m = db.finanzas.find((x) => x.id_movimiento === id);
-  if (!m) return;
-  archiveToRecycleBin("finanza", m.id_movimiento, m.concepto, m);
-  recordExplicitDelete("finanzas", m.id_movimiento);
-  db.finanzas = db.finanzas.filter((x) => x.id_movimiento !== id);
-  saveDatabase(true, "Eliminar movimiento");
-  renderApp();
-}
-
-function openManageAccountsModal() {
+function openCollectManualReceivableModal(cxcId) {
+  const cxc = getManualReceivables().find((c) => c.id_cxc === cxcId);
+  if (!cxc) return;
+  tempManualCxcPhoto = "";
   const accs = getBankAccounts();
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box modal-box--sm">
-        <div class="modal-header"><h3><i class="fas fa-building-columns"></i> Cuentas y Cajas</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <div class="modal-body">
-          ${accs.map((a) => `
-            <div style="display:flex; justify-content:space-between; align-items:center; padding:9px 11px; border-radius:10px; background:var(--bg-subtle);">
-              <div><strong>${escapeHtml(a.nombre)}</strong> <span class="badge badge--plum">${a.moneda}</span><div style="font-size:11.5px; color:var(--text-muted);">Saldo: <strong>${fmtUsd(getAccountBalance(a.id))}</strong></div></div>
-              ${accs.length > 1 ? `<button type="button" class="btn btn--danger btn--xs" onclick="removeBankAccount('${a.id}')"><i class="fas fa-trash"></i></button>` : ""}
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-hand-holding-dollar"></i> Cobrar / Abonar — ${escapeHtml(cxc.deudor)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="collect-cxc-form" class="modal-body" onsubmit="saveManualReceivableCobro(event, '${escapeHtml(cxc.id_cxc)}')">
+          <div style="padding:11px 13px; border-radius:11px; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.35); font-size:13px;">
+            <div><strong>Deudor:</strong> ${escapeHtml(cxc.deudor)}</div>
+            <div><strong>Concepto:</strong> ${escapeHtml(cxc.concepto)}</div>
+            <div style="margin-top:4px;"><strong>Saldo Pendiente:</strong> <span class="mono" style="font-size:1.15rem; font-weight:800; color:#dc2626;">${fmtUsd(cxc.saldo_pendiente)}</span> <small style="color:#0284c7;">(${fmtBs(cxc.saldo_pendiente)})</small></div>
+          </div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <span>Monto Cobrado ($ USD) *</span>
+                <button type="button" class="btn btn--outline btn--xs bs-calc-toggle-btn" onclick="toggleBsUsdCalc('cxccol')"><i class="fas fa-calculator"></i> Calc. Bs → $</button>
+              </label>
+              <input id="collect-cxc-man-amount" type="number" min="0.01" max="${Number(cxc.saldo_pendiente).toFixed(2)}" step="0.01" class="form-input mono" value="${Number(cxc.saldo_pendiente).toFixed(2)}" required />
             </div>
-          `).join("")}
-          <form onsubmit="addBankAccountModal(event)" style="display:flex; flex-direction:column; gap:8px; padding-top:10px; border-top:1px dashed var(--border-color);">
-            <input id="new-acc-name" class="form-input" required placeholder="Nueva cuenta (ej: Banesco Pago Móvil)" />
-            <div class="form-grid"><select id="new-acc-cur" class="form-select"><option value="USD">USD</option><option value="VES">VES</option></select><input id="new-acc-init" type="number" step="0.01" class="form-input mono" value="0" /></div>
-            <button type="submit" class="btn btn--plum btn--sm">+ Agregar Cuenta</button>
-          </form>
-        </div>
-        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cerrar</button></div>
+            <div class="form-field">
+              <label>Cuenta / Caja Destino *</label>
+              <select id="collect-cxc-man-account" class="form-select">${accs.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select>
+            </div>
+          </div>
+          ${renderBsToUsdCalculatorWidget("cxccol", "collect-cxc-man-amount", "collect-cxc-man-ref")}
+          <div class="form-field"><label>Referencia / Nota (Opcional)</label><input id="collect-cxc-man-ref" class="form-input" placeholder="Ej: Pago móvil #4821 / Efectivo" /></div>
+          <div class="mat-bom-box" style="padding:10px;">
+            <div style="font-size:12px; font-weight:800; color:var(--text-brand); margin-bottom:6px;"><i class="fas fa-camera"></i> Comprobante Fotográfico (Opcional)</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <label class="btn btn--plum btn--xs" style="cursor:pointer;"><i class="fas fa-camera"></i> Foto <input type="file" accept="image/*" capture="environment" style="display:none;" onchange="handleManualCxcPhotoUpload(this)" /></label>
+              <label class="btn btn--outline btn--xs" style="cursor:pointer;"><i class="fas fa-images"></i> Galería <input type="file" accept="image/*" style="display:none;" onchange="handleManualCxcPhotoUpload(this)" /></label>
+            </div>
+            <div id="collect-cxc-man-photo-preview" style="margin-top:6px;"></div>
+          </div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="collect-cxc-form" class="btn btn--success"><i class="fas fa-check-circle"></i> Confirmar Cobro e Ingresar a Caja</button></div>
       </div>
     </div>
   `);
 }
 
-function addBankAccountModal(e) {
+async function handleManualCxcPhotoUpload(input) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const prev = document.getElementById("collect-cxc-man-photo-preview");
+  if (prev) prev.innerHTML = `<span style="font-size:11.5px; color:var(--text-muted);"><i class="fas fa-spinner fa-spin"></i> Subiendo...</span>`;
+  try {
+    const up = await uploadMediaSmart(await compressImageFile(f), "comprobante", "cxc", "jpg");
+    tempManualCxcPhoto = up.url;
+    if (prev) prev.innerHTML = `<div style="display:flex; align-items:center; gap:8px;"><img src="${escapeHtml(getCleanDriveImageUrl(up.url))}" style="width:52px; height:52px; object-fit:cover; border-radius:7px;" /><button type="button" class="btn btn--danger btn--xs" onclick="clearManualCxcPhoto()"><i class="fas fa-times"></i></button></div>`;
+    showToast("Comprobante cargado.", "ok");
+  } catch (e) { if (prev) prev.innerHTML = ""; }
+}
+
+function clearManualCxcPhoto() {
+  tempManualCxcPhoto = "";
+  const prev = document.getElementById("collect-cxc-man-photo-preview");
+  if (prev) prev.innerHTML = "";
+}
+
+function saveManualReceivableCobro(e, cxcId) {
   e.preventDefault();
-  db.config.bancos_cuentas.push({ id: "CTA-" + Date.now(), nombre: document.getElementById("new-acc-name").value.trim(), moneda: document.getElementById("new-acc-cur").value, saldo_inicial: round2(document.getElementById("new-acc-init").value) });
-  saveDatabase(true, "Nueva cuenta");
-  openManageAccountsModal();
-  renderApp();
-}
+  const cxc = getManualReceivables().find((c) => c.id_cxc === cxcId);
+  if (!cxc) return;
+  const rawAmt = round2(document.getElementById("collect-cxc-man-amount")?.value || 0);
+  if (rawAmt <= 0) { showToast("Ingresa un monto válido.", "warn"); return; }
+  const amount = Math.min(round2(cxc.saldo_pendiente) || rawAmt, rawAmt);
+  const acc = findBankAccountById(document.getElementById("collect-cxc-man-account")?.value) || getBankAccounts()[0];
+  const ref = String(document.getElementById("collect-cxc-man-ref")?.value || "").trim();
+  const rate = getActiveWorkshopRate();
+  const photoUrl = tempManualCxcPhoto && tempManualCxcPhoto.startsWith("http") ? tempManualCxcPhoto : "";
 
-function removeBankAccount(id) {
-  db.config.bancos_cuentas = db.config.bancos_cuentas.filter((a) => a.id !== id);
-  saveDatabase(true, "Quitar cuenta");
-  openManageAccountsModal();
-  renderApp();
-}
+  cxc.monto_abonado = round2((Number(cxc.monto_abonado) || 0) + amount);
+  cxc.saldo_pendiente = Math.max(0, round2((Number(cxc.saldo_pendiente) || 0) - amount));
+  if (cxc.saldo_pendiente <= 0.01) { cxc.saldo_pendiente = 0; cxc.estado = "cobrada"; }
+  if (!Array.isArray(cxc.historial_abonos)) cxc.historial_abonos = [];
+  cxc.historial_abonos.push({ fecha: getTodayISO(), monto: amount, cuenta: acc.nombre, referencia: ref, comprobante_foto: photoUrl, registrado_por: currentUser ? currentUser.nombre : "Sistema" });
 
-function openRatesModal() {
-  Swal.fire({
-    title: "Tasa Oficial BCV",
-    input: "number", inputValue: db.config.tasaBcv || 55, inputAttributes: { step: "0.01" },
-    showCancelButton: true, showDenyButton: true, confirmButtonText: "Guardar", denyButtonText: "🔄 Consultar BCV Online",
-    confirmButtonColor: "#542b5e", denyButtonColor: "#92365e"
-  }).then(async (res) => {
-    if (res.isDenied) { await fetchLiveBcvRate(false); renderApp(); return; }
-    if (res.isConfirmed && Number(res.value) > 0) {
-      db.config.tasaBcv = round2(res.value);
-      saveDatabase(true, "Tasa BCV");
-      updateTopbarRateLabel();
-      renderApp();
-    }
+  db.finanzas.unshift({
+    id_movimiento: "FIN-" + Date.now(),
+    fecha_hora: getLocalDateTimeISO(),
+    tipo: "ingreso",
+    categoria: cxc.tipo === "prestamo" ? "Cobro de Préstamo / CxC" : "Cobro de Cuenta Migrada",
+    concepto: `Cobro a ${cxc.deudor} — ${cxc.concepto}`,
+    orden_id: cxc.id_cxc,
+    codigo_orden: "",
+    monto_usd: amount,
+    monto_bs: acc.moneda === "VES" ? round2(amount * rate) : 0,
+    tasa_bcv: rate,
+    metodo_pago: suggestMethodForBankAccount(acc.id),
+    cuenta_id: acc.id,
+    cuenta_nombre: acc.nombre,
+    referencia: ref || "Cobro CxC",
+    comprobante_foto: tempManualCxcPhoto || "",
+    comprobante_foto_2: "",
+    es_transferencia: false,
+    es_saldo_inicial: false,
+    transfer_group_id: "",
+    registrado_por: currentUser ? currentUser.nombre : "Sistema"
   });
+
+  tempManualCxcPhoto = "";
+  saveDatabase(true, `Cobro CxC manual: ${cxc.deudor}`);
+  closeModal();
+  renderApp();
+  showToast(`Cobro de ${fmtUsd(amount)} ingresado a ${acc.nombre}.`, "ok");
+}
+
+function openEditManualReceivableModal(cxcId) {
+  const cxc = getManualReceivables().find((c) => c.id_cxc === cxcId);
+  if (!cxc) return;
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-pen-to-square"></i> Editar Cuenta por Cobrar</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="edit-cxc-form" class="modal-body" onsubmit="saveEditedManualReceivable(event, '${escapeHtml(cxc.id_cxc)}')">
+          <div class="form-grid">
+            <div class="form-field"><label>Deudor *</label><input id="edit-cxc-debtor" class="form-input" value="${escapeHtml(cxc.deudor)}" required /></div>
+            <div class="form-field"><label>Tipo</label><select id="edit-cxc-type" class="form-select"><option value="prestamo" ${cxc.tipo === "prestamo" ? "selected" : ""}>Préstamo Otorgado</option><option value="migracion" ${cxc.tipo === "migracion" ? "selected" : ""}>Cuenta Vieja Migrada</option><option value="otro" ${cxc.tipo === "otro" ? "selected" : ""}>Otro Saldo</option></select></div>
+            <div class="form-field"><label>Teléfono</label><input id="edit-cxc-phone" class="form-input" value="${escapeHtml(cxc.telefono || "")}" /></div>
+            <div class="form-field"><label>Fecha</label><input id="edit-cxc-date" type="date" class="form-input mono" value="${escapeHtml(cxc.fecha_registro || getTodayISO())}" /></div>
+          </div>
+          <div class="form-field"><label>Concepto *</label><input id="edit-cxc-concept" class="form-input" value="${escapeHtml(cxc.concepto)}" required /></div>
+          <div class="form-grid">
+            <div class="form-field"><label>Monto Total ($) *</label><input id="edit-cxc-total" type="number" step="0.01" min="0.01" class="form-input mono" value="${Number(cxc.monto_total || 0).toFixed(2)}" required /></div>
+            <div class="form-field"><label>Cobrado ($)</label><input id="edit-cxc-paid" type="number" step="0.01" min="0" class="form-input mono" value="${Number(cxc.monto_abonado || 0).toFixed(2)}" /></div>
+          </div>
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="edit-cxc-form" class="btn btn--berry"><i class="fas fa-save"></i> Guardar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function saveEditedManualReceivable(e, cxcId) {
+  e.preventDefault();
+  const cxc = getManualReceivables().find((c) => c.id_cxc === cxcId);
+  if (!cxc) return;
+  const total = round2(document.getElementById("edit-cxc-total")?.value || 0);
+  const paid = Math.max(0, round2(document.getElementById("edit-cxc-paid")?.value || 0));
+  cxc.deudor = String(document.getElementById("edit-cxc-debtor")?.value || "").trim() || cxc.deudor;
+  cxc.tipo = document.getElementById("edit-cxc-type")?.value || cxc.tipo;
+  cxc.telefono = String(document.getElementById("edit-cxc-phone")?.value || "").trim();
+  cxc.fecha_registro = document.getElementById("edit-cxc-date")?.value || cxc.fecha_registro;
+  cxc.concepto = String(document.getElementById("edit-cxc-concept")?.value || "").trim() || cxc.concepto;
+  cxc.monto_total = total;
+  cxc.monto_abonado = paid;
+  cxc.saldo_pendiente = Math.max(0, round2(total - paid));
+  cxc.estado = cxc.saldo_pendiente <= 0.01 ? "cobrada" : "activa";
+  saveDatabase(true, `Editar CxC manual: ${cxc.deudor}`);
+  closeModal();
+  renderApp();
+  showToast("Cuenta por cobrar actualizada.", "ok");
+}
+
+function deleteManualReceivable(cxcId) {
+  const list = getManualReceivables();
+  const cxc = list.find((c) => c.id_cxc === cxcId);
+  if (!cxc) return;
+  const linkedMovs = (db.finanzas || []).filter((m) => m.orden_id === cxcId);
+  Swal.fire({
+    icon: "warning",
+    title: `¿Eliminar cuenta por cobrar de "${cxc.deudor}"?`,
+    text: `${cxc.concepto} (${fmtUsd(cxc.monto_total)}).${linkedMovs.length ? ` También se quitarán ${linkedMovs.length} movimiento(s) asociados.` : ""} Quedará respaldada en Papelera.`,
+    showCancelButton: true,
+    confirmButtonColor: "#dc2626",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, eliminar"
+  }).then((res) => {
+    if (!res.isConfirmed) return;
+    archiveToRecycleBin("cuenta_por_cobrar_manual", cxc.id_cxc, `${cxc.deudor} — ${cxc.concepto}`, { cxc, linkedMovs }, "Eliminación de CxC manual");
+    db.config.cuentas_por_cobrar_manuales = list.filter((c) => c.id_cxc !== cxcId);
+    if (linkedMovs.length) {
+      linkedMovs.forEach((lm) => recordExplicitDelete("finanzas", lm.id_movimiento));
+      db.finanzas = db.finanzas.filter((m) => m.orden_id !== cxcId);
+    }
+    saveDatabase(true, `Eliminar CxC manual: ${cxc.deudor}`);
+    renderApp();
+    showToast("Cuenta por cobrar eliminada (recuperable en Papelera).", "ok");
+  });
+}
+
+function sendManualReceivableWhatsApp(cxcId) {
+  const cxc = getManualReceivables().find((c) => c.id_cxc === cxcId);
+  if (!cxc) return;
+  const msg = `✨ Hola *${cxc.deudor}*, te escribimos de *Bauhaus Craft* 💜. Recordatorio amable de saldo pendiente por "${cxc.concepto}": *${fmtUsd(cxc.saldo_pendiente)}* (${fmtBs(cxc.saldo_pendiente)}). ¡Quedamos atentas!`;
+  const phone = normalizePhoneWithCode(cxc.telefono || "");
+  window.open(phone ? `https://wa.me/${phone}?text=${encodeURIComponent(msg)}` : `https://wa.me/?text=${encodeURIComponent(msg)}`, "_blank");
+}
+
+/* --- CUENTAS POR PAGAR (PROVEEDORES / PRÉSTAMOS — ACTIVA / PAGADA / BUSCADOR / FOTOS SOPORTE) --- */
+function renderCuentasPorPagarTab() {
+  const allList = (db.cuentas_por_pagar || []).slice();
+  const activas = allList.filter((c) => Number(c.saldo_pendiente) > 0.01);
+  const pagadas = allList.filter((c) => Number(c.saldo_pendiente) <= 0.01);
+  const sumPend = round2(activas.reduce((s, c) => s + (Number(c.saldo_pendiente) || 0), 0));
+  const sumPaid = round2(allList.reduce((s, c) => s + (Number(c.monto_abonado) || 0), 0));
+
+  let list = cxpSubFilter === "activas" ? activas : cxpSubFilter === "pagadas" ? pagadas : allList;
+  const q = normalizeText(cxpSearchQuery || globalSearchQuery || "");
+  if (q) list = list.filter((c) => normalizeText(`${c.proveedor} ${c.concepto} ${c.estado}`).includes(q));
+
+  return `
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px; margin-bottom:14px;">
+      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">DEUDA ACTIVA POR PAGAR</small><div class="mono" style="font-size:1.3rem; font-weight:800; color:#dc2626;">${fmtUsd(sumPend)}</div><div style="font-size:11px; color:var(--text-muted);">${fmtBs(sumPend)} · ${activas.length} activa(s)</div></div>
+      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">TOTAL ABONADO HISTÓRICO</small><div class="mono" style="font-size:1.3rem; font-weight:800; color:#059669;">${fmtUsd(sumPaid)}</div><div style="font-size:11px; color:var(--text-muted);">${pagadas.length} saldada(s)</div></div>
+    </div>
+
+    <div class="card" style="padding:0; overflow:hidden;">
+      <div class="card-header" style="padding:14px 16px; margin:0; border-bottom:1px solid var(--border-subtle); flex-wrap:wrap; gap:10px;">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <button type="button" class="pill-tab ${cxpSubFilter === "activas" ? "active" : ""}" onclick="cxpSubFilter='activas'; renderApp();">Activas (${activas.length})</button>
+          <button type="button" class="pill-tab ${cxpSubFilter === "pagadas" ? "active" : ""}" onclick="cxpSubFilter='pagadas'; renderApp();">Pagadas (${pagadas.length})</button>
+          <button type="button" class="pill-tab ${cxpSubFilter === "todas" ? "active" : ""}" onclick="cxpSubFilter='todas'; renderApp();">Todas (${allList.length})</button>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; flex:1; justify-content:flex-end;">
+          <div class="inv-search-box" style="max-width:280px; margin-left:0;">
+            <i class="fas fa-search search-icon"></i>
+            <input type="search" id="cxp-search-input" class="inv-search-input" placeholder="Buscar proveedor o concepto..." value="${escapeHtml(cxpSearchQuery)}" oninput="onCxpSearchInput(this.value)" />
+            <button type="button" id="cxp-search-clear" class="inv-search-clear ${cxpSearchQuery.trim() ? "" : "hidden"}" onclick="clearCxpSearch()"><i class="fas fa-times-circle"></i></button>
+          </div>
+          <button type="button" class="btn btn--berry btn--sm" onclick="openNewCxpModal()"><i class="fas fa-plus"></i> Nueva Cuenta por Pagar</button>
+        </div>
+      </div>
+
+      ${!list.length ? `<p style="text-align:center; padding:26px; color:var(--text-muted); font-size:13px;">No hay cuentas por pagar en esta vista.</p>` : `
+        <div class="table-wrap" style="border:none;"><table class="bc-table">
+          <thead><tr><th>Proveedor / Acreedor</th><th>Concepto</th><th>Total</th><th>Abonado</th><th>Saldo</th><th>Estado</th><th>Acciones</th></tr></thead>
+          <tbody>
+            ${list.map((c) => {
+              const isPaid = Number(c.saldo_pendiente) <= 0.01;
+              const abonosCount = Array.isArray(c.abonos) ? c.abonos.length : 0;
+              return `
+                <tr>
+                  <td><strong>${escapeHtml(c.proveedor)}</strong><div style="font-size:11px; color:var(--text-muted);">Vence: ${formatShortDate(c.fecha_vencimiento)}</div></td>
+                  <td>${escapeHtml(c.concepto)}${abonosCount ? `<div style="font-size:11px; color:var(--text-accent);">${abonosCount} abono(s) registrado(s)</div>` : ""}</td>
+                  <td class="mono">${fmtUsd(c.monto_total)}</td>
+                  <td class="mono" style="color:#059669;">${fmtUsd(c.monto_abonado)}</td>
+                  <td class="mono">${isPaid ? `<span style="color:#059669; font-weight:800;">$0.00</span>` : `<div style="color:#dc2626; font-weight:800;">${fmtUsd(c.saldo_pendiente)}</div><div style="font-size:10.5px; color:#0284c7;">${fmtBs(c.saldo_pendiente)}</div>`}</td>
+                  <td><span class="badge ${isPaid ? "badge--ok" : "badge--warn"}">${isPaid ? "Pagada" : "Pendiente"}</span></td>
+                  <td>
+                    <div style="display:flex; gap:5px; flex-wrap:nowrap;">
+                      ${!isPaid ? `<button type="button" class="btn btn--success btn--xs" onclick="openPayCxpModal('${escapeHtml(c.id_cxp)}')"><i class="fas fa-dollar-sign"></i> Abonar</button>` : ""}
+                      ${abonosCount ? `<button type="button" class="btn btn--outline btn--xs" onclick="openCxpHistoryModal('${escapeHtml(c.id_cxp)}')" title="Ver historial y comprobantes"><i class="fas fa-receipt"></i></button>` : ""}
+                      <button type="button" class="btn btn--danger btn--xs" onclick="deleteCxp('${escapeHtml(c.id_cxp)}')" title="Eliminar"><i class="fas fa-trash"></i></button>
+                    </div>
+                  </td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table></div>
+      `}
+    </div>
+  `;
+}
+
+function onCxpSearchInput(val) {
+  cxpSearchQuery = String(val || "");
+  renderApp();
+  const inp = document.getElementById("cxp-search-input");
+  if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+}
+
+function clearCxpSearch() {
+  cxpSearchQuery = "";
+  renderApp();
+}
+
+function openNewCxpModal() {
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-file-invoice-dollar"></i> Nueva Cuenta por Pagar / Préstamo</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="cxp-form" class="modal-body" onsubmit="saveNewCxp(event)">
+          <div class="form-field"><label>Proveedor / Acreedor *</label><input id="cxp-prov" class="form-input" required placeholder="Ej: Maderas del Zulia / Importadora Vinil / Préstamo" /></div>
+          <div class="form-field"><label>Concepto *</label><input id="cxp-conc" class="form-input" required placeholder="Ej: Factura 5 láminas MDF + viniles" /></div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <span>Monto Total ($ USD) *</span>
+                <button type="button" class="btn btn--outline btn--xs bs-calc-toggle-btn" onclick="toggleBsUsdCalc('newcxp')"><i class="fas fa-calculator"></i> Calc. Bs → $</button>
+              </label>
+              <input id="cxp-tot" type="number" min="0.01" step="0.01" required class="form-input mono" />
+            </div>
+            <div class="form-field"><label>Fecha Vencimiento</label><input id="cxp-vence" type="date" class="form-input mono" value="${getTodayISO()}" /></div>
+          </div>
+          ${renderBsToUsdCalculatorWidget("newcxp", "cxp-tot", "cxp-conc")}
+        </form>
+        <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="cxp-form" class="btn btn--berry"><i class="fas fa-save"></i> Guardar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function saveNewCxp(e) {
+  e.preventDefault();
+  if (!Array.isArray(db.cuentas_por_pagar)) db.cuentas_por_pagar = [];
+  const tot = round2(document.getElementById("cxp-tot")?.value || 0);
+  if (tot <= 0) { showToast("Monto inválido.", "warn"); return; }
+  db.cuentas_por_pagar.unshift({
+    id_cxp: "CXP-" + Date.now(),
+    proveedor: String(document.getElementById("cxp-prov")?.value || "").trim(),
+    concepto: String(document.getElementById("cxp-conc")?.value || "").trim(),
+    monto_total: tot,
+    monto_abonado: 0,
+    saldo_pendiente: tot,
+    estado: "pendiente",
+    fecha_registro: getTodayISO(),
+    fecha_vencimiento: document.getElementById("cxp-vence")?.value || getTodayISO(),
+    abonos: []
+  });
+  saveDatabase(true, "Nueva CxP");
+  closeModal();
+  renderApp();
+  showToast("Cuenta por pagar registrada.", "ok");
+}
+
+function openPayCxpModal(cxpId) {
+  const c = (db.cuentas_por_pagar || []).find((x) => x.id_cxp === cxpId);
+  if (!c) return;
+  const accs = getBankAccounts();
+  tempPayCxpPhoto = "";
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box">
+        <div class="modal-header"><h3><i class="fas fa-hand-holding-dollar"></i> Abonar a Deuda — ${escapeHtml(c.proveedor)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="pay-cxp-form" class="modal-body" onsubmit="savePayCxpAbono(event, '${escapeHtml(c.id_cxp)}')">
+          <div style="padding:11px 13px; border-radius:11px; background:rgba(220,38,38,0.08); border:1px solid rgba(220,38,38,0.28); font-size:13px;">
+            <div><strong>Proveedor / Acreedor:</strong> ${escapeHtml(c.proveedor)}</div>
+            <div><strong>Concepto:</strong> ${escapeHtml(c.concepto)}</div>
+            <div style="margin-top:4px;"><strong>Saldo Pendiente:</strong> <span class="mono" style="font-size:1.15rem; font-weight:800; color:#dc2626;">${fmtUsd(c.saldo_pendiente)}</span> <small style="color:#0284c7;">(${fmtBs(c.saldo_pendiente)})</small></div>
+          </div>
+
+          <div class="form-grid">
+            <div class="form-field">
+              <label style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <span>Monto a Abonar ($ USD) *</span>
+                <button type="button" class="btn btn--outline btn--xs bs-calc-toggle-btn" onclick="toggleBsUsdCalc('paycxp')"><i class="fas fa-calculator"></i> Calc. Bs → $</button>
+              </label>
+              <input id="pay-cxp-amount" type="number" min="0.01" max="${Number(c.saldo_pendiente).toFixed(2)}" step="0.01" required class="form-input mono" value="${Number(c.saldo_pendiente).toFixed(2)}" />
+            </div>
+            <div class="form-field">
+              <label>Cuenta / Caja Origen *</label>
+              <select id="pay-cxp-account" class="form-select">${accs.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select>
+            </div>
+          </div>
+
+          ${renderBsToUsdCalculatorWidget("paycxp", "pay-cxp-amount", "pay-cxp-ref")}
+
+          <div class="form-field"><label>Referencia / N° Recibo (Opcional)</label><input id="pay-cxp-ref" class="form-input" placeholder="Ej: Pago Móvil #9332 / Recibo #204" /></div>
+
+          <div class="mat-bom-box" style="padding:10px;">
+            <div style="font-size:12px; font-weight:800; color:var(--text-brand); margin-bottom:6px;"><i class="fas fa-camera"></i> Comprobante Fotográfico del Pago (Opcional)</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <label class="btn btn--plum btn--xs" style="cursor:pointer;"><i class="fas fa-camera"></i> Tomar Foto <input type="file" accept="image/*" capture="environment" style="display:none;" onchange="handlePayCxpPhotoUpload(this)" /></label>
+              <label class="btn btn--outline btn--xs" style="cursor:pointer;"><i class="fas fa-images"></i> Galería / Capture <input type="file" accept="image/*" style="display:none;" onchange="handlePayCxpPhotoUpload(this)" /></label>
+            </div>
+            <div id="pay-cxp-photo-preview" style="margin-top:6px;"></div>
+          </div>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button>
+          <button type="submit" form="pay-cxp-form" class="btn btn--success"><i class="fas fa-check-circle"></i> Confirmar Abono y Registrar Egreso</button>
+        </div>
+      </div>
+    </div>
+  `);
+}
+const payCxpModal = openPayCxpModal;
+
+async function handlePayCxpPhotoUpload(input) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const prev = document.getElementById("pay-cxp-photo-preview");
+  if (prev) prev.innerHTML = `<span style="font-size:11.5px; color:var(--text-muted);"><i class="fas fa-spinner fa-spin"></i> Subiendo...</span>`;
+  try {
+    const up = await uploadMediaSmart(await compressImageFile(f), "comprobante", "cxp", "jpg");
+    tempPayCxpPhoto = up.url;
+    if (prev) prev.innerHTML = `<div style="display:flex; align-items:center; gap:8px;"><img src="${escapeHtml(getCleanDriveImageUrl(up.url))}" style="width:52px; height:52px; object-fit:cover; border-radius:7px;" /><button type="button" class="btn btn--danger btn--xs" onclick="clearPayCxpPhoto()"><i class="fas fa-times"></i></button></div>`;
+    showToast("Comprobante cargado.", "ok");
+  } catch (e) { if (prev) prev.innerHTML = ""; }
+}
+
+function clearPayCxpPhoto() {
+  tempPayCxpPhoto = "";
+  const prev = document.getElementById("pay-cxp-photo-preview");
+  if (prev) prev.innerHTML = "";
+}
+
+function savePayCxpAbono(e, cxpId) {
+  e.preventDefault();
+  const c = (db.cuentas_por_pagar || []).find((x) => x.id_cxp === cxpId);
+  if (!c) return;
+  const amt = round2(document.getElementById("pay-cxp-amount")?.value || 0);
+  if (amt <= 0) { showToast("Monto inválido.", "warn"); return; }
+  const acc = findBankAccountById(document.getElementById("pay-cxp-account")?.value) || getBankAccounts()[0];
+  const ref = String(document.getElementById("pay-cxp-ref")?.value || "").trim();
+  const rate = getActiveWorkshopRate();
+
+  c.monto_abonado = round2((Number(c.monto_abonado) || 0) + amt);
+  c.saldo_pendiente = Math.max(0, round2(c.monto_total - c.monto_abonado));
+  c.estado = c.saldo_pendiente <= 0.01 ? "pagada" : "parcial";
+  if (!Array.isArray(c.abonos)) c.abonos = [];
+  c.abonos.push({ fecha: getTodayISO(), monto: amt, cuenta: acc.nombre, referencia: ref, comprobante_foto: tempPayCxpPhoto || "", registrado_por: currentUser ? currentUser.nombre : "Sistema" });
+
+  db.finanzas.unshift({
+    id_movimiento: "FIN-" + Date.now(),
+    fecha_hora: getLocalDateTimeISO(),
+    tipo: "egreso",
+    categoria: "Pago a Proveedor / CxP",
+    concepto: `Abono CxP — ${c.proveedor} (${c.concepto})`,
+    orden_id: c.id_cxp,
+    codigo_orden: "",
+    monto_usd: amt,
+    monto_bs: acc.moneda === "VES" ? round2(amt * rate) : 0,
+    tasa_bcv: rate,
+    metodo_pago: suggestMethodForBankAccount(acc.id),
+    cuenta_id: acc.id,
+    cuenta_nombre: acc.nombre,
+    referencia: ref || "Pago Proveedor",
+    comprobante_foto: tempPayCxpPhoto || "",
+    comprobante_foto_2: "",
+    es_transferencia: false,
+    es_saldo_inicial: false,
+    transfer_group_id: "",
+    registrado_por: currentUser ? currentUser.nombre : "Sistema"
+  });
+  tempPayCxpPhoto = "";
+  saveDatabase(true, `Pago CxP ${c.proveedor}`);
+  closeModal();
+  renderApp();
+  showToast(`Abono de ${fmtUsd(amt)} asentado en Libro Diario.`, "ok");
+}
+
+function openCxpHistoryModal(cxpId) {
+  const c = (db.cuentas_por_pagar || []).find((x) => x.id_cxp === cxpId);
+  if (!c) return;
+  const abonos = Array.isArray(c.abonos) ? c.abonos : [];
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-receipt"></i> Historial de Abonos — ${escapeHtml(c.proveedor)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          <div style="font-size:12.5px; color:var(--text-muted);">${escapeHtml(c.concepto)} · Total ${fmtUsd(c.monto_total)} · Saldo <strong>${fmtUsd(c.saldo_pendiente)}</strong></div>
+          ${!abonos.length ? `<p style="text-align:center; padding:18px; color:var(--text-muted);">Sin abonos registrados.</p>` : abonos.map((ab) => `
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:9px 11px; border-radius:10px; background:var(--bg-subtle); gap:8px;">
+              <div>
+                <div class="mono" style="font-weight:800; color:#059669;">${fmtUsd(ab.monto)}</div>
+                <div style="font-size:11px; color:var(--text-muted);">${formatShortDate(ab.fecha)} · ${escapeHtml(ab.cuenta || "")}${ab.referencia ? ` · Ref: ${escapeHtml(ab.referencia)}` : ""}</div>
+              </div>
+              ${ab.comprobante_foto ? `<button type="button" class="btn btn--outline btn--xs" onclick="openLightbox('${escapeHtml(getCleanDriveImageUrl(ab.comprobante_foto))}', 'Comprobante Abono')"><i class="fas fa-camera"></i></button>` : ""}
+            </div>
+          `).join("")}
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn--plum" onclick="closeModal()">Cerrar</button></div>
+      </div>
+    </div>
+  `);
+}
+
+function deleteCxp(cxpId) {
+  const c = (db.cuentas_por_pagar || []).find((x) => x.id_cxp === cxpId);
+  if (!c) return;
+  const linkedMovs = (db.finanzas || []).filter((m) => m.orden_id === cxpId);
+  Swal.fire({
+    icon: "warning",
+    title: `¿Eliminar deuda "${c.proveedor}"?`,
+    text: `${c.concepto} (${fmtUsd(c.monto_total)}).${linkedMovs.length ? ` También se eliminarán ${linkedMovs.length} egreso(s) asociados en el Libro Diario.` : ""} Quedará respaldada en Papelera.`,
+    showCancelButton: true,
+    confirmButtonColor: "#dc2626",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, eliminar"
+  }).then((res) => {
+    if (!res.isConfirmed) return;
+    archiveToRecycleBin("cxp", c.id_cxp, `${c.proveedor}: ${c.concepto}`, { cxp: c, linkedMovs }, "Eliminación de CxP");
+    recordExplicitDelete("cuentas_por_pagar", c.id_cxp);
+    db.cuentas_por_pagar = db.cuentas_por_pagar.filter((x) => x.id_cxp !== cxpId);
+    if (linkedMovs.length) {
+      linkedMovs.forEach((lm) => recordExplicitDelete("finanzas", lm.id_movimiento));
+      db.finanzas = db.finanzas.filter((m) => m.orden_id !== cxpId);
+    }
+    saveDatabase(true, `Eliminar CxP ${c.proveedor}`);
+    renderApp();
+    showToast("Deuda eliminada (recuperable en Papelera).", "ok");
+  });
+}
+
+/* --- INFORMES EJECUTIVOS POR CATEGORÍA + FONDO CONSUMIBLES + RENTABILIDAD POR ORDEN --- */
+function renderProfitabilityReport() {
+  const movs = (db.finanzas || []).filter((m) => matchesGlobalDateRange(m.fecha_hora) && !isNonOperatingMovement(m));
+  const ingOp = round2(movs.filter((m) => m.tipo === "ingreso").reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  const egrOp = round2(movs.filter((m) => m.tipo === "egreso").reduce((s, m) => s + (Number(m.monto_usd) || 0), 0));
+  const netOp = round2(ingOp - egrOp);
+  const consStats = getConsumablesReserveStats();
+
+  const groupByCat = (tipo) => {
+    const map = {};
+    movs.filter((m) => m.tipo === tipo).forEach((m) => {
+      const k = m.categoria || "General";
+      map[k] = round2((map[k] || 0) + (Number(m.monto_usd) || 0));
+    });
+    return Object.entries(map).sort((a, b) => b[1] - a[1]);
+  };
+  const ingCats = groupByCat("ingreso");
+  const egrCats = groupByCat("egreso");
+
+  const ords = getDateFilteredOrders().filter((o) => o.estado !== "anulado");
+  const totVenta = round2(ords.reduce((s, o) => s + Number(o.precio_venta || 0), 0));
+  const totMat = round2(ords.reduce((s, o) => s + Number(o.costo_materiales || 0), 0));
+  const totUtil = round2(totVenta - totMat);
+  const avgM = totVenta > 0 ? Math.round((totUtil / totVenta) * 100) : 0;
+
+  return `
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(185px,1fr)); gap:12px; margin-bottom:14px;">
+      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">INGRESOS OPERATIVOS</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#059669;">+${fmtUsd(ingOp)}</div><div style="font-size:11px; color:var(--text-muted);">${fmtBs(ingOp)}</div></div>
+      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">EGRESOS OPERATIVOS</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#dc2626;">-${fmtUsd(egrOp)}</div><div style="font-size:11px; color:var(--text-muted);">${fmtBs(egrOp)}</div></div>
+      <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">BALANCE OPERATIVO NETO</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:${netOp >= 0 ? "var(--text-brand)" : "#dc2626"};">${netOp >= 0 ? "+" : "-"}${fmtUsd(Math.abs(netOp))}</div><div style="font-size:11px; color:var(--text-muted);">${fmtBs(Math.abs(netOp))}</div></div>
+      <div class="card" style="padding:12px 16px; cursor:pointer;" onclick="openConsumablesReservePercentModal()"><small style="color:var(--text-muted); font-weight:700;">FONDO INSUMOS (${consStats.pct}%)</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#0284c7;">${fmtUsd(consStats.available)}</div><div style="font-size:11px; color:var(--text-muted);">Apartado ${fmtUsd(consStats.accrued)} · Gast. ${fmtUsd(consStats.spent)}</div></div>
+    </div>
+
+    <div class="form-grid" style="margin-bottom:16px;">
+      <div class="card" style="padding:14px 16px;">
+        <h3 style="font-size:14px; font-weight:800; color:#059669; margin-bottom:10px;"><i class="fas fa-arrow-trend-up"></i> Ingresos Operativos por Categoría</h3>
+        ${!ingCats.length ? `<div style="font-size:12.5px; color:var(--text-muted);">Sin ingresos operativos en este rango.</div>` : ingCats.map(([cat, val]) => {
+          const pct = ingOp > 0 ? Math.round((val / ingOp) * 100) : 0;
+          return `<div style="margin-bottom:8px;"><div style="display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:3px;"><span>${escapeHtml(cat)}</span><span class="mono"><strong>${fmtUsd(val)}</strong> (${pct}%)</span></div><div class="cat-bar-track"><div class="cat-bar-fill cat-bar-fill--ok" style="width:${pct}%;"></div></div></div>`;
+        }).join("")}
+      </div>
+      <div class="card" style="padding:14px 16px;">
+        <h3 style="font-size:14px; font-weight:800; color:#dc2626; margin-bottom:10px;"><i class="fas fa-arrow-trend-down"></i> Egresos Operativos por Categoría</h3>
+        ${!egrCats.length ? `<div style="font-size:12.5px; color:var(--text-muted);">Sin egresos operativos en este rango.</div>` : egrCats.map(([cat, val]) => {
+          const pct = egrOp > 0 ? Math.round((val / egrOp) * 100) : 0;
+          return `<div style="margin-bottom:8px;"><div style="display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:3px;"><span>${escapeHtml(cat)}</span><span class="mono"><strong>${fmtUsd(val)}</strong> (${pct}%)</span></div><div class="cat-bar-track"><div class="cat-bar-fill cat-bar-fill--danger" style="width:${pct}%;"></div></div></div>`;
+        }).join("")}
+      </div>
+    </div>
+
+    <div class="card" style="padding:0; overflow:hidden;">
+      <div class="card-header" style="padding:14px 16px; margin:0; border-bottom:1px solid var(--border-subtle); flex-wrap:wrap; gap:8px;">
+        <h2 class="card-title"><i class="fas fa-chart-line"></i> Rentabilidad por Orden (${ords.length})</h2>
+        <div class="mono" style="font-size:12px; display:flex; gap:12px; flex-wrap:wrap;">
+          <span>Ventas: <strong>${fmtUsd(totVenta)}</strong></span>
+          <span style="color:#d97706;">Mat. Directos: <strong>${fmtUsd(totMat)}</strong></span>
+          <span style="color:#059669;">Utilidad: <strong>${fmtUsd(totUtil)} (${avgM}%)</strong></span>
+        </div>
+      </div>
+      <div class="table-wrap" style="border:none;"><table class="bc-table">
+        <thead><tr><th>#</th><th>Trabajo</th><th>Tiempo</th><th>Venta</th><th>Materiales Directos</th><th>Utilidad</th><th>Margen</th></tr></thead>
+        <tbody>
+          ${!ords.length ? `<tr><td colspan="7" style="text-align:center; padding:22px; color:var(--text-muted);">Sin órdenes en este rango.</td></tr>` : ords.map((o) => {
+            const m = o.precio_venta > 0 ? Math.round((o.utilidad_estimada / o.precio_venta) * 100) : 0;
+            return `<tr><td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td><td><strong>${escapeHtml(o.titulo_trabajo)}</strong></td><td class="mono">${formatTimerClock(o)}</td><td class="mono">${fmtUsd(o.precio_venta)}</td><td class="mono" style="color:#d97706;">${fmtUsd(o.costo_materiales)}</td><td class="mono" style="color:#059669; font-weight:800;">${fmtUsd(o.utilidad_estimada)}</td><td><span class="badge ${m >= 50 ? "badge--ok" : "badge--warn"}">${m}%</span></td></tr>`;
+          }).join("")}
+        </tbody>
+      </table></div>
+    </div>
+  `;
 }
 
 /* ============================================================================
@@ -5886,9 +8389,26 @@ function restoreFromRecycleBin(delId) {
   const d = entry.datos || {};
   if (entry.tipo_entidad === "material") db.materiales.unshift(d);
   else if (entry.tipo_entidad === "trabajo_catalogo") db.plantillas_productos.unshift(d);
-  else if (entry.tipo_entidad === "finanza") db.finanzas.unshift(d);
-  else if (entry.tipo_entidad === "cxp") db.cuentas_por_pagar.unshift(d);
-  else if (entry.tipo_entidad === "usuario") db.usuarios.push(d);
+  else if (entry.tipo_entidad === "finanza") {
+    db.finanzas.unshift(d);
+    if (d.orden_id) {
+      reconcileOrderBalanceFromLedger(d.orden_id);
+      reconcileManualCxcFromLedger(d.orden_id);
+      reconcileCxpFromLedger(d.orden_id);
+    }
+  } else if (entry.tipo_entidad === "transferencia" && Array.isArray(d.legs)) {
+    d.legs.forEach((leg) => db.finanzas.unshift(leg));
+  } else if (entry.tipo_entidad === "cxp") {
+    const cxpObj = d.cxp || d;
+    db.cuentas_por_pagar.unshift(cxpObj);
+    if (Array.isArray(d.linkedMovs)) d.linkedMovs.forEach((lm) => db.finanzas.unshift(lm));
+  } else if (entry.tipo_entidad === "cuenta_por_cobrar_manual") {
+    const cxcObj = d.cxc || d;
+    getManualReceivables().unshift(cxcObj);
+    if (Array.isArray(d.linkedMovs)) d.linkedMovs.forEach((lm) => db.finanzas.unshift(lm));
+  } else if (entry.tipo_entidad === "cuenta_bancaria") {
+    if (!db.config.bancos_cuentas.some((a) => a.id === d.id)) db.config.bancos_cuentas.push(d);
+  } else if (entry.tipo_entidad === "usuario") db.usuarios.push(d);
   else if (entry.tipo_entidad === "cliente") db.clientes.push(d);
   else if (entry.tipo_entidad === "orden") { normalizeOrder(d); db.ordenes.unshift(d); }
   db.papelera_respaldo.splice(idx, 1);
@@ -5910,6 +8430,7 @@ function confirmResetDemoData() {
     if (!res.isConfirmed) return;
     db.ordenes = []; db.clientes = []; db.finanzas = []; db.cuentas_por_pagar = [];
     db.bitacora = []; db.movimientos_materiales = []; db.lista_compras = [];
+    db.config.cuentas_por_cobrar_manuales = [];
     db.config.correlativoOrden = 1;
     db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
     showToast("Guardando reinicio en la nube...", "ok");
@@ -5950,6 +8471,7 @@ function confirmFullFactoryReset() {
     db.bitacora = [];
     db.movimientos_materiales = [];
     db.lista_compras = [];
+    db.config.cuentas_por_cobrar_manuales = [];
     db.config.correlativoOrden = 1;
     db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
     showToast("Aplicando Reset Total en Google Sheets...", "ok");
