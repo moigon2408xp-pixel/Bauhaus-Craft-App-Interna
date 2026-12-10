@@ -24,7 +24,9 @@ const LAYOUT_KEY = "BAUHAUS_CRAFT_LAYOUT_V1";
 
 const DEFAULT_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
 let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
-const CURRENT_APP_VERSION = "2026.12.09.v4.2";
+const CURRENT_APP_VERSION = "2026.12.10.v4.3";
+const IDB_DB_NAME = "BauhausCraftStorage_V1";
+const IDB_STORE_NAME = "kv";
 
 const DEFAULT_FINANCE_CATEGORIES_EGRESO = [
   "Compra de Materiales",
@@ -155,6 +157,8 @@ let lastManualLoginTs = 0;
 let pendingLoginAbsorbForceLogout = false;
 let isInitialCloudHydrating = false;
 let lastCloudSyncError = "";
+let localStorageQuotaDegraded = false;
+let idbConnPromise = null;
 let liveTickerInterval = null;
 let cloudPollInterval = null;
 let deferredInstallPrompt = null;
@@ -707,6 +711,7 @@ function getInitialDatabase() {
       tasaFechaActualizacion: "",
       correlativoOrden: 1,
       porcentaje_consumibles: 5,
+      ordenes_pct_consumibles: {},
       drivePhotosUrl: "",
       bitacora_lecturas: {},
       forzar_actualizacion_version: "",
@@ -747,6 +752,177 @@ function getInitialDatabase() {
   };
 }
 
+/* --- CAPA DE ALMACENAMIENTO BLINDADA (LOCALSTORAGE + INDEXEDDB ANTI-QUOTA) ---
+   Evita errores QuotaExceededError cuando el navegador comparte los 5 MB de
+   localStorage entre varias apps en el mismo dominio (ej: github.io). */
+function idbOpen() {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  if (idbConnPromise) return idbConnPromise;
+  idbConnPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_DB_NAME, 1);
+      req.onupgradeneeded = (ev) => {
+        const idb = ev.target.result;
+        if (!idb.objectStoreNames.contains(IDB_STORE_NAME)) idb.createObjectStore(IDB_STORE_NAME);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (e) {
+      resolve(null);
+    }
+  });
+  return idbConnPromise;
+}
+
+function idbSet(key, val) {
+  return idbOpen().then((idb) => {
+    if (!idb) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = idb.transaction(IDB_STORE_NAME, "readwrite");
+        tx.objectStore(IDB_STORE_NAME).put(val, key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (e) { resolve(false); }
+    });
+  }).catch(() => false);
+}
+
+function idbGet(key) {
+  return idbOpen().then((idb) => {
+    if (!idb) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = idb.transaction(IDB_STORE_NAME, "readonly");
+        const req = tx.objectStore(IDB_STORE_NAME).get(key);
+        req.onsuccess = () => resolve(req.result !== undefined ? req.result : null);
+        req.onerror = () => resolve(null);
+      } catch (e) { resolve(null); }
+    });
+  }).catch(() => null);
+}
+
+function idbDelete(key) {
+  return idbOpen().then((idb) => {
+    if (!idb) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = idb.transaction(IDB_STORE_NAME, "readwrite");
+        tx.objectStore(IDB_STORE_NAME).delete(key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (e) { resolve(false); }
+    });
+  }).catch(() => false);
+}
+
+function safeStorageSet(key, value) {
+  const strVal = String(value === undefined || value === null ? "" : value);
+  idbSet(key, strVal);
+  try {
+    localStorage.setItem(key, strVal);
+    if (key === STORAGE_KEY) localStorageQuotaDegraded = false;
+    return true;
+  } catch (e) {
+    // Si localStorage está lleno (ej. 5 MB compartidos con otra app en el mismo dominio),
+    // liberamos primero la copia en caché de STORAGE_KEY para dejar espacio a metadatos pequeños
+    // (sin afectar RAM, IndexedDB ni Google Sheets).
+    if (key !== STORAGE_KEY) {
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+        localStorage.setItem(key, strVal);
+        return true;
+      } catch (e2) {}
+    }
+    localStorageQuotaDegraded = true;
+    return false;
+  }
+}
+
+function safeStorageRemove(key) {
+  idbDelete(key);
+  try { localStorage.removeItem(key); } catch (e) {}
+}
+
+function stripHeavyMediaForLocalCache(obj) {
+  if (typeof obj === "string") {
+    return (obj.length > 4000 && obj.startsWith("data:")) ? "" : obj;
+  }
+  if (!obj || typeof obj !== "object") return obj;
+  if (Array.isArray(obj)) return obj.map(stripHeavyMediaForLocalCache);
+  const out = {};
+  Object.keys(obj).forEach((k) => {
+    out[k] = stripHeavyMediaForLocalCache(obj[k]);
+  });
+  return out;
+}
+
+function buildSlimDbForLocalStorage(targetDb) {
+  const slim = stripHeavyMediaForLocalCache(targetDb || db || {});
+  if (Array.isArray(slim.papelera_respaldo) && slim.papelera_respaldo.length > 25) {
+    slim.papelera_respaldo = slim.papelera_respaldo.slice(0, 25);
+  }
+  return slim;
+}
+
+function persistDbLocalSafe(targetDb = db) {
+  if (!targetDb) return false;
+  idbSet(STORAGE_KEY, targetDb);
+  try {
+    const json = JSON.stringify(buildSlimDbForLocalStorage(targetDb));
+    localStorage.setItem(STORAGE_KEY, json);
+    localStorageQuotaDegraded = false;
+    return true;
+  } catch (e) {
+    // Si incluso la copia ligera no cabe en localStorage, la retiramos para que
+    // no bloquee claves pequeñas y dejamos IndexedDB + Google Sheets como respaldo completo.
+    try { localStorage.removeItem(STORAGE_KEY); } catch (e2) {}
+    localStorageQuotaDegraded = true;
+    return false;
+  }
+}
+
+function getLocalStorageUsageReport() {
+  let bauhausBytes = 0;
+  let otherBytes = 0;
+  let bauhausKeys = 0;
+  let otherKeys = 0;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      const v = localStorage.getItem(k) || "";
+      const bytes = (k.length + v.length) * 2;
+      if (k.startsWith("BAUHAUS_CRAFT_")) {
+        bauhausBytes += bytes;
+        bauhausKeys++;
+      } else {
+        otherBytes += bytes;
+        otherKeys++;
+      }
+    }
+  } catch (e) {}
+  return {
+    bauhausKb: Math.round(bauhausBytes / 1024),
+    otherKb: Math.round(otherBytes / 1024),
+    totalKb: Math.round((bauhausBytes + otherBytes) / 1024),
+    bauhausKeys,
+    otherKeys
+  };
+}
+
+function clearBauhausLocalCacheOnly() {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(SYNC_META_KEY);
+    localStorage.removeItem(CLOUD_REV_KEY);
+  } catch (e) {}
+  idbDelete(STORAGE_KEY);
+  localStorageQuotaDegraded = false;
+  showToast("Caché local de Bauhaus Craft liberado. Tus datos en Google Sheets siguen intactos.", "ok");
+  openCloudSyncModal();
+}
+
 function loadSyncMeta() {
   const meta = safeJsonParse(localStorage.getItem(SYNC_META_KEY), null);
   if (!meta || typeof meta !== "object") {
@@ -767,16 +943,15 @@ function loadSyncMeta() {
 }
 
 function saveSyncMeta() {
-  try {
-    localStorage.setItem(SYNC_META_KEY, JSON.stringify({
-      tabHashes: lastSyncedTabHashes || {},
-      dirtyTabs: Array.from(dirtyTabsSet || []),
-      deletedIds: explicitDeletedIds || {},
-      baseDigests: baseRecordDigests || {},
-      hasSyncedOnce: Boolean(hasSyncedFromCloudOnce),
-      forceFullReset: Boolean(forceFullCloudResetPending)
-    }));
-  } catch (e) {}
+  const payload = JSON.stringify({
+    tabHashes: lastSyncedTabHashes || {},
+    dirtyTabs: Array.from(dirtyTabsSet || []),
+    deletedIds: explicitDeletedIds || {},
+    baseDigests: baseRecordDigests || {},
+    hasSyncedOnce: Boolean(hasSyncedFromCloudOnce),
+    forceFullReset: Boolean(forceFullCloudResetPending)
+  });
+  safeStorageSet(SYNC_META_KEY, payload);
 }
 
 function recordExplicitDelete(tabKey, id) {
@@ -810,7 +985,7 @@ function loadDatabase() {
     // En modo nube no persistimos una copia vacía antes de hidratar desde Google Sheets;
     // en modo 100% local (sin GAS_API_URL) sí la guardamos localmente.
     if (!GAS_API_URL) {
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+      persistDbLocalSafe(db);
     }
     return;
   }
@@ -868,6 +1043,30 @@ function normalizeOrder(o) {
   recalcOrderFinancials(o);
 }
 
+function getGlobalConsumablesPct() {
+  const rawPct = db && db.config && db.config.porcentaje_consumibles !== undefined ? db.config.porcentaje_consumibles : 5;
+  return Math.max(0, Math.min(100, round2(Number(rawPct) || 0)));
+}
+
+function getOrderConsumablesPct(o) {
+  if (o && o.porcentaje_consumibles !== undefined && o.porcentaje_consumibles !== null && o.porcentaje_consumibles !== "") {
+    return Math.max(0, Math.min(100, round2(Number(o.porcentaje_consumibles) || 0)));
+  }
+  const map = db && db.config && db.config.ordenes_pct_consumibles;
+  if (o && o.id_orden && map && map[o.id_orden] !== undefined && map[o.id_orden] !== null && map[o.id_orden] !== "") {
+    return Math.max(0, Math.min(100, round2(Number(map[o.id_orden]) || 0)));
+  }
+  return getGlobalConsumablesPct();
+}
+
+function setOrderConsumablesPctMap(orderId, pct) {
+  if (!orderId || !db || !db.config) return;
+  if (!db.config.ordenes_pct_consumibles || typeof db.config.ordenes_pct_consumibles !== "object") {
+    db.config.ordenes_pct_consumibles = {};
+  }
+  db.config.ordenes_pct_consumibles[orderId] = Math.max(0, Math.min(100, round2(Number(pct) || 0)));
+}
+
 function recalcOrderFinancials(o) {
   if (!o) return;
   const matCost = (o.materiales_usados || []).reduce((acc, m) => {
@@ -875,17 +1074,19 @@ function recalcOrderFinancials(o) {
     m.subtotal = round2(qtyTotal * (Number(m.costo_unitario) || 0));
     return acc + m.subtotal;
   }, 0);
+  const pct = getOrderConsumablesPct(o);
   o.costo_materiales = round2(matCost);
+  o.porcentaje_consumibles = pct;
+  o.fondo_consumibles = round2(o.costo_materiales * (pct / 100));
   o.precio_venta = round2(o.precio_venta);
   o.monto_abonado = round2(o.monto_abonado);
   o.saldo_pendiente = o.estado === "anulado" ? 0 : Math.max(0, round2(o.precio_venta - o.monto_abonado));
-  o.utilidad_estimada = round2(o.precio_venta - o.costo_materiales);
+  // Utilidad Neta = Venta - Materiales Directos - Fondo Insumos y Consumibles
+  o.utilidad_estimada = round2(o.precio_venta - o.costo_materiales - o.fondo_consumibles);
 }
 
 function saveDatabase(triggerCloud = true, reason = "Actualización", opts = {}) {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {
-    showToast("Almacenamiento local lleno. Conecta Google Drive para guardar fotos y videos.", "warn");
-  }
+  persistDbLocalSafe(db);
   if (triggerCloud) {
     lastLocalMutationTs = Date.now();
     const fullSerialized = serializeDbForSheets(db);
@@ -910,7 +1111,7 @@ function saveDatabase(triggerCloud = true, reason = "Actualización", opts = {})
 
     if (GAS_API_URL) {
       hasUnsyncedLocalChanges = true;
-      localStorage.setItem(DIRTY_FLAG_KEY, String(lastLocalMutationTs));
+      safeStorageSet(DIRTY_FLAG_KEY, String(lastLocalMutationTs));
       saveSyncMeta();
       updateCloudSyncBadge("pending", "Pendiente de subir...");
       if (opts.immediate) {
@@ -1075,6 +1276,7 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
       };
     }
     if (!Array.isArray(base.config.cuentas_por_cobrar_manuales)) base.config.cuentas_por_cobrar_manuales = [];
+    if (!base.config.ordenes_pct_consumibles || typeof base.config.ordenes_pct_consumibles !== "object") base.config.ordenes_pct_consumibles = {};
     if (!base.config.wa_templates) base.config.wa_templates = { ...DEFAULT_WA_TEMPLATES };
   }
 
@@ -1163,9 +1365,14 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
       }));
   }
   if (Array.isArray(remote.ordenes)) {
+    const pctMap = (base.config && base.config.ordenes_pct_consumibles) || {};
+    const defaultPct = base.config && base.config.porcentaje_consumibles !== undefined ? Number(base.config.porcentaje_consumibles) : 5;
     base.ordenes = remote.ordenes
       .filter((o) => o && (o.id_orden || o.titulo_trabajo))
       .map((o) => {
+        const resolvedPct = (o.porcentaje_consumibles !== undefined && o.porcentaje_consumibles !== null && o.porcentaje_consumibles !== "")
+          ? Number(o.porcentaje_consumibles)
+          : (pctMap[o.id_orden] !== undefined ? Number(pctMap[o.id_orden]) : defaultPct);
         const clean = {
           ...o,
           codigo_orden: formatOrderCode(o.codigo_orden),
@@ -1174,6 +1381,7 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
           monto_abonado: Number(o.monto_abonado) || 0,
           saldo_pendiente: Number(o.saldo_pendiente) || 0,
           costo_materiales: Number(o.costo_materiales) || 0,
+          porcentaje_consumibles: Math.max(0, Math.min(100, round2(resolvedPct || 0))),
           tiempo_real_min: Number(o.tiempo_real_min) || 0,
           tiempo_real_seg: o.tiempo_real_seg !== undefined && o.tiempo_real_seg !== "" ? Number(o.tiempo_real_seg) : Math.round((Number(o.tiempo_real_min) || 0) * 60),
           inicio_activo_ts: o.inicio_activo_ts ? Number(o.inicio_activo_ts) : null
@@ -1221,7 +1429,7 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
 function hydrateDbFromSheets(remote) {
   if (!remote || typeof remote !== "object" || !hasAnyCloudData(remote)) return;
   db = buildHydratedDbObject(remote, db);
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+  persistDbLocalSafe(db);
   updateTopbarRateLabel();
 }
 
@@ -1366,6 +1574,7 @@ function mergeServerStateWithLocal(serverRemote) {
       correlativoOrden: Math.max(Number(sCfg.correlativoOrden) || 1, Number(lCfg.correlativoOrden) || 1),
       forzar_actualizacion_version: lCfg.forzar_actualizacion_version || sCfg.forzar_actualizacion_version || "",
       force_logout_all_event: lCfg.force_logout_all_event || sCfg.force_logout_all_event || null,
+      ordenes_pct_consumibles: { ...(sCfg.ordenes_pct_consumibles || {}), ...(lCfg.ordenes_pct_consumibles || {}) },
       bitacora_lecturas: mergedReads
     };
   } else {
@@ -1373,7 +1582,7 @@ function mergeServerStateWithLocal(serverRemote) {
   }
 
   db = nextDb;
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+  persistDbLocalSafe(db);
   return serverDb;
 }
 
@@ -1429,7 +1638,7 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
 
       if (!changedTabs.length && !effectiveForce) {
         hasUnsyncedLocalChanges = false;
-        localStorage.removeItem(DIRTY_FLAG_KEY);
+        safeStorageRemove(DIRTY_FLAG_KEY);
         dirtyTabsSet.clear();
         explicitDeletedIds = {};
         forceFullCloudResetPending = false;
@@ -1464,7 +1673,7 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
         // Fusión inteligente 3-way: preserva lo que otros dispositivos guardaron y reintenta sin perder nada
         const serverDb = mergeServerStateWithLocal(res.data.serverState);
         lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
-        localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
+        safeStorageSet(CLOUD_REV_KEY, String(lastKnownCloudRevision));
         const serverSer = serializeDbForSheets(serverDb);
         Object.keys(serverSer).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(serverSer[k])); });
         baseRecordDigests = snapshotBaseDigestsFromDb(serverDb);
@@ -1474,7 +1683,7 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
       }
 
       lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
-      localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
+      safeStorageSet(CLOUD_REV_KEY, String(lastKnownCloudRevision));
       Object.keys(fullSerialized).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(fullSerialized[k])); });
       baseRecordDigests = snapshotBaseDigestsFromDb(db);
       dirtyTabsSet.clear();
@@ -1482,7 +1691,7 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
       forceFullCloudResetPending = false;
       hasSyncedFromCloudOnce = true;
       hasUnsyncedLocalChanges = false;
-      localStorage.removeItem(DIRTY_FLAG_KEY);
+      safeStorageRemove(DIRTY_FLAG_KEY);
       saveSyncMeta();
 
       lastCloudSyncTime = new Date().toLocaleTimeString("es-VE", { hour: "2-digit", minute: "2-digit" });
@@ -1527,7 +1736,7 @@ function checkRemoteForceLogoutBroadcast(remoteData, pullStartTs = 0) {
       if (pendingLoginAbsorbForceLogout && isFreshPostLoginPull) pendingLoginAbsorbForceLogout = false;
       return false;
     }
-    localStorage.setItem(LAST_FORCE_LOGOUT_KEY, evId);
+    safeStorageSet(LAST_FORCE_LOGOUT_KEY, evId);
     if (!currentUser || !currentUser.id_usuario) return false;
 
     // 1) Quien emitió el cierre remoto queda exento
@@ -1570,12 +1779,12 @@ function checkRemoteForcedUpdate(remoteData) {
     if (!remoteForcedVer) return false;
     const localForcedVer = localStorage.getItem(FORCED_VERSION_KEY) || "";
     if (localForcedVer && remoteForcedVer !== localForcedVer) {
-      localStorage.setItem(FORCED_VERSION_KEY, remoteForcedVer);
+      safeStorageSet(FORCED_VERSION_KEY, remoteForcedVer);
       showToast("Actualización del sistema enviada desde Administración. Purgando caché...", "ok");
       setTimeout(() => forceAppRefresh(true), 600);
       return true;
     }
-    localStorage.setItem(FORCED_VERSION_KEY, remoteForcedVer);
+    safeStorageSet(FORCED_VERSION_KEY, remoteForcedVer);
     return false;
   } catch (e) {
     return false;
@@ -1624,7 +1833,7 @@ async function pullFromCloud(silent = true, opts = {}) {
 
     hydrateDbFromSheets(res.data);
     lastKnownCloudRevision = Number(res.data.revision) || 0;
-    localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
+    safeStorageSet(CLOUD_REV_KEY, String(lastKnownCloudRevision));
     const ser = serializeDbForSheets(db);
     Object.keys(ser).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(ser[k])); });
     baseRecordDigests = snapshotBaseDigestsFromDb(db);
@@ -1677,7 +1886,7 @@ function checkAppVersionAndCache() {
   try {
     const localVer = localStorage.getItem(APP_VERSION_KEY);
     if (localVer !== CURRENT_APP_VERSION) {
-      localStorage.setItem(APP_VERSION_KEY, CURRENT_APP_VERSION);
+      safeStorageSet(APP_VERSION_KEY, CURRENT_APP_VERSION);
       clearBrowserCachesOnly();
     }
   } catch (e) {}
@@ -1692,9 +1901,9 @@ async function forceAppRefresh(clearLocalDbCache = true) {
       await flushCloudPush(false, "Guardado previo a recarga");
     }
     if (clearLocalDbCache && GAS_API_URL && !hasUnsyncedLocalChanges) {
-      localStorage.removeItem(STORAGE_KEY);
-      localStorage.removeItem(CLOUD_REV_KEY);
-      localStorage.removeItem(SYNC_META_KEY);
+      safeStorageRemove(STORAGE_KEY);
+      safeStorageRemove(CLOUD_REV_KEY);
+      safeStorageRemove(SYNC_META_KEY);
     }
     await clearBrowserCachesOnly();
     if ("serviceWorker" in navigator) {
@@ -1732,7 +1941,7 @@ async function triggerRemoteUpdateForAll() {
 
   const newVer = "FORCED_" + Date.now();
   db.config.forzar_actualizacion_version = newVer;
-  localStorage.setItem(FORCED_VERSION_KEY, newVer);
+  safeStorageSet(FORCED_VERSION_KEY, newVer);
   showToast("Enviando orden de actualización y depuración de caché...", "ok");
   const ok = await saveDatabase(true, "Actualización remota para todos", { immediate: true, tabs: ["config_sistema"] });
   if (ok) {
@@ -1779,7 +1988,7 @@ async function forceLogoutAllOtherUsers() {
     triggered_by_name: currentUser.nombre,
     exempt_user_id: currentUser.id_usuario
   };
-  localStorage.setItem(LAST_FORCE_LOGOUT_KEY, evId);
+  safeStorageSet(LAST_FORCE_LOGOUT_KEY, evId);
   showToast("Enviando cierre remoto de sesiones...", "ok");
   const ok = await saveDatabase(true, `Cierre remoto sesiones por ${currentUser.nombre}`, { immediate: true, tabs: ["config_sistema"] });
   if (ok) {
@@ -1868,7 +2077,7 @@ async function fetchLiveBcvRate(silent = true) {
       db.config.tasaFechaActualizacion = new Date().toLocaleString("es-VE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
       // JAMÁS sobreescribir db.config.tasaManual ni ensuciar la nube en refresco silencioso
       if (hasSyncedFromCloudOnce || !GAS_API_URL) {
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+        persistDbLocalSafe(db);
       }
       updateTopbarRateLabel();
       if (!silent) {
@@ -1913,7 +2122,7 @@ function updateTopbarRateLabel() {
 function applyTheme(themeName) {
   const t = themeName || localStorage.getItem(THEME_KEY) || "light";
   document.documentElement.setAttribute("data-theme", t);
-  localStorage.setItem(THEME_KEY, t);
+  safeStorageSet(THEME_KEY, t);
   const icon = document.getElementById("theme-icon");
   const sIcon = document.getElementById("sidebar-theme-icon");
   const sLabel = document.getElementById("sidebar-theme-label");
@@ -1930,7 +2139,7 @@ function applyAppLayout(mode) {
   const next = ["modules", "kanban", "sidebar"].includes(mode) ? mode : "modules";
   appLayout = next;
   document.documentElement.setAttribute("data-layout", next);
-  localStorage.setItem(LAYOUT_KEY, next);
+  safeStorageSet(LAYOUT_KEY, next);
   document.querySelectorAll("[data-layout-opt]").forEach((btn) => {
     btn.classList.toggle("active", btn.getAttribute("data-layout-opt") === next);
   });
@@ -2031,7 +2240,7 @@ async function enterWorkspace(user, persist = true, isManualLogin = false) {
     lastManualLoginTs = Date.now();
     pendingLoginAbsorbForceLogout = true;
   }
-  if (persist) localStorage.setItem(SESSION_KEY, JSON.stringify({ id_usuario: user.id_usuario, ts: Date.now() }));
+  if (persist) safeStorageSet(SESSION_KEY, JSON.stringify({ id_usuario: user.id_usuario, ts: Date.now() }));
   document.getElementById("login-view").classList.add("hidden");
   document.getElementById("workspace").classList.remove("hidden");
   document.getElementById("bc-bot-fab")?.classList.remove("hidden");
@@ -2081,7 +2290,7 @@ async function enterWorkspace(user, persist = true, isManualLogin = false) {
 
 function logout() {
   currentUser = null;
-  localStorage.removeItem(SESSION_KEY);
+  safeStorageRemove(SESSION_KEY);
   clearInterval(liveTickerInterval);
   clearInterval(cloudPollInterval);
   clearTimeout(cloudRetryTimer);
@@ -3007,7 +3216,15 @@ function openOrderModal(orderId = null, prefillObj = null) {
               <button type="button" class="btn btn--plum btn--xs" onclick="addBomRowToOrderModal()"><i class="fas fa-plus"></i> Agregar Material</button>
             </div>
             <div id="ord-bom-rows"></div>
-            <div id="ord-margin-preview" class="mono" style="text-align:right; font-size:13px; font-weight:800; padding-top:6px; border-top:1px dashed var(--border-color);"></div>
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding-top:8px; border-top:1px dashed var(--border-color);">
+              <label style="display:inline-flex; align-items:center; gap:7px; font-size:12px; font-weight:700; color:var(--text-secondary);">
+                <i class="fas fa-bottle-droplet" style="color:#0284c7;"></i>
+                <span>% Fondo Insumos (s/ Mat. Directos):</span>
+                <input id="ord-pct-consumibles" type="number" min="0" max="100" step="0.5" class="form-input mono" style="width:76px; padding:4px 8px; font-size:12.5px; font-weight:800;" value="${existing ? getOrderConsumablesPct(existing) : getGlobalConsumablesPct()}" oninput="updateOrderModalMarginPreview()" />
+                <span>%</span>
+              </label>
+              <div id="ord-margin-preview" class="mono" style="text-align:right; font-size:12.5px; font-weight:800;"></div>
+            </div>
           </div>
 
           <!-- FOTOS + VIDEOS + ENLACES (TIKTOK / IG / DRIVE) -->
@@ -3224,17 +3441,24 @@ function getMaterialInventoryType(m) {
 }
 
 function getConsumablesReserveStats() {
-  const rawPct = db && db.config && db.config.porcentaje_consumibles !== undefined ? db.config.porcentaje_consumibles : 5;
-  const pct = Math.max(0, Math.min(50, round2(Number(rawPct) || 0)));
-  const totalSales = round2((db && db.ordenes || []).filter((o) => o && o.estado !== "anulado").reduce((s, o) => s + (Number(o.precio_venta) || 0), 0));
-  const accrued = round2(totalSales * (pct / 100));
+  const pct = getGlobalConsumablesPct();
+  const validOrders = (db && db.ordenes || []).filter((o) => o && o.estado !== "anulado");
+  const totalDirectMaterials = round2(validOrders.reduce((s, o) => s + (Number(o.costo_materiales) || 0), 0));
+  const accrued = round2(validOrders.reduce((s, o) => {
+    const oMat = Number(o.costo_materiales) || 0;
+    const oPct = getOrderConsumablesPct(o);
+    const oFund = o.fondo_consumibles !== undefined && o.fondo_consumibles !== null && o.fondo_consumibles !== ""
+      ? Number(o.fondo_consumibles)
+      : round2(oMat * (oPct / 100));
+    return s + (Number(oFund) || 0);
+  }, 0));
   const spent = round2((db && db.finanzas || []).filter((f) => {
     if (!f || f.tipo !== "egreso" || isNonOperatingMovement(f)) return false;
     const cat = normalizeText(f.categoria || "");
     return cat.includes("consumible") || cat.includes("insumo");
   }).reduce((s, f) => s + (Number(f.monto_usd) || 0), 0));
   const available = round2(accrued - spent);
-  return { pct, totalSales, accrued, spent, available };
+  return { pct, totalDirectMaterials, accrued, spent, available };
 }
 
 function getActiveMaterialsSorted(invTypeFilter = "all") {
@@ -3393,12 +3617,12 @@ function updateOrderModalMarginPreview() {
   if (!el) return;
   const precio = Number(document.getElementById("ord-precio")?.value || 0);
   const costoMat = round2(tempOrderBom.reduce((s, r) => s + (((Number(r.cantidad) || 0) + (Number(r.merma) || 0)) * (Number(r.costo_unitario) || 0)), 0));
-  const consPct = getConsumablesReserveStats().pct;
-  const consRes = round2(precio * (consPct / 100));
-  const util = round2(precio - costoMat);
+  const pctEl = document.getElementById("ord-pct-consumibles");
+  const consPct = pctEl ? Math.max(0, Math.min(100, round2(Number(pctEl.value) || 0))) : getGlobalConsumablesPct();
+  const consRes = round2(costoMat * (consPct / 100));
+  const util = round2(precio - costoMat - consRes);
   const pct = precio > 0 ? Math.round((util / precio) * 100) : 0;
-  const resTag = consPct > 0 ? ` · Fondo Consumibles (${consPct}%): <span style="color:#7c3aed;">${fmtUsd(consRes)}</span>` : "";
-  el.innerHTML = `Materiales: <span style="color:#d97706;">${fmtUsd(costoMat)}</span>${resTag} · Utilidad: <span style="color:${util >= 0 ? "#10b981" : "#dc2626"};">${fmtUsd(util)} (${pct}%)</span>`;
+  el.innerHTML = `Mat. Directos: <span style="color:#d97706;">${fmtUsd(costoMat)}</span> · Fondo Insumos (${consPct}%): <span style="color:#0284c7;">−${fmtUsd(consRes)}</span> · Utilidad Neta: <span style="color:${util >= 0 ? "#10b981" : "#dc2626"};">${fmtUsd(util)} (${pct}%)</span>`;
 }
 
 async function handleTempOrderMediaUpload(input, type) {
@@ -3532,6 +3756,10 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
   const horaEntrega = document.getElementById("ord-hora-entrega")?.value || "Por acordar";
   const prioridad = document.getElementById("ord-prioridad").value;
   const precio = round2(document.getElementById("ord-precio").value);
+  const pctConsumiblesEl = document.getElementById("ord-pct-consumibles");
+  const pctConsumibles = pctConsumiblesEl
+    ? Math.max(0, Math.min(100, round2(Number(pctConsumiblesEl.value) || 0)))
+    : getGlobalConsumablesPct();
   const descripcion = (document.getElementById("ord-descripcion")?.value || "").trim();
   const abonoInicial = existingId ? 0 : round2(document.getElementById("ord-abono-inicial")?.value || 0);
 
@@ -3572,6 +3800,7 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
       responsable_nombre: respUser ? respUser.nombre : "", estado,
       fecha_toma_pedido: fechaToma, fecha_entrega: fechaEntrega, hora_entrega: horaEntrega,
       prioridad, precio_venta: precio, descripcion,
+      porcentaje_consumibles: pctConsumibles,
       items: JSON.parse(JSON.stringify(tempOrderItems)),
       materiales_usados: JSON.parse(JSON.stringify(validBom)),
       fotos_referencia: [...tempOrderRefPhotos],
@@ -3588,7 +3817,7 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
       fecha_ingreso: fechaToma, fecha_toma_pedido: fechaToma, fecha_entrega: fechaEntrega, hora_entrega: horaEntrega,
       prioridad, estado, responsable_id: respId, responsable_nombre: respUser ? respUser.nombre : "",
       precio_venta: precio, monto_abonado: abonoInicial, saldo_pendiente: Math.max(0, round2(precio - abonoInicial)),
-      costo_materiales: 0, utilidad_estimada: 0, tiempo_real_min: 0, tiempo_real_seg: 0, inicio_activo_ts: null,
+      costo_materiales: 0, porcentaje_consumibles: pctConsumibles, fondo_consumibles: 0, utilidad_estimada: 0, tiempo_real_min: 0, tiempo_real_seg: 0, inicio_activo_ts: null,
       materiales_usados: JSON.parse(JSON.stringify(validBom)),
       fotos_referencia: [...tempOrderRefPhotos],
       videos_enlaces: JSON.parse(JSON.stringify(tempOrderVideosLinks)),
@@ -3612,6 +3841,7 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
     addBitacoraSystemEntry(order, "creacion", `Orden #${order.codigo_orden} creada (${getStateMeta(estado).label}) y asignada a ${order.responsable_nombre}.`);
   }
 
+  setOrderConsumablesPctMap(order.id_orden, pctConsumibles);
   syncOrderStockAutomatically(order, prevBom);
   recalcOrderFinancials(order);
   saveDatabase(true, existingId ? `Edición #${order.codigo_orden}` : `Nueva orden #${order.codigo_orden}`);
@@ -3929,7 +4159,17 @@ function openOrderMaterialsQuickModal(orderId) {
           </div>
           <div id="ord-bom-rows"></div>
           <input type="hidden" id="ord-precio" value="${o.precio_venta}" />
-          ${isManager(currentUser) ? `<div id="ord-margin-preview" class="mono" style="text-align:right; font-weight:800;"></div>` : ""}
+          ${isManager(currentUser) ? `
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding-top:8px; border-top:1px dashed var(--border-color);">
+              <label style="display:inline-flex; align-items:center; gap:7px; font-size:12px; font-weight:700; color:var(--text-secondary);">
+                <i class="fas fa-bottle-droplet" style="color:#0284c7;"></i>
+                <span>% Fondo Insumos (s/ Mat. Directos):</span>
+                <input id="ord-pct-consumibles" type="number" min="0" max="100" step="0.5" class="form-input mono" style="width:76px; padding:4px 8px; font-size:12.5px; font-weight:800;" value="${getOrderConsumablesPct(o)}" oninput="updateOrderModalMarginPreview()" />
+                <span>%</span>
+              </label>
+              <div id="ord-margin-preview" class="mono" style="text-align:right; font-weight:800; font-size:12.5px;"></div>
+            </div>
+          ` : ""}
         </div>
         <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="button" class="btn btn--berry" onclick="saveQuickBomForOrder('${o.id_orden}')"><i class="fas fa-save"></i> Guardar y Descontar</button></div>
       </div>
@@ -3944,6 +4184,12 @@ function saveQuickBomForOrder(orderId) {
   if (!o) return;
   const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
   o.materiales_usados = JSON.parse(JSON.stringify(tempOrderBom.filter((r) => r && r.material_id)));
+  const pctEl = document.getElementById("ord-pct-consumibles");
+  if (pctEl) {
+    const nextPct = Math.max(0, Math.min(100, round2(Number(pctEl.value) || 0)));
+    o.porcentaje_consumibles = nextPct;
+    setOrderConsumablesPctMap(o.id_orden, nextPct);
+  }
   syncOrderStockAutomatically(o, prevBom);
   recalcOrderFinancials(o);
   o.ultima_actualizacion = getLocalDateTimeISO();
@@ -4150,11 +4396,12 @@ function openOrderDetailModal(orderId) {
           ` : ""}
 
           ${showMoney ? `
-            <div class="kpi-grid" style="margin-bottom:0;">
-              <div class="kpi-card" style="--kpi-accent:#542b5e; padding:11px;"><div><div class="kpi-label">Venta Total</div><div class="kpi-value" style="font-size:1.1rem;">${fmtUsd(o.precio_venta)}</div><div class="kpi-sub">${fmtBs(o.precio_venta)}</div></div></div>
-              <div class="kpi-card" style="--kpi-accent:#d97706; padding:11px;"><div><div class="kpi-label">Materiales</div><div class="kpi-value" style="font-size:1.1rem;">${fmtUsd(o.costo_materiales)}</div></div></div>
-              <div class="kpi-card" style="--kpi-accent:#059669; padding:11px;"><div><div class="kpi-label">Utilidad (${marginPct}%)</div><div class="kpi-value" style="font-size:1.1rem; color:#10b981;">${fmtUsd(o.utilidad_estimada)}</div></div></div>
-              <div class="kpi-card" style="--kpi-accent:${o.saldo_pendiente > 0 ? "#dc2626" : "#059669"}; padding:11px;"><div><div class="kpi-label">Saldo Pendiente</div><div class="kpi-value" style="font-size:1.1rem;">${fmtUsd(o.saldo_pendiente)}</div><div class="kpi-sub">Abonado: ${fmtUsd(o.monto_abonado)}</div></div></div>
+            <div class="kpi-grid kpi-grid--5" style="margin-bottom:0;">
+              <div class="kpi-card" style="--kpi-accent:#542b5e; padding:11px;"><div><div class="kpi-label">Venta Total</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.precio_venta)}</div><div class="kpi-sub">${fmtBs(o.precio_venta)}</div></div></div>
+              <div class="kpi-card" style="--kpi-accent:#d97706; padding:11px;"><div><div class="kpi-label">Mat. Directos</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.costo_materiales)}</div><div class="kpi-sub">${(o.materiales_usados || []).length} ítems</div></div></div>
+              <div class="kpi-card" style="--kpi-accent:#0284c7; padding:11px;"><div><div class="kpi-label">Fondo Insumos (${getOrderConsumablesPct(o)}%)</div><div class="kpi-value" style="font-size:1.05rem; color:#0284c7;">−${fmtUsd(o.fondo_consumibles || 0)}</div><div class="kpi-sub">s/ Mat. Directos</div></div></div>
+              <div class="kpi-card" style="--kpi-accent:#059669; padding:11px;"><div><div class="kpi-label">Utilidad Neta (${marginPct}%)</div><div class="kpi-value" style="font-size:1.05rem; color:#10b981;">${fmtUsd(o.utilidad_estimada)}</div><div class="kpi-sub">Venta − Mat − Fondo</div></div></div>
+              <div class="kpi-card" style="--kpi-accent:${o.saldo_pendiente > 0 ? "#dc2626" : "#059669"}; padding:11px;"><div><div class="kpi-label">Saldo Pendiente</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.saldo_pendiente)}</div><div class="kpi-sub">Abonado: ${fmtUsd(o.monto_abonado)}</div></div></div>
             </div>
           ` : ""}
         </div>
@@ -4502,25 +4749,55 @@ function clearMaterialsSearch() {
 
 function openConsumablesReservePercentModal() {
   const stats = getConsumablesReserveStats();
-  Swal.fire({
-    icon: "info",
-    title: "Fondo de Reposición de Insumos y Consumibles",
-    html: `<p style="font-size:13px; text-align:left; line-height:1.5; margin-bottom:10px;">Define qué porcentaje de tus ventas se aparta automáticamente para reponer <strong>Insumos y Consumibles</strong> (silicón, tintas, pega, pinturas) sin mezclarlos con <strong>Materiales Directos</strong>.</p><label style="font-weight:700; font-size:12.5px; display:block; text-align:left;">Porcentaje de ventas (%):</label>`,
-    input: "number",
-    inputValue: stats.pct,
-    inputAttributes: { min: "0", max: "50", step: "0.5" },
-    showCancelButton: true,
-    confirmButtonColor: "#542b5e",
-    cancelButtonText: "Cancelar",
-    confirmButtonText: "Guardar %"
-  }).then((res) => {
-    if (!res.isConfirmed) return;
-    const val = Math.max(0, Math.min(50, round2(Number(res.value) || 0)));
-    db.config.porcentaje_consumibles = val;
-    saveDatabase(true, `Porcentaje fondo consumibles -> ${val}%`);
-    renderApp();
-    showToast(`Fondo de consumibles configurado en ${val}% de las ventas.`, "ok");
-  });
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header">
+          <h3><i class="fas fa-bottle-droplet"></i> Fondo de Insumos y Consumibles</h3>
+          <button type="button" class="modal-close-btn" onclick="closeModal()">×</button>
+        </div>
+        <form id="cons-pct-form" class="modal-body" onsubmit="saveConsumablesReservePercentModal(event)">
+          <div style="font-size:12.5px; color:var(--text-secondary); line-height:1.5; background:var(--bg-subtle); padding:11px 13px; border-radius:11px;">
+            <div><strong>Base de cálculo:</strong> Se aplica únicamente sobre los <strong>Materiales Directos</strong> usados en cada orden (cartulinas, papel, vinil, MDF), <em>no</em> sobre el precio de venta.</div>
+            <div style="margin-top:5px;"><strong>Utilidad Neta de Orden:</strong> <code style="font-weight:800;">Venta − Mat. Directos − Fondo Consumibles</code></div>
+            <div style="margin-top:5px; font-size:11.5px; color:var(--text-muted);">También puedes ajustar este porcentaje de forma individual dentro de cada orden de trabajo.</div>
+          </div>
+          <div class="form-field">
+            <label>Porcentaje por defecto (% sobre Materiales Directos) *</label>
+            <input id="cfg-cons-pct-input" type="number" min="0" max="100" step="0.5" required class="form-input mono" style="font-size:1.15rem; font-weight:800;" value="${stats.pct}" />
+          </div>
+          <label style="display:flex; align-items:flex-start; gap:8px; font-size:12.5px; cursor:pointer; padding:9px 11px; border-radius:10px; background:var(--bg-subtle);">
+            <input type="checkbox" id="cfg-cons-apply-existing" style="width:16px; height:16px; margin-top:2px;" />
+            <span><strong>Aplicar también a todas las órdenes ya registradas</strong><br/><small style="color:var(--text-muted);">Si lo dejas desmarcado, solo cambia el porcentaje por defecto para nuevas órdenes (conservando el % personalizado de órdenes anteriores).</small></span>
+          </label>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button>
+          <button type="submit" form="cons-pct-form" class="btn btn--berry"><i class="fas fa-save"></i> Guardar %</button>
+        </div>
+      </div>
+    </div>
+  `);
+}
+
+function saveConsumablesReservePercentModal(e) {
+  e.preventDefault();
+  const val = Math.max(0, Math.min(100, round2(Number(document.getElementById("cfg-cons-pct-input")?.value) || 0)));
+  const applyAll = Boolean(document.getElementById("cfg-cons-apply-existing")?.checked);
+  db.config.porcentaje_consumibles = val;
+  if (applyAll) {
+    (db.ordenes || []).forEach((o) => {
+      o.porcentaje_consumibles = val;
+      setOrderConsumablesPctMap(o.id_orden, val);
+      recalcOrderFinancials(o);
+    });
+  } else {
+    (db.ordenes || []).forEach((o) => recalcOrderFinancials(o));
+  }
+  saveDatabase(true, `Porcentaje fondo consumibles -> ${val}%`);
+  closeModal();
+  renderApp();
+  showToast(`Fondo de consumibles configurado en ${val}% sobre Materiales Directos${applyAll ? " (aplicado a todas las órdenes)" : ""}.`, "ok");
 }
 
 function renderMaterialsScreen() {
@@ -4549,7 +4826,7 @@ function renderMaterialsScreen() {
 
     <div class="kpi-grid">
       <div class="kpi-card" style="--kpi-accent:#542b5e; cursor:pointer;" onclick="materialsSubTab='contable'; renderApp();"><div class="kpi-icon"><i class="fas fa-boxes-stacked"></i></div><div><div class="kpi-label">Materiales Directos (${contableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(contableCapitalUsd) : `${contableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Capital en materiales · ${fmtBs(contableCapitalUsd)}` : "Descuento por pedido"}</div></div></div>
-      <div class="kpi-card" style="--kpi-accent:#0284c7; cursor:pointer;" onclick="materialsSubTab='consumibles'; renderApp();"><div class="kpi-icon"><i class="fas fa-bottle-droplet"></i></div><div><div class="kpi-label">Insumos y Consumibles (${consumableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(consStats.available) : `${consumableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Fondo ${consStats.pct}% ventas (${fmtUsd(consStats.accrued)} - ${fmtUsd(consStats.spent)})` : "Control por stock mínimo"}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#0284c7; cursor:pointer;" onclick="materialsSubTab='consumibles'; renderApp();"><div class="kpi-icon"><i class="fas fa-bottle-droplet"></i></div><div><div class="kpi-label">Insumos y Consumibles (${consumableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(consStats.available) : `${consumableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Fondo ${consStats.pct}% s/ Mat. Dir. (${fmtUsd(consStats.accrued)} − ${fmtUsd(consStats.spent)})` : "Control por stock mínimo"}</div></div></div>
       <div class="kpi-card" style="--kpi-accent:#d97706; cursor:pointer;" onclick="materialsSubTab='alertas'; renderApp();"><div class="kpi-icon"><i class="fas fa-triangle-exclamation"></i></div><div><div class="kpi-label">Stock Bajo</div><div class="kpi-value">${lowList.length}</div><div class="kpi-sub">Alertas de reposición</div></div></div>
       <div class="kpi-card" style="--kpi-accent:#f59e0b; cursor:pointer;" onclick="materialsSubTab='compras'; renderApp();"><div class="kpi-icon"><i class="fas fa-cart-shopping"></i></div><div><div class="kpi-label">Lista de Compras</div><div class="kpi-value">${shopPending.length}</div><div class="kpi-sub">Pendientes por comprar</div></div></div>
     </div>
@@ -4585,7 +4862,7 @@ function renderMaterialsScreen() {
         <div style="font-size:12.5px; line-height:1.45;">
           <strong><i class="fas fa-bottle-droplet" style="color:#0284c7;"></i> Insumos y Consumibles (Control por Stock Mínimo):</strong>
           Pinturas, silicón, pega blanca, tintas. No se descuentan por orden ni se mezclan con Materiales Directos; usa el botón <strong>➖</strong> cuando se acabe una unidad.
-          ${isManager(currentUser) ? `<div style="margin-top:4px;"><strong>Fondo de Reposición (${consStats.pct}% de ventas):</strong> Apartado <span class="mono">${fmtUsd(consStats.accrued)}</span> · Gastado <span class="mono">${fmtUsd(consStats.spent)}</span> · Disponible <strong class="mono" style="color:${consStats.available >= 0 ? "#059669" : "#dc2626"};">${fmtUsd(consStats.available)}</strong></div>` : ""}
+          ${isManager(currentUser) ? `<div style="margin-top:4px;"><strong>Fondo de Reposición (${consStats.pct}% por defecto sobre Materiales Directos · editable en cada orden):</strong> Base Mat. Dir. <span class="mono">${fmtUsd(consStats.totalDirectMaterials)}</span> · Apartado <span class="mono">${fmtUsd(consStats.accrued)}</span> · Gastado <span class="mono">${fmtUsd(consStats.spent)}</span> · Disponible <strong class="mono" style="color:${consStats.available >= 0 ? "#059669" : "#dc2626"};">${fmtUsd(consStats.available)}</strong></div>` : ""}
         </div>
         ${isManager(currentUser) ? `<button type="button" class="btn btn--outline btn--sm" onclick="openConsumablesReservePercentModal()"><i class="fas fa-percent"></i> Ajustar ${consStats.pct}%</button>` : ""}
       </div>
@@ -7693,7 +7970,8 @@ function renderProfitabilityReport() {
   const ords = getDateFilteredOrders().filter((o) => o.estado !== "anulado");
   const totVenta = round2(ords.reduce((s, o) => s + Number(o.precio_venta || 0), 0));
   const totMat = round2(ords.reduce((s, o) => s + Number(o.costo_materiales || 0), 0));
-  const totUtil = round2(totVenta - totMat);
+  const totFondo = round2(ords.reduce((s, o) => s + Number(o.fondo_consumibles || 0), 0));
+  const totUtil = round2(totVenta - totMat - totFondo);
   const avgM = totVenta > 0 ? Math.round((totUtil / totVenta) * 100) : 0;
 
   return `
@@ -7701,7 +7979,7 @@ function renderProfitabilityReport() {
       <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">INGRESOS OPERATIVOS</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#059669;">+${fmtUsd(ingOp)}</div><div style="font-size:11px; color:var(--text-muted);">${fmtBs(ingOp)}</div></div>
       <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">EGRESOS OPERATIVOS</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#dc2626;">-${fmtUsd(egrOp)}</div><div style="font-size:11px; color:var(--text-muted);">${fmtBs(egrOp)}</div></div>
       <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">BALANCE OPERATIVO NETO</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:${netOp >= 0 ? "var(--text-brand)" : "#dc2626"};">${netOp >= 0 ? "+" : "-"}${fmtUsd(Math.abs(netOp))}</div><div style="font-size:11px; color:var(--text-muted);">${fmtBs(Math.abs(netOp))}</div></div>
-      <div class="card" style="padding:12px 16px; cursor:pointer;" onclick="openConsumablesReservePercentModal()"><small style="color:var(--text-muted); font-weight:700;">FONDO INSUMOS (${consStats.pct}%)</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#0284c7;">${fmtUsd(consStats.available)}</div><div style="font-size:11px; color:var(--text-muted);">Apartado ${fmtUsd(consStats.accrued)} · Gast. ${fmtUsd(consStats.spent)}</div></div>
+      <div class="card" style="padding:12px 16px; cursor:pointer;" onclick="openConsumablesReservePercentModal()"><small style="color:var(--text-muted); font-weight:700;">FONDO INSUMOS (${consStats.pct}% s/ Mat.)</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#0284c7;">${fmtUsd(consStats.available)}</div><div style="font-size:11px; color:var(--text-muted);">Apart. ${fmtUsd(consStats.accrued)} · Gast. ${fmtUsd(consStats.spent)} · clic p/ editar</div></div>
     </div>
 
     <div class="form-grid" style="margin-bottom:16px;">
@@ -7727,15 +8005,18 @@ function renderProfitabilityReport() {
         <div class="mono" style="font-size:12px; display:flex; gap:12px; flex-wrap:wrap;">
           <span>Ventas: <strong>${fmtUsd(totVenta)}</strong></span>
           <span style="color:#d97706;">Mat. Directos: <strong>${fmtUsd(totMat)}</strong></span>
-          <span style="color:#059669;">Utilidad: <strong>${fmtUsd(totUtil)} (${avgM}%)</strong></span>
+          <span style="color:#0284c7;">Fondo Insumos: <strong>−${fmtUsd(totFondo)}</strong></span>
+          <span style="color:#059669;">Utilidad Neta: <strong>${fmtUsd(totUtil)} (${avgM}%)</strong></span>
         </div>
       </div>
       <div class="table-wrap" style="border:none;"><table class="bc-table">
-        <thead><tr><th>#</th><th>Trabajo</th><th>Tiempo</th><th>Venta</th><th>Materiales Directos</th><th>Utilidad</th><th>Margen</th></tr></thead>
+        <thead><tr><th>#</th><th>Trabajo</th><th>Tiempo</th><th>Venta</th><th>Mat. Directos</th><th>Fondo Insumos</th><th>Utilidad Neta</th><th>Margen</th></tr></thead>
         <tbody>
-          ${!ords.length ? `<tr><td colspan="7" style="text-align:center; padding:22px; color:var(--text-muted);">Sin órdenes en este rango.</td></tr>` : ords.map((o) => {
+          ${!ords.length ? `<tr><td colspan="8" style="text-align:center; padding:22px; color:var(--text-muted);">Sin órdenes en este rango.</td></tr>` : ords.map((o) => {
             const m = o.precio_venta > 0 ? Math.round((o.utilidad_estimada / o.precio_venta) * 100) : 0;
-            return `<tr><td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td><td><strong>${escapeHtml(o.titulo_trabajo)}</strong></td><td class="mono">${formatTimerClock(o)}</td><td class="mono">${fmtUsd(o.precio_venta)}</td><td class="mono" style="color:#d97706;">${fmtUsd(o.costo_materiales)}</td><td class="mono" style="color:#059669; font-weight:800;">${fmtUsd(o.utilidad_estimada)}</td><td><span class="badge ${m >= 50 ? "badge--ok" : "badge--warn"}">${m}%</span></td></tr>`;
+            const oPct = getOrderConsumablesPct(o);
+            const oFund = Number(o.fondo_consumibles || 0);
+            return `<tr><td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td><td><strong>${escapeHtml(o.titulo_trabajo)}</strong></td><td class="mono">${formatTimerClock(o)}</td><td class="mono">${fmtUsd(o.precio_venta)}</td><td class="mono" style="color:#d97706;">${fmtUsd(o.costo_materiales)}</td><td class="mono" style="color:#0284c7;">−${fmtUsd(oFund)} <small style="color:var(--text-muted);">(${oPct}%)</small></td><td class="mono" style="color:#059669; font-weight:800;">${fmtUsd(o.utilidad_estimada)}</td><td><span class="badge ${m >= 50 ? "badge--ok" : "badge--warn"}">${m}%</span></td></tr>`;
           }).join("")}
         </tbody>
       </table></div>
@@ -7847,6 +8128,7 @@ function renderTeamScreen() {
     <div class="page-header">
       <div><h1 class="page-title"><i class="fas fa-users-gear"></i> Equipo y Ajustes del Sistema</h1><p class="page-subtitle">Perfiles, categorías y unidades, mensajes WhatsApp, correlativo y nube</p></div>
       <div class="page-actions">
+        <button type="button" class="btn btn--outline btn--sm" onclick="openConsumablesReservePercentModal()"><i class="fas fa-bottle-droplet" style="color:#0284c7;"></i> Fondo Insumos (${getGlobalConsumablesPct()}%)</button>
         <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Mensajes WhatsApp</button>
         <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías y Unidades</button>
         <button type="button" class="btn btn--outline btn--sm" onclick="openCloudSyncModal()"><i class="fas fa-cloud"></i> Sheets / Correlativo</button>
@@ -7973,7 +8255,7 @@ function openBitacoraModal(orderId) {
   if (!db.config.bitacora_lecturas) db.config.bitacora_lecturas = {};
   if (!db.config.bitacora_lecturas[currentUser.id_usuario]) db.config.bitacora_lecturas[currentUser.id_usuario] = {};
   db.config.bitacora_lecturas[currentUser.id_usuario][orderId] = Date.now();
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+  persistDbLocalSafe(db);
   updateNotificationBell();
 
   const msgs = (db.bitacora || []).filter((b) => b.orden_id === orderId);
@@ -8132,6 +8414,7 @@ function printOrderBudgetPdf(orderId) {
 
 function openCloudSyncModal() {
   const recycleCount = (db.papelera_respaldo || []).length;
+  const storageRep = getLocalStorageUsageReport();
   const syncStatusHtml = !GAS_API_URL
     ? `<span class="badge badge--muted">Modo Local (sin Google Sheets)</span>`
     : lastCloudSyncError
@@ -8149,6 +8432,20 @@ function openCloudSyncModal() {
             ${syncStatusHtml}
             <span class="mono" style="font-size:11.5px; color:var(--text-muted);">Versión ${CURRENT_APP_VERSION}</span>
           </div>
+
+          ${(localStorageQuotaDegraded || storageRep.totalKb > 3500) ? `
+            <div class="alert-banner alert-banner--info" style="margin-bottom:0;">
+              <div style="font-size:12px; line-height:1.45;">
+                <strong><i class="fas fa-hard-drive" style="color:#0284c7;"></i> Protección IndexedDB Activa (Google Sheets tiene espacio libre):</strong><br/>
+                El límite de 5 MB de <code>localStorage</code> del navegador está casi lleno (Bauhaus: <strong>${storageRep.bauhausKb} KB</strong>${storageRep.otherKb > 0 ? ` · Otras apps en este mismo dominio: <strong>${storageRep.otherKb} KB</strong>` : ""}). Bauhaus Craft usa respaldo automático en <strong>IndexedDB</strong> y sigue sincronizando con Google Sheets sin interrupciones.
+              </div>
+              <button type="button" class="btn btn--outline btn--xs" onclick="clearBauhausLocalCacheOnly()">Liberar Caché Local</button>
+            </div>
+          ` : `
+            <div style="font-size:11.5px; color:var(--text-muted); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+              <span><i class="fas fa-database"></i> Caché navegador: Bauhaus <strong>${storageRep.bauhausKb} KB</strong>${storageRep.otherKb > 0 ? ` · Otras apps del dominio: <strong>${storageRep.otherKb} KB</strong>` : ""} · Respaldo IndexedDB activo</span>
+            </div>
+          `}
 
           <div class="mat-bom-box">
             <strong style="color:var(--text-brand);"><i class="fas fa-link"></i> URL Google Apps Script (Code.gs)</strong>
@@ -8306,14 +8603,14 @@ async function restoreCloudBackupFromUi(backupId) {
     if (res && res.success && res.data && res.data.serverState) {
       hydrateDbFromSheets(res.data.serverState);
       lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
-      localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
+      safeStorageSet(CLOUD_REV_KEY, String(lastKnownCloudRevision));
       const ser = serializeDbForSheets(db);
       Object.keys(ser).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(ser[k])); });
       baseRecordDigests = snapshotBaseDigestsFromDb(db);
       dirtyTabsSet.clear();
       explicitDeletedIds = {};
       hasUnsyncedLocalChanges = false;
-      localStorage.removeItem(DIRTY_FLAG_KEY);
+      safeStorageRemove(DIRTY_FLAG_KEY);
       saveSyncMeta();
       closeModal();
       renderApp();
@@ -8334,12 +8631,12 @@ function saveCorrelativoSetting() {
 
 async function saveAndTestGasUrl() {
   const raw = (document.getElementById("gas-url-input")?.value || "").trim();
-  if (!raw) { GAS_API_URL = ""; localStorage.removeItem(GAS_URL_KEY); updateCloudSyncBadge("local", "Modo Borrador"); openCloudSyncModal(); return; }
+  if (!raw) { GAS_API_URL = ""; safeStorageRemove(GAS_URL_KEY); updateCloudSyncBadge("local", "Modo Borrador"); openCloudSyncModal(); return; }
   if (!raw.includes("script.google.com/macros/s/") || !raw.endsWith("/exec")) {
     Swal.fire({ icon: "warning", title: "URL incompleta", text: "La URL debe ser la de Aplicación Web de Google Apps Script terminada en /exec.", confirmButtonColor: "#542b5e" });
     return;
   }
-  GAS_API_URL = raw; localStorage.setItem(GAS_URL_KEY, raw);
+  GAS_API_URL = raw; safeStorageSet(GAS_URL_KEY, raw);
   updateCloudSyncBadge("syncing", "Conectando...");
   try {
     const res = await callGasApi({ action: "ping" }, 15000);
@@ -8431,6 +8728,7 @@ function confirmResetDemoData() {
     db.ordenes = []; db.clientes = []; db.finanzas = []; db.cuentas_por_pagar = [];
     db.bitacora = []; db.movimientos_materiales = []; db.lista_compras = [];
     db.config.cuentas_por_cobrar_manuales = [];
+    db.config.ordenes_pct_consumibles = {};
     db.config.correlativoOrden = 1;
     db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
     showToast("Guardando reinicio en la nube...", "ok");
@@ -8472,6 +8770,7 @@ function confirmFullFactoryReset() {
     db.movimientos_materiales = [];
     db.lista_compras = [];
     db.config.cuentas_por_cobrar_manuales = [];
+    db.config.ordenes_pct_consumibles = {};
     db.config.correlativoOrden = 1;
     db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
     showToast("Aplicando Reset Total en Google Sheets...", "ok");
@@ -8567,7 +8866,7 @@ window.addEventListener("online", () => {
   }
 });
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   checkAppVersionAndCache();
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js").then((reg) => {
@@ -8577,7 +8876,43 @@ document.addEventListener("DOMContentLoaded", () => {
   applyTheme();
   applyAppLayout(appLayout);
   loadDatabase();
-  const savedSess = safeJsonParse(localStorage.getItem(SESSION_KEY), null);
+
+  // Si localStorage estaba lleno (por otra app compartiendo dominio), recuperar copia completa desde IndexedDB
+  const hadLocalDb = Boolean(localStorage.getItem(STORAGE_KEY));
+  if (!hadLocalDb) {
+    const idbDb = await idbGet(STORAGE_KEY);
+    if (idbDb && typeof idbDb === "object" && Array.isArray(idbDb.usuarios)) {
+      const init = getInitialDatabase();
+      db = {
+        ...init,
+        ...idbDb,
+        config: { ...init.config, ...(idbDb.config || {}) }
+      };
+      (db.ordenes || []).forEach((o) => normalizeOrder(o));
+    }
+    const idbRev = await idbGet(CLOUD_REV_KEY);
+    if (idbRev && !lastKnownCloudRevision) lastKnownCloudRevision = Number(idbRev) || 0;
+    const idbDirty = await idbGet(DIRTY_FLAG_KEY);
+    if (idbDirty && !hasUnsyncedLocalChanges) hasUnsyncedLocalChanges = true;
+    const idbMetaRaw = await idbGet(SYNC_META_KEY);
+    if (idbMetaRaw && !hasSyncedFromCloudOnce) {
+      const meta = safeJsonParse(idbMetaRaw, null);
+      if (meta && typeof meta === "object") {
+        lastSyncedTabHashes = meta.tabHashes || {};
+        dirtyTabsSet = new Set(Array.isArray(meta.dirtyTabs) ? meta.dirtyTabs : []);
+        explicitDeletedIds = meta.deletedIds || {};
+        baseRecordDigests = meta.baseDigests || {};
+        hasSyncedFromCloudOnce = Boolean(meta.hasSyncedOnce);
+        forceFullCloudResetPending = Boolean(meta.forceFullReset);
+      }
+    }
+  }
+
+  let savedSess = safeJsonParse(localStorage.getItem(SESSION_KEY), null);
+  if (!savedSess) {
+    const idbSess = await idbGet(SESSION_KEY);
+    savedSess = safeJsonParse(idbSess, null);
+  }
   if (savedSess && savedSess.id_usuario) {
     const found = (db.usuarios || []).find((u) => u.id_usuario === savedSess.id_usuario && u.activo !== false);
     if (found) { enterWorkspace(found, true, false); return; }
