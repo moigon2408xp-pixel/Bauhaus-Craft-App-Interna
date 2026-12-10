@@ -14,13 +14,17 @@ const STORAGE_KEY = "BAUHAUS_CRAFT_DB_V1";
 const SESSION_KEY = "BAUHAUS_CRAFT_SESSION_V1";
 const DIRTY_FLAG_KEY = "BAUHAUS_CRAFT_DIRTY_V1";
 const CLOUD_REV_KEY = "BAUHAUS_CRAFT_CLOUD_REV_V1";
+const SYNC_META_KEY = "BAUHAUS_CRAFT_SYNC_META_V1";
+const APP_VERSION_KEY = "BAUHAUS_CRAFT_APP_VERSION_V1";
+const FORCED_VERSION_KEY = "BAUHAUS_CRAFT_FORCED_VERSION_V1";
+const LAST_FORCE_LOGOUT_KEY = "BAUHAUS_CRAFT_LAST_FORCE_LOGOUT_V1";
 const GAS_URL_KEY = "BAUHAUS_CRAFT_GAS_URL_V1";
 const THEME_KEY = "BAUHAUS_CRAFT_THEME_V1";
 const LAYOUT_KEY = "BAUHAUS_CRAFT_LAYOUT_V1";
 
 const DEFAULT_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
 let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
-const CURRENT_APP_VERSION = "2026.11.30.v3";
+const CURRENT_APP_VERSION = "2026.12.09.v4.0";
 
 const DEFAULT_CATEGORIES = [
   "Madera y MDF",
@@ -97,13 +101,24 @@ let materialsSubTab = "catalogo"; // 'catalogo' | 'alertas' | 'compras' | 'karde
 let materialsCategoryFilter = "todas";
 let financesSubTab = "diario"; // 'diario' | 'cobrar' | 'pagar' | 'rentabilidad'
 let cloudSyncStatus = GAS_API_URL ? "online" : "local";
-let lastCloudSyncTime = GAS_API_URL ? "Conectado" : "Modo borrador local";
+let lastCloudSyncTime = GAS_API_URL ? "Conectado" : "Modo local";
 let lastKnownCloudRevision = Number(localStorage.getItem(CLOUD_REV_KEY) || "0") || 0;
 let hasUnsyncedLocalChanges = Boolean(localStorage.getItem(DIRTY_FLAG_KEY));
+let hasSyncedFromCloudOnce = false;
 let cloudPushInFlight = false;
 let cloudPushPending = false;
+let cloudPushPendingReason = "Cola";
 let cloudPushDebounceTimer = null;
+let cloudRetryTimer = null;
 let lastSyncedTabHashes = {};
+let dirtyTabsSet = new Set();
+let explicitDeletedIds = {};
+let baseRecordDigests = {};
+let forceFullCloudResetPending = false;
+let lastLocalMutationTs = 0;
+let lastManualLoginTs = 0;
+let pendingLoginAbsorbForceLogout = false;
+let isInitialCloudHydrating = false;
 let lastCloudSyncError = "";
 let liveTickerInterval = null;
 let cloudPollInterval = null;
@@ -147,7 +162,9 @@ function fmtBs(usd, rate) {
 }
 
 function formatOrderCode(num) {
-  const n = Math.max(1, parseInt(String(num || "1"), 10) || 1);
+  const raw = String(num === undefined || num === null ? "" : num).trim();
+  if (/^WEB-/i.test(raw)) return raw;
+  const n = Math.max(1, parseInt(raw || "1", 10) || 1);
   return String(n).padStart(3, "0");
 }
 
@@ -161,10 +178,34 @@ function getLocalDateTimeISO() {
   return `${getTodayISO()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
 }
 
+function cleanDateISO(raw, includeTime = false) {
+  if (raw === undefined || raw === null || raw === "") return "";
+  const str = String(raw).trim().replace(/^["']+|["']+$/g, "").trim();
+  if (!str) return "";
+  if (str.includes("T")) {
+    const d = new Date(str);
+    if (!isNaN(d.getTime())) {
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      if (!includeTime || str.includes("T04:00:00") || str.includes("T00:00:00")) {
+        return `${yyyy}-${mm}-${dd}`;
+      }
+      const hh = String(d.getHours()).padStart(2, "0");
+      const min = String(d.getMinutes()).padStart(2, "0");
+      const sec = String(d.getSeconds()).padStart(2, "0");
+      return `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec}`;
+    }
+    return str.split("T")[0];
+  }
+  return includeTime ? str.slice(0, 19) : str.slice(0, 10);
+}
+
 function formatShortDate(str) {
   if (!str) return "—";
-  const d = String(str).slice(0, 10).split("-");
-  return d.length === 3 ? `${d[2]}/${d[1]}/${d[0].slice(-2)}` : str;
+  const cleaned = cleanDateISO(str, false);
+  const d = String(cleaned).slice(0, 10).split("-");
+  return d.length === 3 ? `${d[2]}/${d[1]}/${d[0].slice(-2)}` : cleaned;
 }
 
 function normalizePhoneWithCode(rawPhone, defaultCode = "58") {
@@ -454,30 +495,29 @@ async function uploadMediaSmart(base64DataUrl, subfolder = "referencia", prefix 
 }
 
 /* ============================================================================
-   2. BASE DE DATOS INICIAL (PERFILES + CORRELATIVO #001 + CATÁLOGO DE TRABAJOS)
+   2. BASE DE DATOS INICIAL LIMPIA (SIN DEMOS + PERFILES CON JESÚS)
    ============================================================================ */
 function getInitialDatabase() {
   const today = getTodayISO();
-  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
-  const in3Days = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
-
   return {
     config: {
       empresa_nombre: "Bauhaus Craft",
       empresa_lema: "Papelería Creativa · Madera · Vinil · Encuadernados · Displays",
       codigoPaisDefault: "58",
-      tasaBcv: 55.00,
-      correlativoOrden: 4,
+      tasaBcv: 0,
+      correlativoOrden: 1,
       drivePhotosUrl: "",
       bitacora_lecturas: {},
+      forzar_actualizacion_version: "",
+      force_logout_all_event: null,
       categorias_trabajo: [...DEFAULT_CATEGORIES],
       tematicas: [...DEFAULT_THEMES],
       unidades_material: [...DEFAULT_MATERIAL_UNITS],
       wa_templates: { ...DEFAULT_WA_TEMPLATES },
       bancos_cuentas: [
-        { id: "CTA-EFEC-USD", nombre: "Caja Efectivo USD", moneda: "USD", saldo_inicial: 120.00 },
-        { id: "CTA-PM-BS",    nombre: "Pago Móvil / Banco Bs", moneda: "VES", saldo_inicial: 85.00 },
-        { id: "CTA-ZELLE",    nombre: "Zelle / Divisas Digital", moneda: "USD", saldo_inicial: 60.00 },
+        { id: "CTA-EFEC-USD", nombre: "Caja Efectivo USD", moneda: "USD", saldo_inicial: 0.00 },
+        { id: "CTA-PM-BS",    nombre: "Pago Móvil / Banco Bs", moneda: "VES", saldo_inicial: 0.00 },
+        { id: "CTA-ZELLE",    nombre: "Zelle / Divisas Digital", moneda: "USD", saldo_inicial: 0.00 },
         { id: "CTA-BINANCE",  nombre: "Binance USDT", moneda: "USD", saldo_inicial: 0.00 }
       ]
     },
@@ -485,141 +525,101 @@ function getInitialDatabase() {
       { id_usuario: "USR-MOISES", nombre: "Moises Gonzalez", rol: "admin", rol_label: "Administrador", especialidad: "Administración del Sistema, Perfiles y Respaldos", pin: "240804", telefono: "", activo: true, fecha_ingreso: today },
       { id_usuario: "USR-ANTONELA", nombre: "Antonela García", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Dirección Creativa, Órdenes, Inventario y Finanzas", pin: "123456", telefono: "", activo: true, fecha_ingreso: today },
       { id_usuario: "USR-MILENA", nombre: "Milena Rísquez", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Dirección Operativa, Producción, Costos y Entregas", pin: "111111", telefono: "", activo: true, fecha_ingreso: today },
+      { id_usuario: "USR-JESUS", nombre: "Jesús", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Pruebas, Control Operativo, Inventario y Mejoras", pin: "333333", telefono: "", activo: true, fecha_ingreso: today },
       { id_usuario: "USR-VALENTINA", nombre: "Valentina", rol: "colaborador", rol_label: "Colaboradora Taller", especialidad: "Diseño, Corte, Armado y Producción Creativa", pin: "222222", telefono: "", activo: true, fecha_ingreso: today }
     ],
-    clientes: [
-      { id_cliente: "CLI-DEMO-2", nombre: "Café Aroma Local (Demo)", telefono: "+58 424-5559834", direccion: "Zona Norte", fecha_registro: today },
-      { id_cliente: "CLI-DEMO-1", nombre: "Camila Fernández (Demo)", telefono: "+58 414-5551201", direccion: "Maracaibo", fecha_registro: today }
-    ],
-    materiales: [
-      { id_material: "MAT-MDF-3MM", codigo: "MDF-01", nombre: "Lámina MDF 3mm (60×40 cm)", categoria: "Madera y MDF", unidad: "lámina", stock_actual: 18, stock_minimo: 5, costo_unitario: 2.20, presentacion_compra: "Plancha 60×40 cm", proveedor: "Maderas del Zulia", ubicacion: "Estante A1", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-MDF-BASE", codigo: "MDF-02", nombre: "Base MDF Ranurada p/ Display", categoria: "Madera y MDF", unidad: "unidad", stock_actual: 14, stock_minimo: 6, costo_unitario: 1.15, presentacion_compra: "Unidad cortada", proveedor: "Corte Láser Local", ubicacion: "Estante A2", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-VIN-ADH", codigo: "VIN-01", nombre: "Vinil Adhesivo Permanente", categoria: "Vinil Adhesivo y Textil", unidad: "metro", stock_actual: 9.5, stock_minimo: 3, costo_unitario: 2.80, presentacion_compra: "Rollo 5m ($14)", proveedor: "Importadora Vinil", ubicacion: "Rack Viniles", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-VIN-MET", codigo: "VIN-02", nombre: "Vinil Metalizado Dorado / Plata", categoria: "Vinil Adhesivo y Textil", unidad: "metro", stock_actual: 2.4, stock_minimo: 3, costo_unitario: 3.60, presentacion_compra: "Rollo 5m ($18)", proveedor: "Importadora Vinil", ubicacion: "Rack Viniles", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-VIN-TRANS", codigo: "VIN-03", nombre: "Papel Transfer Transparente", categoria: "Vinil Adhesivo y Textil", unidad: "metro", stock_actual: 12, stock_minimo: 4, costo_unitario: 1.50, presentacion_compra: "Rollo 10m ($15)", proveedor: "Importadora Vinil", ubicacion: "Rack Viniles", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-CART-OPA", codigo: "CAR-01", nombre: "Cartulina Opalina Lisa 240g", categoria: "Cartulinas y Papelería", unidad: "hoja", stock_actual: 140, stock_minimo: 40, costo_unitario: 0.16, presentacion_compra: "Paq 50 hojas ($8)", proveedor: "Papelería Centro", ubicacion: "Gaveta B1", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-CART-ESC", codigo: "CAR-02", nombre: "Cartulina Escarchada / Glitter", categoria: "Cartulinas y Papelería", unidad: "hoja", stock_actual: 45, stock_minimo: 15, costo_unitario: 0.45, presentacion_compra: "Paq 20 hojas ($9)", proveedor: "Papelería Centro", ubicacion: "Gaveta B2", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-CART-ESP", codigo: "CAR-03", nombre: "Cartulina Metalizada Espejo 250g", categoria: "Cartulinas y Papelería", unidad: "hoja", stock_actual: 32, stock_minimo: 12, costo_unitario: 0.55, presentacion_compra: "Paq 20 hojas ($11)", proveedor: "Papelería Centro", ubicacion: "Gaveta B2", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-PAP-FOTO", codigo: "PAP-01", nombre: "Papel Fotográfico Glossy 180g", categoria: "Láminas e Impresión", unidad: "hoja", stock_actual: 85, stock_minimo: 25, costo_unitario: 0.22, presentacion_compra: "Paq 50 hojas ($11)", proveedor: "Papelería Centro", ubicacion: "Gaveta C1", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-PAP-STICK", codigo: "PAP-02", nombre: "Papel Fotográfico Adhesivo", categoria: "Láminas e Impresión", unidad: "hoja", stock_actual: 60, stock_minimo: 20, costo_unitario: 0.30, presentacion_compra: "Paq 50 hojas ($15)", proveedor: "Papelería Centro", ubicacion: "Gaveta C1", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-ENC-CART", codigo: "ENC-01", nombre: "Cartón Gris 2mm Tapas (A5)", categoria: "Encuadernados", unidad: "pieza", stock_actual: 28, stock_minimo: 10, costo_unitario: 0.70, presentacion_compra: "Pliego", proveedor: "Distribuidora Gráfica", ubicacion: "Estante D1", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-ENC-ANIL", codigo: "ENC-02", nombre: "Anillo Doble Cero 5/8\"", categoria: "Encuadernados", unidad: "unidad", stock_actual: 35, stock_minimo: 12, costo_unitario: 0.65, presentacion_compra: "Caja 50 und", proveedor: "Distribuidora Gráfica", ubicacion: "Estante D2", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-ENC-BOND", codigo: "ENC-03", nombre: "Block 80 Hojas Bond 90g (A5)", categoria: "Encuadernados", unidad: "paquete", stock_actual: 22, stock_minimo: 8, costo_unitario: 1.40, presentacion_compra: "Resma", proveedor: "Papelería Centro", ubicacion: "Estante D1", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-ENC-LAM", codigo: "ENC-04", nombre: "Laminado Mate / Brillante", categoria: "Encuadernados", unidad: "metro", stock_actual: 15, stock_minimo: 4, costo_unitario: 1.25, presentacion_compra: "Rollo 10m ($12.50)", proveedor: "Distribuidora Gráfica", ubicacion: "Rack Viniles", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-ACR-2MM", codigo: "DIS-01", nombre: "Lámina Acrílico 2mm (A5)", categoria: "Displays y Exhibidores", unidad: "lámina", stock_actual: 11, stock_minimo: 5, costo_unitario: 2.60, presentacion_compra: "Lámina A5", proveedor: "Acrílicos Pro", ubicacion: "Estante A3", activo: true, notas: "", ultima_actualizacion: today },
-      { id_material: "MAT-EMP-FOAM", codigo: "EMP-01", nombre: "Cinta Doble Faz / Foami 3D + Empaque", categoria: "Empaque y Otros", unidad: "unidad", stock_actual: 50, stock_minimo: 15, costo_unitario: 0.40, presentacion_compra: "Kit", proveedor: "Mercería Local", ubicacion: "Caja Insumos", activo: true, notas: "", ultima_actualizacion: today }
-    ],
+    clientes: [],
+    materiales: [],
     movimientos_materiales: [],
-    lista_compras: [
-      { id_compra: "CMP-DEMO-1", material_id: "MAT-VIN-MET", nombre: "Vinil Metalizado Dorado / Plata", categoria: "Vinil Adhesivo y Textil", unidad: "metro", cantidad: 5, costo_estimado_unit: 3.60, costo_estimado_total: 18.00, proveedor: "Importadora Vinil", prioridad: "alta", comprado: false, notas: "Stock bajo mínimo (Demo)", fecha_agregado: today }
-    ],
-    plantillas_productos: [
-      { id_plantilla: "TPL-DEMO-1", nombre: "Topper 3D Multicapa", categoria: "Cartulinas y Papelería", por_cantidad: false, unidad_etiqueta: "trabajo", precio_sugerido: 12.00, medidas_default: "18 × 22 cm", descripcion_base: "Cake Topper personalizado en 4 capas con cartulina espejo, escarchada e impresión glossy.", activo: true, materiales_base: [{ material_id: "MAT-CART-ESP", cantidad: 1 }, { material_id: "MAT-CART-ESC", cantidad: 1 }, { material_id: "MAT-PAP-FOTO", cantidad: 1 }, { material_id: "MAT-EMP-FOAM", cantidad: 1 }] },
-      { id_plantilla: "TPL-DEMO-2", nombre: "Agenda Encuadernada A5", categoria: "Encuadernados", por_cantidad: false, unidad_etiqueta: "agenda", precio_sugerido: 18.00, medidas_default: "15 × 21 cm", descripcion_base: "Tapa dura cartón gris 2mm forrada laminada, 80 hojas bond 90g y anillo doble cero.", activo: true, materiales_base: [{ material_id: "MAT-ENC-CART", cantidad: 2 }, { material_id: "MAT-PAP-STICK", cantidad: 2 }, { material_id: "MAT-ENC-LAM", cantidad: 0.45 }, { material_id: "MAT-ENC-BOND", cantidad: 1 }, { material_id: "MAT-ENC-ANIL", cantidad: 1 }] },
-      { id_plantilla: "TPL-DEMO-3", nombre: "Display Acrílico + Base MDF", categoria: "Displays y Exhibidores", por_cantidad: false, unidad_etiqueta: "display", precio_sugerido: 22.00, medidas_default: "15 × 21 cm", descripcion_base: "Display QR o hablador en acrílico 2mm con base MDF ranurada y vinil metalizado.", activo: true, materiales_base: [{ material_id: "MAT-ACR-2MM", cantidad: 1 }, { material_id: "MAT-MDF-BASE", cantidad: 1 }, { material_id: "MAT-VIN-MET", cantidad: 0.35 }, { material_id: "MAT-VIN-TRANS", cantidad: 0.35 }] },
-      { id_plantilla: "TPL-DEMO-4", nombre: "Tríptico Impreso Personalizado", categoria: "Láminas e Impresión", por_cantidad: true, unidad_etiqueta: "tríptico", precio_sugerido: 1.50, medidas_default: "Carta doblada", descripcion_base: "Impresión full color doble cara en papel fotográfico/opalina.", activo: true, materiales_base: [{ material_id: "MAT-PAP-FOTO", cantidad: 1 }] },
-      { id_plantilla: "TPL-DEMO-5", nombre: "Caja Temática / Cotillón", categoria: "Cartulinas y Papelería", por_cantidad: true, unidad_etiqueta: "caja", precio_sugerido: 2.20, medidas_default: "10 × 10 × 14 cm", descripcion_base: "Caja personalizada en cartulina opalina 240g con aplique 3D.", activo: true, materiales_base: [{ material_id: "MAT-CART-OPA", cantidad: 1.2 }, { material_id: "MAT-PAP-FOTO", cantidad: 0.35 }] },
-      { id_plantilla: "TPL-DEMO-6", nombre: "Etiquetas / Stickers Troquelados", categoria: "Láminas e Impresión", por_cantidad: true, unidad_etiqueta: "planilla", precio_sugerido: 2.50, medidas_default: "Hoja carta", descripcion_base: "Hoja de stickers impresos y troquelados en papel adhesivo.", activo: true, materiales_base: [{ material_id: "MAT-PAP-STICK", cantidad: 1 }] }
-    ],
-    ordenes: [
-      {
-        id_orden: "ORD-DEMO-1", codigo_orden: "001", cliente_id: "CLI-DEMO-1", nombre_cliente: "Camila Fernández (Demo)", telefono_cliente: "+58 414-5551201",
-        titulo_trabajo: "Agenda A5 + Topper 3D Floral", categoria: "Encuadernados", tematica: "Floral / Botánico",
-        descripcion: "Agenda A5 portada floral lila con nombre en vinil dorado + 1 Topper 3D a juego.",
-        items: [
-          { id: "IT-1", nombre: "Agenda Encuadernada A5", por_cantidad: false, cantidad: 1, precio_unit: 18.00, subtotal: 18.00 },
-          { id: "IT-2", nombre: "Topper 3D Multicapa", por_cantidad: false, cantidad: 1, precio_unit: 12.00, subtotal: 12.00 }
-        ],
-        fecha_ingreso: today, fecha_toma_pedido: today, fecha_entrega: tomorrow, hora_entrega: "3:00 PM",
-        prioridad: "alta", estado: "produccion", responsable_id: "USR-VALENTINA", responsable_nombre: "Valentina",
-        precio_venta: 30.00, monto_abonado: 15.00, saldo_pendiente: 15.00, costo_materiales: 6.42, utilidad_estimada: 23.58,
-        tiempo_real_min: 32, tiempo_real_seg: 1920, inicio_activo_ts: null,
-        materiales_usados: [
-          { material_id: "MAT-ENC-CART", nombre: "Cartón Gris 2mm Tapas (A5)", unidad: "pieza", cantidad: 2, merma: 0, costo_unitario: 0.70, subtotal: 1.40, descontado_qty: 2 },
-          { material_id: "MAT-PAP-STICK", nombre: "Papel Fotográfico Adhesivo", unidad: "hoja", cantidad: 2, merma: 0, costo_unitario: 0.30, subtotal: 0.60, descontado_qty: 2 },
-          { material_id: "MAT-ENC-LAM", nombre: "Laminado Mate / Brillante", unidad: "metro", cantidad: 0.45, merma: 0.05, costo_unitario: 1.25, subtotal: 0.63, descontado_qty: 0.5 },
-          { material_id: "MAT-ENC-BOND", nombre: "Block 80 Hojas Bond 90g (A5)", unidad: "paquete", cantidad: 1, merma: 0, costo_unitario: 1.40, subtotal: 1.40, descontado_qty: 1 },
-          { material_id: "MAT-ENC-ANIL", nombre: "Anillo Doble Cero 5/8\"", unidad: "unidad", cantidad: 1, merma: 0, costo_unitario: 0.65, subtotal: 0.65, descontado_qty: 1 },
-          { material_id: "MAT-CART-ESP", nombre: "Cartulina Metalizada Espejo 250g", unidad: "hoja", cantidad: 1, merma: 0, costo_unitario: 0.55, subtotal: 0.55, descontado_qty: 1 },
-          { material_id: "MAT-CART-ESC", nombre: "Cartulina Escarchada / Glitter", unidad: "hoja", cantidad: 1, merma: 0, costo_unitario: 0.45, subtotal: 0.45, descontado_qty: 1 },
-          { material_id: "MAT-EMP-FOAM", nombre: "Cinta Doble Faz / Foami 3D + Empaque", unidad: "unidad", cantidad: 1.85, merma: 0, costo_unitario: 0.40, subtotal: 0.74, descontado_qty: 1.85 }
-        ],
-        fotos_referencia: [], videos_enlaces: [], fotos_finales: [], comprobantes: [], tiempo_sesiones: [], notas: "", ultima_actualizacion: getLocalDateTimeISO()
-      },
-      {
-        id_orden: "ORD-DEMO-2", codigo_orden: "002", cliente_id: "CLI-DEMO-2", nombre_cliente: "Café Aroma Local (Demo)", telefono_cliente: "+58 424-5559834",
-        titulo_trabajo: "Display Acrílico + 10 Trípticos Menú", categoria: "Displays y Exhibidores", tematica: "Corporativo / Marca",
-        descripcion: "1 Display QR en acrílico dorado + 10 trípticos impresos con menú de café.",
-        items: [
-          { id: "IT-3", nombre: "Display Acrílico + Base MDF", por_cantidad: false, cantidad: 1, precio_unit: 22.00, subtotal: 22.00 },
-          { id: "IT-4", nombre: "Tríptico Impreso Personalizado", por_cantidad: true, cantidad: 10, precio_unit: 1.50, subtotal: 15.00 }
-        ],
-        fecha_ingreso: today, fecha_toma_pedido: today, fecha_entrega: in3Days, hora_entrega: "Mañana (8:00 AM - 12:00 PM)",
-        prioridad: "normal", estado: "cotizacion", responsable_id: "USR-ANTONELA", responsable_nombre: "Antonela García",
-        precio_venta: 37.00, monto_abonado: 0, saldo_pendiente: 37.00, costo_materiales: 7.74, utilidad_estimada: 29.26,
-        tiempo_real_min: 0, tiempo_real_seg: 0, inicio_activo_ts: null,
-        materiales_usados: [
-          { material_id: "MAT-ACR-2MM", nombre: "Lámina Acrílico 2mm (A5)", unidad: "lámina", cantidad: 1, merma: 0, costo_unitario: 2.60, subtotal: 2.60, descontado_qty: 1 },
-          { material_id: "MAT-MDF-BASE", nombre: "Base MDF Ranurada p/ Display", unidad: "unidad", cantidad: 1, merma: 0, costo_unitario: 1.15, subtotal: 1.15, descontado_qty: 1 },
-          { material_id: "MAT-VIN-MET", nombre: "Vinil Metalizado Dorado / Plata", unidad: "metro", cantidad: 0.35, merma: 0, costo_unitario: 3.60, subtotal: 1.26, descontado_qty: 0.35 },
-          { material_id: "MAT-VIN-TRANS", nombre: "Papel Transfer Transparente", unidad: "metro", cantidad: 0.35, merma: 0, costo_unitario: 1.50, subtotal: 0.53, descontado_qty: 0.35 },
-          { material_id: "MAT-PAP-FOTO", nombre: "Papel Fotográfico Glossy 180g", unidad: "hoja", cantidad: 10, merma: 0, costo_unitario: 0.22, subtotal: 2.20, descontado_qty: 10 }
-        ],
-        fotos_referencia: [], videos_enlaces: [], fotos_finales: [], comprobantes: [], tiempo_sesiones: [], notas: "", ultima_actualizacion: getLocalDateTimeISO()
-      },
-      {
-        id_orden: "ORD-DEMO-3", codigo_orden: "003", cliente_id: "CLI-DEMO-1", nombre_cliente: "Camila Fernández (Demo)", telefono_cliente: "+58 414-5551201",
-        titulo_trabajo: "12 Cajas Temáticas Primavera", categoria: "Cartulinas y Papelería", tematica: "Infantil / Cumpleaños",
-        descripcion: "12 cotillones en cartulina opalina con flores 3D.",
-        items: [{ id: "IT-5", nombre: "Caja Temática / Cotillón", por_cantidad: true, cantidad: 12, precio_unit: 2.20, subtotal: 26.40 }],
-        fecha_ingreso: today, fecha_toma_pedido: today, fecha_entrega: today, hora_entrega: "4:00 PM",
-        prioridad: "normal", estado: "listo", responsable_id: "USR-MILENA", responsable_nombre: "Milena Rísquez",
-        precio_venta: 26.40, monto_abonado: 26.40, saldo_pendiente: 0, costo_materiales: 4.82, utilidad_estimada: 21.58,
-        tiempo_real_min: 68, tiempo_real_seg: 4080, inicio_activo_ts: null,
-        materiales_usados: [
-          { material_id: "MAT-CART-OPA", nombre: "Cartulina Opalina Lisa 240g", unidad: "hoja", cantidad: 14, merma: 1, costo_unitario: 0.16, subtotal: 2.40, descontado_qty: 15 },
-          { material_id: "MAT-PAP-FOTO", nombre: "Papel Fotográfico Glossy 180g", unidad: "hoja", cantidad: 4, merma: 0, costo_unitario: 0.22, subtotal: 0.88, descontado_qty: 4 },
-          { material_id: "MAT-CART-ESC", nombre: "Cartulina Escarchada / Glitter", unidad: "hoja", cantidad: 2, merma: 0, costo_unitario: 0.45, subtotal: 0.90, descontado_qty: 2 },
-          { material_id: "MAT-EMP-FOAM", nombre: "Cinta Doble Faz / Foami 3D + Empaque", unidad: "unidad", cantidad: 1.6, merma: 0, costo_unitario: 0.40, subtotal: 0.64, descontado_qty: 1.6 }
-        ],
-        fotos_referencia: [], videos_enlaces: [], fotos_finales: [], comprobantes: [], tiempo_sesiones: [], notas: "", ultima_actualizacion: getLocalDateTimeISO()
-      }
-    ],
-    bitacora: [
-      { id_mensaje: "BIT-DEMO-1", orden_id: "ORD-DEMO-1", codigo_orden: "001", autor_id: "USR-ANTONELA", autor_nombre: "Antonela García", autor_rol: "jefe", tipo_evento: "nota", mensaje: "Arte aprobado por el cliente. Pasado a producción con Valentina.", foto_adjunta_url: "", fecha_hora: getLocalDateTimeISO() }
-    ],
-    finanzas: [
-      { id_movimiento: "FIN-DEMO-1", fecha_hora: getLocalDateTimeISO(), tipo: "ingreso", categoria: "Abono de Pedido", concepto: "Abono 50% Orden #001 — Camila Fernández", orden_id: "ORD-DEMO-1", codigo_orden: "001", monto_usd: 15.00, monto_bs: 825.00, tasa_bcv: 55.00, metodo_pago: "pago_movil", cuenta_id: "CTA-PM-BS", cuenta_nombre: "Pago Móvil / Banco Bs", referencia: "482910", comprobante_foto: "", registrado_por: "Antonela García" },
-      { id_movimiento: "FIN-DEMO-2", fecha_hora: getLocalDateTimeISO(), tipo: "ingreso", categoria: "Liquidación de Pedido", concepto: "Pago completo Orden #003 — Camila Fernández", orden_id: "ORD-DEMO-3", codigo_orden: "003", monto_usd: 26.40, monto_bs: 0, tasa_bcv: 55.00, metodo_pago: "efectivo_usd", cuenta_id: "CTA-EFEC-USD", cuenta_nombre: "Caja Efectivo USD", referencia: "Efectivo", comprobante_foto: "", registrado_por: "Milena Rísquez" },
-      { id_movimiento: "FIN-DEMO-3", fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: "Compra de Materiales", concepto: "Reposición Cartulina Opalina y Anillos", orden_id: "", codigo_orden: "", monto_usd: 18.50, monto_bs: 1017.50, tasa_bcv: 55.00, metodo_pago: "pago_movil", cuenta_id: "CTA-PM-BS", cuenta_nombre: "Pago Móvil / Banco Bs", referencia: "992104", comprobante_foto: "", registrado_por: "Milena Rísquez" }
-    ],
-    cuentas_por_pagar: [
-      { id_cxp: "CXP-DEMO-1", proveedor: "Importadora Vinil (Demo)", concepto: "Factura rollos de vinil adhesivo y transfer", monto_total: 42.00, monto_abonado: 20.00, saldo_pendiente: 22.00, estado: "parcial", fecha_registro: today, fecha_vencimiento: in3Days, abonos: [{ fecha: today, monto: 20.00, cuenta: "Caja Efectivo USD", nota: "Abono inicial" }] }
-    ],
+    lista_compras: [],
+    plantillas_productos: [],
+    ordenes: [],
+    bitacora: [],
+    finanzas: [],
+    cuentas_por_pagar: [],
     papelera_respaldo: []
   };
 }
 
+function loadSyncMeta() {
+  const meta = safeJsonParse(localStorage.getItem(SYNC_META_KEY), null);
+  if (!meta || typeof meta !== "object") {
+    lastSyncedTabHashes = {};
+    dirtyTabsSet = new Set();
+    explicitDeletedIds = {};
+    baseRecordDigests = {};
+    hasSyncedFromCloudOnce = false;
+    forceFullCloudResetPending = false;
+    return;
+  }
+  lastSyncedTabHashes = meta.tabHashes && typeof meta.tabHashes === "object" ? meta.tabHashes : {};
+  dirtyTabsSet = new Set(Array.isArray(meta.dirtyTabs) ? meta.dirtyTabs : []);
+  explicitDeletedIds = meta.deletedIds && typeof meta.deletedIds === "object" ? meta.deletedIds : {};
+  baseRecordDigests = meta.baseDigests && typeof meta.baseDigests === "object" ? meta.baseDigests : {};
+  hasSyncedFromCloudOnce = Boolean(meta.hasSyncedOnce);
+  forceFullCloudResetPending = Boolean(meta.forceFullReset);
+}
+
+function saveSyncMeta() {
+  try {
+    localStorage.setItem(SYNC_META_KEY, JSON.stringify({
+      tabHashes: lastSyncedTabHashes || {},
+      dirtyTabs: Array.from(dirtyTabsSet || []),
+      deletedIds: explicitDeletedIds || {},
+      baseDigests: baseRecordDigests || {},
+      hasSyncedOnce: Boolean(hasSyncedFromCloudOnce),
+      forceFullReset: Boolean(forceFullCloudResetPending)
+    }));
+  } catch (e) {}
+}
+
+function recordExplicitDelete(tabKey, id) {
+  const cleanId = String(id || "").trim();
+  if (!tabKey || !cleanId) return;
+  if (!explicitDeletedIds[tabKey]) explicitDeletedIds[tabKey] = [];
+  if (!explicitDeletedIds[tabKey].includes(cleanId)) explicitDeletedIds[tabKey].push(cleanId);
+  dirtyTabsSet.add(tabKey);
+  saveSyncMeta();
+}
+
+function getNextSafeOrderCorrelativo() {
+  let maxNum = 0;
+  (db && db.ordenes || []).forEach((o) => {
+    const raw = String(o && o.codigo_orden || "").trim();
+    if (/^\d+$/.test(raw)) {
+      const n = parseInt(raw, 10);
+      if (n > maxNum) maxNum = n;
+    }
+  });
+  const cfgNum = Math.max(1, parseInt(String((db && db.config && db.config.correlativoOrden) || 1), 10) || 1);
+  return Math.max(cfgNum, maxNum + 1);
+}
+
 function loadDatabase() {
+  loadSyncMeta();
   const saved = safeJsonParse(localStorage.getItem(STORAGE_KEY), null);
   const init = getInitialDatabase();
   if (!saved || typeof saved !== "object") {
     db = init;
-    saveDatabase(false);
+    // En modo nube no persistimos una copia vacía antes de hidratar desde Google Sheets;
+    // en modo 100% local (sin GAS_API_URL) sí la guardamos localmente.
+    if (!GAS_API_URL) {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+    }
     return;
   }
   db = {
     config: { ...init.config, ...(saved.config || {}) },
     usuarios: Array.isArray(saved.usuarios) && saved.usuarios.length ? saved.usuarios : init.usuarios,
     clientes: Array.isArray(saved.clientes) ? saved.clientes : [],
-    materiales: Array.isArray(saved.materiales) ? saved.materiales : init.materiales,
+    materiales: Array.isArray(saved.materiales) ? saved.materiales : [],
     movimientos_materiales: Array.isArray(saved.movimientos_materiales) ? saved.movimientos_materiales : [],
-    lista_compras: Array.isArray(saved.lista_compras) ? saved.lista_compras : init.lista_compras,
-    plantillas_productos: Array.isArray(saved.plantillas_productos) ? saved.plantillas_productos : init.plantillas_productos,
+    lista_compras: Array.isArray(saved.lista_compras) ? saved.lista_compras : [],
+    plantillas_productos: Array.isArray(saved.plantillas_productos) ? saved.plantillas_productos : [],
     ordenes: Array.isArray(saved.ordenes) ? saved.ordenes : [],
     bitacora: Array.isArray(saved.bitacora) ? saved.bitacora : [],
     finanzas: Array.isArray(saved.finanzas) ? saved.finanzas : [],
-    cuentas_por_pagar: Array.isArray(saved.cuentas_por_pagar) ? saved.cuentas_por_pagar : init.cuentas_por_pagar,
+    cuentas_por_pagar: Array.isArray(saved.cuentas_por_pagar) ? saved.cuentas_por_pagar : [],
     papelera_respaldo: Array.isArray(saved.papelera_respaldo) ? saved.papelera_respaldo : []
   };
   if (!Array.isArray(db.config.bancos_cuentas) || !db.config.bancos_cuentas.length) db.config.bancos_cuentas = init.config.bancos_cuentas;
@@ -628,21 +628,25 @@ function loadDatabase() {
   if (!Array.isArray(db.config.tematicas) || !db.config.tematicas.length) db.config.tematicas = [...DEFAULT_THEMES];
   if (!Array.isArray(db.config.unidades_material) || !db.config.unidades_material.length) db.config.unidades_material = [...DEFAULT_MATERIAL_UNITS];
   if (!db.config.wa_templates) db.config.wa_templates = { ...DEFAULT_WA_TEMPLATES };
-  if (Number(db.config.correlativoOrden) >= 1000 && db.ordenes.every((o) => String(o.id_orden || "").includes("DEMO"))) {
-    db.config.correlativoOrden = db.ordenes.length + 1;
-  }
   db.ordenes.forEach((o) => normalizeOrder(o));
 }
 
 function normalizeOrder(o) {
   if (!o) return;
+  if (o.codigo_orden !== undefined && o.codigo_orden !== null && String(o.codigo_orden).trim() !== "") {
+    o.codigo_orden = formatOrderCode(o.codigo_orden);
+  }
   if (o.tiempo_real_seg === undefined || o.tiempo_real_seg === null || o.tiempo_real_seg === "") {
     o.tiempo_real_seg = Math.max(0, Math.round((Number(o.tiempo_real_min) || 0) * 60));
   } else {
     o.tiempo_real_seg = Math.max(0, Math.floor(Number(o.tiempo_real_seg) || 0));
   }
   o.tiempo_real_min = round2(o.tiempo_real_seg / 60);
-  if (!o.fecha_toma_pedido) o.fecha_toma_pedido = (o.fecha_ingreso || getTodayISO()).slice(0, 10);
+  o.fecha_ingreso = cleanDateISO(o.fecha_ingreso || getTodayISO(), false);
+  o.fecha_toma_pedido = cleanDateISO(o.fecha_toma_pedido || o.fecha_ingreso || getTodayISO(), false);
+  o.fecha_entrega = cleanDateISO(o.fecha_entrega || "", false);
+  if (o.fecha_anulacion) o.fecha_anulacion = cleanDateISO(o.fecha_anulacion, true);
+  if (o.ultima_actualizacion) o.ultima_actualizacion = cleanDateISO(o.ultima_actualizacion, true);
   if (!o.hora_entrega) o.hora_entrega = "Por acordar";
   if (!o.tematica) o.tematica = "";
   o.items = Array.isArray(o.items) ? o.items : safeJsonParse(o.items_json, []);
@@ -672,16 +676,48 @@ function recalcOrderFinancials(o) {
   o.utilidad_estimada = round2(o.precio_venta - o.costo_materiales);
 }
 
-function saveDatabase(triggerCloud = true, reason = "Actualización") {
+function saveDatabase(triggerCloud = true, reason = "Actualización", opts = {}) {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {
     showToast("Almacenamiento local lleno. Conecta Google Drive para guardar fotos y videos.", "warn");
   }
-  if (triggerCloud && GAS_API_URL) {
-    hasUnsyncedLocalChanges = true;
-    localStorage.setItem(DIRTY_FLAG_KEY, String(Date.now()));
-    updateCloudSyncBadge("pending", "Pendiente de subir...");
-    queueCloudPush(reason);
+  if (triggerCloud) {
+    lastLocalMutationTs = Date.now();
+    const fullSerialized = serializeDbForSheets(db);
+    if (Array.isArray(opts.tabs) && opts.tabs.length) {
+      opts.tabs.forEach((t) => dirtyTabsSet.add(t));
+    } else if (opts.forceFullReset) {
+      Object.keys(fullSerialized).forEach((k) => dirtyTabsSet.add(k));
+      forceFullCloudResetPending = true;
+    } else {
+      let detectedAny = false;
+      Object.keys(fullSerialized).forEach((k) => {
+        const h = quickStrHash(JSON.stringify(fullSerialized[k]));
+        if (lastSyncedTabHashes[k] !== h) {
+          dirtyTabsSet.add(k);
+          detectedAny = true;
+        }
+      });
+      if (!detectedAny && Object.keys(lastSyncedTabHashes).length === 0) {
+        Object.keys(fullSerialized).forEach((k) => dirtyTabsSet.add(k));
+      }
+    }
+
+    if (GAS_API_URL) {
+      hasUnsyncedLocalChanges = true;
+      localStorage.setItem(DIRTY_FLAG_KEY, String(lastLocalMutationTs));
+      saveSyncMeta();
+      updateCloudSyncBadge("pending", "Pendiente de subir...");
+      if (opts.immediate) {
+        clearTimeout(cloudPushDebounceTimer);
+        cloudPushDebounceTimer = null;
+        return flushCloudPush(Boolean(opts.forceFullReset), reason);
+      }
+      queueCloudPush(reason);
+    } else {
+      saveSyncMeta();
+    }
   }
+  return Promise.resolve(true);
 }
 
 function archiveToRecycleBin(tipo, idEntidad, etiqueta, datosObj, motivo = "") {
@@ -698,11 +734,26 @@ function archiveToRecycleBin(tipo, idEntidad, etiqueta, datosObj, motivo = "") {
     datos: JSON.parse(JSON.stringify(datosObj || {}))
   });
   if (db.papelera_respaldo.length > 200) db.papelera_respaldo = db.papelera_respaldo.slice(0, 200);
+  dirtyTabsSet.add("papelera_respaldo");
 }
 
 /* ============================================================================
-   3. MOTOR TURBO DELTA SYNC (GOOGLE SHEETS & DRIVE)
+   3. MOTOR TURBO DELTA SYNC 3-WAY + CONTROL REMOTO DE CACHÉ Y SESIONES
    ============================================================================ */
+const SYNC_COLLECTION_SPECS = [
+  { tab: "clientes",               dbKey: "clientes",               idKey: "id_cliente" },
+  { tab: "ordenes",                dbKey: "ordenes",                idKey: "id_orden" },
+  { tab: "materiales",             dbKey: "materiales",             idKey: "id_material" },
+  { tab: "movimientos_materiales", dbKey: "movimientos_materiales", idKey: "id_mov_mat" },
+  { tab: "lista_compras",          dbKey: "lista_compras",          idKey: "id_compra" },
+  { tab: "plantillas_productos",   dbKey: "plantillas_productos",   idKey: "id_plantilla" },
+  { tab: "cuentas_por_pagar",      dbKey: "cuentas_por_pagar",      idKey: "id_cxp" },
+  { tab: "bitacora",               dbKey: "bitacora",               idKey: "id_mensaje" },
+  { tab: "usuarios",               dbKey: "usuarios",               idKey: "id_usuario" },
+  { tab: "finanzas",               dbKey: "finanzas",               idKey: "id_movimiento" },
+  { tab: "papelera_respaldo",      dbKey: "papelera_respaldo",      idKey: "id_eliminado" }
+];
+
 async function callGasApi(payloadObj, timeoutMs = 28000) {
   if (!GAS_API_URL) throw new Error("URL de Google Apps Script no configurada.");
   const ctrl = new AbortController();
@@ -717,7 +768,7 @@ async function callGasApi(payloadObj, timeoutMs = 28000) {
     });
     const text = await res.text();
     if (res.status === 401 || res.status === 403 || /^\s*<(!doctype\s+)?html/i.test(text)) {
-      throw new Error("Google bloqueó el acceso (401/Login). En Apps Script ve a Implementar → Gestionar implementaciones → Editar (✏️), pon 'Ejecutar como: Yo' y 'Quién tiene acceso: Cualquier persona' (no 'Solo yo' ni 'Cualquier usuario con cuenta de Google').");
+      throw new Error("Google bloqueó el acceso (401/Login). En Apps Script ve a Implementar → Gestionar implementaciones → Editar (✏️), pon 'Ejecutar como: Yo' y 'Quién tiene acceso: Cualquier persona'.");
     }
     try {
       return JSON.parse(text);
@@ -727,17 +778,19 @@ async function callGasApi(payloadObj, timeoutMs = 28000) {
   } catch (err) {
     if (err && err.name === "AbortError") throw new Error("Tiempo de espera agotado al contactar Google Sheets.");
     if (String(err && err.message || "").toLowerCase().includes("failed to fetch")) {
-      throw new Error("No se pudo conectar (CORS/Red). Verifica en Apps Script que 'Quién tiene acceso' sea exactamente 'Cualquier persona' (Anyone) y que la URL termine en /exec.");
+      throw new Error("No se pudo conectar (CORS/Red). Verifica tu conexión y que en Apps Script 'Quién tiene acceso' sea 'Cualquier persona'.");
     }
     throw err;
   } finally { clearTimeout(timer); }
 }
 
-function serializeDbForSheets() {
+function serializeDbForSheets(targetDb = db) {
+  const d = targetDb || getInitialDatabase();
   return {
-    clientes: db.clientes || [],
-    ordenes: (db.ordenes || []).map((o) => ({
+    clientes: d.clientes || [],
+    ordenes: (d.ordenes || []).map((o) => ({
       ...o,
+      codigo_orden: formatOrderCode(o.codigo_orden),
       items_json: JSON.stringify(o.items || []),
       materiales_json: JSON.stringify(o.materiales_usados || []),
       fotos_referencia_json: JSON.stringify(o.fotos_referencia || []),
@@ -746,93 +799,210 @@ function serializeDbForSheets() {
       comprobantes_json: JSON.stringify(o.comprobantes || []),
       tiempo_sesiones_json: JSON.stringify(o.tiempo_sesiones || [])
     })),
-    materiales: db.materiales || [],
-    movimientos_materiales: db.movimientos_materiales || [],
-    lista_compras: db.lista_compras || [],
-    plantillas_productos: (db.plantillas_productos || []).map((p) => ({
+    materiales: d.materiales || [],
+    movimientos_materiales: d.movimientos_materiales || [],
+    lista_compras: d.lista_compras || [],
+    plantillas_productos: (d.plantillas_productos || []).map((p) => ({
       ...p,
       materiales_base_json: JSON.stringify(p.materiales_base || [])
     })),
-    cuentas_por_pagar: (db.cuentas_por_pagar || []).map((c) => ({
+    cuentas_por_pagar: (d.cuentas_por_pagar || []).map((c) => ({
       ...c,
       abonos_json: JSON.stringify(c.abonos || [])
     })),
-    bitacora: db.bitacora || [],
-    usuarios: db.usuarios || [],
-    finanzas: db.finanzas || [],
-    config_sistema: [{ clave: "config", valor_json: JSON.stringify(db.config || {}), ultima_actualizacion: getLocalDateTimeISO() }],
-    papelera_respaldo: (db.papelera_respaldo || []).map((p) => ({
+    bitacora: d.bitacora || [],
+    usuarios: d.usuarios || [],
+    finanzas: d.finanzas || [],
+    config_sistema: [{ clave: "config", valor_json: JSON.stringify(d.config || {}), ultima_actualizacion: getLocalDateTimeISO() }],
+    papelera_respaldo: (d.papelera_respaldo || []).map((p) => ({
       ...p,
+      fecha_eliminacion: cleanDateISO(p.fecha_eliminacion, true),
       datos_json: typeof p.datos_json === "string" ? p.datos_json : JSON.stringify(p.datos || {})
     }))
   };
 }
 
-function hydrateDbFromSheets(remote) {
-  if (!remote || typeof remote !== "object") return;
-  const init = getInitialDatabase();
-  if ((!remote.usuarios || !remote.usuarios.length) && (!remote.ordenes || !remote.ordenes.length)) return;
-
+function parseRemoteConfigFromPayload(remote) {
+  if (!remote || typeof remote !== "object") return null;
   if (Array.isArray(remote.config_sistema)) {
-    const cfgRow = remote.config_sistema.find((r) => String(r.clave || "") === "config");
+    const cfgRow = remote.config_sistema.find((r) => String(r && r.clave || "") === "config");
     if (cfgRow && cfgRow.valor_json) {
-      const parsed = safeJsonParse(cfgRow.valor_json, null);
-      if (parsed) db.config = { ...init.config, ...parsed };
+      return safeJsonParse(cfgRow.valor_json, null);
     }
   }
+  if (remote.config && typeof remote.config === "object") return remote.config;
+  return null;
+}
+
+function hasAnyCloudData(remote) {
+  if (!remote || typeof remote !== "object") return false;
+  return Boolean(
+    (Array.isArray(remote.usuarios) && remote.usuarios.length > 0) ||
+    (Array.isArray(remote.ordenes) && remote.ordenes.length > 0) ||
+    (Array.isArray(remote.materiales) && remote.materiales.length > 0) ||
+    (Array.isArray(remote.clientes) && remote.clientes.length > 0) ||
+    (Array.isArray(remote.plantillas_productos) && remote.plantillas_productos.length > 0) ||
+    (Array.isArray(remote.finanzas) && remote.finanzas.length > 0) ||
+    (Array.isArray(remote.cuentas_por_pagar) && remote.cuentas_por_pagar.length > 0) ||
+    (Array.isArray(remote.lista_compras) && remote.lista_compras.length > 0) ||
+    (Array.isArray(remote.config_sistema) && remote.config_sistema.length > 0)
+  );
+}
+
+function buildHydratedDbObject(remote, fallbackDb = null) {
+  const init = getInitialDatabase();
+  const base = fallbackDb ? JSON.parse(JSON.stringify(fallbackDb)) : init;
+  if (!remote || typeof remote !== "object") return base;
+
+  const parsedCfg = parseRemoteConfigFromPayload(remote);
+  if (parsedCfg) {
+    base.config = { ...init.config, ...parsedCfg };
+    if (!Array.isArray(base.config.bancos_cuentas) || !base.config.bancos_cuentas.length) base.config.bancos_cuentas = init.config.bancos_cuentas;
+    if (!base.config.bitacora_lecturas || typeof base.config.bitacora_lecturas !== "object") base.config.bitacora_lecturas = {};
+    if (!Array.isArray(base.config.categorias_trabajo) || !base.config.categorias_trabajo.length) base.config.categorias_trabajo = [...DEFAULT_CATEGORIES];
+    if (!Array.isArray(base.config.tematicas) || !base.config.tematicas.length) base.config.tematicas = [...DEFAULT_THEMES];
+    if (!Array.isArray(base.config.unidades_material) || !base.config.unidades_material.length) base.config.unidades_material = [...DEFAULT_MATERIAL_UNITS];
+    if (!base.config.wa_templates) base.config.wa_templates = { ...DEFAULT_WA_TEMPLATES };
+  }
+
   if (Array.isArray(remote.usuarios) && remote.usuarios.length) {
-    db.usuarios = remote.usuarios.map((u) => ({ ...u, pin: String(u.pin || "123456").trim(), activo: u.activo !== false && String(u.activo).toLowerCase() !== "false" }));
+    base.usuarios = remote.usuarios.map((u) => ({
+      ...u,
+      pin: String(u.pin !== undefined && u.pin !== null && u.pin !== "" ? u.pin : "123456").trim(),
+      telefono: String(u.telefono || "").trim(),
+      fecha_ingreso: cleanDateISO(u.fecha_ingreso || "", false),
+      activo: u.activo !== false && String(u.activo).toLowerCase() !== "false"
+    }));
   }
-  if (Array.isArray(remote.clientes)) db.clientes = remote.clientes;
+  if (Array.isArray(remote.clientes)) {
+    base.clientes = remote.clientes
+      .filter((c) => c && (c.id_cliente || c.nombre))
+      .map((c) => ({
+        ...c,
+        telefono: String(c.telefono || "").trim(),
+        fecha_registro: cleanDateISO(c.fecha_registro || "", false)
+      }));
+  }
   if (Array.isArray(remote.materiales)) {
-    db.materiales = remote.materiales.map((m) => ({ ...m, stock_actual: Number(m.stock_actual) || 0, stock_minimo: Number(m.stock_minimo) || 0, costo_unitario: Number(m.costo_unitario) || 0, activo: m.activo !== false && String(m.activo).toLowerCase() !== "false" }));
+    base.materiales = remote.materiales
+      .filter((m) => m && (m.id_material || m.nombre))
+      .map((m) => ({
+        ...m,
+        codigo: String(m.codigo || "").trim(),
+        stock_actual: Number(m.stock_actual) || 0,
+        stock_minimo: Number(m.stock_minimo) || 0,
+        costo_unitario: Number(m.costo_unitario) || 0,
+        ultima_actualizacion: cleanDateISO(m.ultima_actualizacion || "", false),
+        activo: m.activo !== false && String(m.activo).toLowerCase() !== "false"
+      }));
   }
-  if (Array.isArray(remote.movimientos_materiales)) db.movimientos_materiales = remote.movimientos_materiales;
+  if (Array.isArray(remote.movimientos_materiales)) {
+    base.movimientos_materiales = remote.movimientos_materiales
+      .filter((mv) => mv && mv.id_mov_mat)
+      .map((mv) => ({
+        ...mv,
+        fecha_hora: cleanDateISO(mv.fecha_hora || "", true),
+        cantidad: Number(mv.cantidad) || 0,
+        costo_unitario: Number(mv.costo_unitario) || 0,
+        costo_total: Number(mv.costo_total) || 0,
+        stock_resultante: Number(mv.stock_resultante) || 0,
+        codigo_orden: mv.codigo_orden ? formatOrderCode(mv.codigo_orden) : ""
+      }));
+  }
   if (Array.isArray(remote.lista_compras)) {
-    db.lista_compras = remote.lista_compras.map((c) => ({ ...c, cantidad: Number(c.cantidad) || 1, costo_estimado_unit: Number(c.costo_estimado_unit) || 0, costo_estimado_total: Number(c.costo_estimado_total) || 0, comprado: c.comprado === true || String(c.comprado).toLowerCase() === "true" }));
+    base.lista_compras = remote.lista_compras
+      .filter((c) => c && (c.id_compra || c.nombre))
+      .map((c) => ({
+        ...c,
+        cantidad: Number(c.cantidad) || 1,
+        costo_estimado_unit: Number(c.costo_estimado_unit) || 0,
+        costo_estimado_total: Number(c.costo_estimado_total) || 0,
+        fecha_agregado: cleanDateISO(c.fecha_agregado || "", false),
+        comprado: c.comprado === true || String(c.comprado).toLowerCase() === "true"
+      }));
   }
   if (Array.isArray(remote.plantillas_productos)) {
-    db.plantillas_productos = remote.plantillas_productos.map((p) => ({
-      ...p,
-      por_cantidad: p.por_cantidad === true || String(p.por_cantidad).toLowerCase() === "true",
-      precio_sugerido: Number(p.precio_sugerido) || 0,
-      materiales_base: safeJsonParse(p.materiales_base_json, p.materiales_base || []),
-      activo: p.activo !== false && String(p.activo).toLowerCase() !== "false"
-    }));
+    base.plantillas_productos = remote.plantillas_productos
+      .filter((p) => p && (p.id_plantilla || p.nombre))
+      .map((p) => ({
+        ...p,
+        por_cantidad: p.por_cantidad === true || String(p.por_cantidad).toLowerCase() === "true",
+        precio_sugerido: Number(p.precio_sugerido) || 0,
+        materiales_base: safeJsonParse(p.materiales_base_json, Array.isArray(p.materiales_base) ? p.materiales_base : []),
+        activo: p.activo !== false && String(p.activo).toLowerCase() !== "false"
+      }));
   }
   if (Array.isArray(remote.cuentas_por_pagar)) {
-    db.cuentas_por_pagar = remote.cuentas_por_pagar.map((c) => ({
-      ...c,
-      monto_total: Number(c.monto_total) || 0,
-      monto_abonado: Number(c.monto_abonado) || 0,
-      saldo_pendiente: Number(c.saldo_pendiente) || 0,
-      abonos: safeJsonParse(c.abonos_json, c.abonos || [])
-    }));
+    base.cuentas_por_pagar = remote.cuentas_por_pagar
+      .filter((c) => c && (c.id_cxp || c.proveedor))
+      .map((c) => ({
+        ...c,
+        monto_total: Number(c.monto_total) || 0,
+        monto_abonado: Number(c.monto_abonado) || 0,
+        saldo_pendiente: Number(c.saldo_pendiente) || 0,
+        fecha_registro: cleanDateISO(c.fecha_registro || "", false),
+        fecha_vencimiento: cleanDateISO(c.fecha_vencimiento || "", false),
+        abonos: safeJsonParse(c.abonos_json, Array.isArray(c.abonos) ? c.abonos : [])
+      }));
   }
   if (Array.isArray(remote.ordenes)) {
-    db.ordenes = remote.ordenes.map((o) => {
-      const clean = {
-        ...o,
-        precio_venta: Number(o.precio_venta) || 0,
-        monto_abonado: Number(o.monto_abonado) || 0,
-        saldo_pendiente: Number(o.saldo_pendiente) || 0,
-        costo_materiales: Number(o.costo_materiales) || 0,
-        tiempo_real_min: Number(o.tiempo_real_min) || 0,
-        tiempo_real_seg: o.tiempo_real_seg !== undefined && o.tiempo_real_seg !== "" ? Number(o.tiempo_real_seg) : Math.round((Number(o.tiempo_real_min) || 0) * 60),
-        inicio_activo_ts: o.inicio_activo_ts ? Number(o.inicio_activo_ts) : null
-      };
-      normalizeOrder(clean);
-      return clean;
-    });
+    base.ordenes = remote.ordenes
+      .filter((o) => o && (o.id_orden || o.titulo_trabajo))
+      .map((o) => {
+        const clean = {
+          ...o,
+          codigo_orden: formatOrderCode(o.codigo_orden),
+          telefono_cliente: String(o.telefono_cliente || "").trim(),
+          precio_venta: Number(o.precio_venta) || 0,
+          monto_abonado: Number(o.monto_abonado) || 0,
+          saldo_pendiente: Number(o.saldo_pendiente) || 0,
+          costo_materiales: Number(o.costo_materiales) || 0,
+          tiempo_real_min: Number(o.tiempo_real_min) || 0,
+          tiempo_real_seg: o.tiempo_real_seg !== undefined && o.tiempo_real_seg !== "" ? Number(o.tiempo_real_seg) : Math.round((Number(o.tiempo_real_min) || 0) * 60),
+          inicio_activo_ts: o.inicio_activo_ts ? Number(o.inicio_activo_ts) : null
+        };
+        normalizeOrder(clean);
+        return clean;
+      });
   }
-  if (Array.isArray(remote.bitacora)) db.bitacora = remote.bitacora;
+  if (Array.isArray(remote.bitacora)) {
+    base.bitacora = remote.bitacora
+      .filter((b) => b && (b.id_mensaje || b.mensaje))
+      .map((b) => ({
+        ...b,
+        codigo_orden: b.codigo_orden ? formatOrderCode(b.codigo_orden) : "",
+        fecha_hora: cleanDateISO(b.fecha_hora || "", true)
+      }));
+  }
   if (Array.isArray(remote.finanzas)) {
-    db.finanzas = remote.finanzas.map((f) => ({ ...f, monto_usd: Number(f.monto_usd) || 0, monto_bs: Number(f.monto_bs) || 0, tasa_bcv: Number(f.tasa_bcv) || 0 }));
+    base.finanzas = remote.finanzas
+      .filter((f) => f && f.id_movimiento)
+      .map((f) => ({
+        ...f,
+        fecha_hora: cleanDateISO(f.fecha_hora || "", true),
+        codigo_orden: f.codigo_orden ? formatOrderCode(f.codigo_orden) : "",
+        monto_usd: Number(f.monto_usd) || 0,
+        monto_bs: Number(f.monto_bs) || 0,
+        tasa_bcv: Number(f.tasa_bcv) || 0
+      }));
   }
   if (Array.isArray(remote.papelera_respaldo)) {
-    db.papelera_respaldo = remote.papelera_respaldo.map((p) => ({ ...p, datos: safeJsonParse(p.datos_json, p.datos || {}) }));
+    base.papelera_respaldo = remote.papelera_respaldo
+      .filter((p) => p && p.id_eliminado)
+      .map((p) => ({
+        ...p,
+        fecha_eliminacion: cleanDateISO(p.fecha_eliminacion || "", true),
+        datos: safeJsonParse(p.datos_json, p.datos || {})
+      }));
   }
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+  return base;
+}
+
+function hydrateDbFromSheets(remote) {
+  if (!remote || typeof remote !== "object" || !hasAnyCloudData(remote)) return;
+  db = buildHydratedDbObject(remote, db);
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+  updateTopbarRateLabel();
 }
 
 function quickStrHash(str) {
@@ -841,85 +1011,568 @@ function quickStrHash(str) {
   return (h >>> 0).toString(16);
 }
 
+function digestRecordForSync(rec) {
+  if (!rec || typeof rec !== "object") return quickStrHash(String(rec || ""));
+  const copy = {};
+  Object.keys(rec).sort().forEach((k) => {
+    if (k === "ultima_actualizacion" || k === "items_json" || k === "materiales_json" || k === "fotos_referencia_json" || k === "videos_enlaces_json" || k === "fotos_finales_json" || k === "comprobantes_json" || k === "tiempo_sesiones_json" || k === "materiales_base_json" || k === "abonos_json" || k === "datos_json") return;
+    copy[k] = rec[k];
+  });
+  return quickStrHash(JSON.stringify(copy));
+}
+
+function snapshotBaseDigestsFromDb(targetDb = db) {
+  const out = {};
+  SYNC_COLLECTION_SPECS.forEach(({ tab, dbKey, idKey }) => {
+    const map = {};
+    (Array.isArray(targetDb && targetDb[dbKey]) ? targetDb[dbKey] : []).forEach((item) => {
+      const k = item && item[idKey] ? String(item[idKey]) : "";
+      if (k) map[k] = digestRecordForSync(item);
+    });
+    out[tab] = map;
+  });
+  return out;
+}
+
+function smartMergeOrderConflict(serverOrd, localOrd) {
+  const sTs = Date.parse(String(serverOrd.ultima_actualizacion || "").replace(" ", "T")) || 0;
+  const lTs = Date.parse(String(localOrd.ultima_actualizacion || "").replace(" ", "T")) || 0;
+  const base = lTs >= sTs ? { ...serverOrd, ...localOrd } : { ...localOrd, ...serverOrd };
+  // Preservar siempre el tiempo acumulado mayor y unir galería multimedia para jamás perder fotos/videos
+  const sSec = getOrderBaseSeconds(serverOrd);
+  const lSec = getOrderBaseSeconds(localOrd);
+  base.tiempo_real_seg = Math.max(sSec, lSec);
+  base.tiempo_real_min = round2(base.tiempo_real_seg / 60);
+  base.fotos_referencia = Array.from(new Set([...(serverOrd.fotos_referencia || []), ...(localOrd.fotos_referencia || [])]));
+  base.fotos_finales = Array.from(new Set([...(serverOrd.fotos_finales || []), ...(localOrd.fotos_finales || [])]));
+  const vidMap = new Map();
+  [...(serverOrd.videos_enlaces || []), ...(localOrd.videos_enlaces || [])].forEach((v) => {
+    if (v && v.url) vidMap.set(String(v.url), v);
+  });
+  base.videos_enlaces = Array.from(vidMap.values());
+  normalizeOrder(base);
+  return base;
+}
+
+function mergeCollection3Way(serverArr, localArr, baseMapObj, idKey, explicitDelArr, smartMergeFn = null) {
+  const sList = Array.isArray(serverArr) ? serverArr : [];
+  const lList = Array.isArray(localArr) ? localArr : [];
+  const baseMap = baseMapObj && typeof baseMapObj === "object" ? baseMapObj : {};
+  const hasBase = Object.keys(baseMap).length > 0;
+  const delSet = new Set(Array.isArray(explicitDelArr) ? explicitDelArr.map(String) : []);
+
+  const sMap = new Map();
+  sList.forEach((it) => { const k = it && it[idKey] ? String(it[idKey]) : ""; if (k) sMap.set(k, it); });
+  const lMap = new Map();
+  lList.forEach((it) => { const k = it && it[idKey] ? String(it[idKey]) : ""; if (k) lMap.set(k, it); });
+
+  const orderedKeys = [];
+  const seen = new Set();
+  lList.forEach((it) => { const k = it && it[idKey] ? String(it[idKey]) : ""; if (k && !seen.has(k)) { seen.add(k); orderedKeys.push(k); } });
+  sList.forEach((it) => { const k = it && it[idKey] ? String(it[idKey]) : ""; if (k && !seen.has(k)) { seen.add(k); orderedKeys.push(k); } });
+
+  const merged = [];
+  orderedKeys.forEach((k) => {
+    const sItem = sMap.get(k);
+    const lItem = lMap.get(k);
+    const baseSig = baseMap[k];
+
+    if (sItem && lItem) {
+      const sSig = digestRecordForSync(sItem);
+      const lSig = digestRecordForSync(lItem);
+      if (sSig === lSig) { merged.push(sItem); return; }
+      if (hasBase && baseSig) {
+        const localChanged = lSig !== baseSig;
+        const serverChanged = sSig !== baseSig;
+        if (!localChanged) { merged.push(sItem); return; }
+        if (!serverChanged) { merged.push(lItem); return; }
+      }
+      merged.push(smartMergeFn ? smartMergeFn(sItem, lItem) : lItem);
+    } else if (sItem && !lItem) {
+      // Existe en servidor pero no en local: SOLO eliminar si fue eliminado explícitamente en este dispositivo.
+      // Un dispositivo viejo/desactualizado JAMÁS borra registros nuevos creados en otro equipo.
+      if (delSet.has(k)) return;
+      merged.push(sItem);
+    } else if (!sItem && lItem) {
+      // Existe en local pero no en servidor: si estaba en nuestra base anterior sin cambios locales, otro dispositivo lo borró.
+      if (hasBase && baseSig && digestRecordForSync(lItem) === baseSig) return;
+      merged.push(lItem);
+    }
+  });
+  return merged;
+}
+
+function mergeServerStateWithLocal(serverRemote) {
+  const serverDb = buildHydratedDbObject(serverRemote, getInitialDatabase());
+  const nextDb = JSON.parse(JSON.stringify(serverDb));
+
+  if (forceFullCloudResetPending) {
+    // Reset explícito confirmado por el usuario: conservar solo la unión de la papelera de respaldo
+    const mergedPap = mergeCollection3Way(serverDb.papelera_respaldo, db.papelera_respaldo, {}, "id_eliminado", []);
+    db.papelera_respaldo = mergedPap;
+    return serverDb;
+  }
+
+  SYNC_COLLECTION_SPECS.forEach(({ tab, dbKey, idKey }) => {
+    if (tab === "papelera_respaldo") {
+      nextDb.papelera_respaldo = mergeCollection3Way(serverDb.papelera_respaldo, db.papelera_respaldo, {}, idKey, []);
+      return;
+    }
+    if (!dirtyTabsSet.has(tab)) {
+      // Este dispositivo NO modificó esta pestaña -> el servidor gana 100%
+      nextDb[dbKey] = serverDb[dbKey];
+      return;
+    }
+    nextDb[dbKey] = mergeCollection3Way(
+      serverDb[dbKey],
+      db[dbKey],
+      baseRecordDigests[tab] || {},
+      idKey,
+      explicitDeletedIds[tab] || [],
+      tab === "ordenes" ? smartMergeOrderConflict : null
+    );
+  });
+
+  if (dirtyTabsSet.has("config_sistema")) {
+    const sCfg = serverDb.config || {};
+    const lCfg = db.config || {};
+    const mergedReads = { ...(sCfg.bitacora_lecturas || {}) };
+    Object.keys(lCfg.bitacora_lecturas || {}).forEach((uid) => {
+      mergedReads[uid] = { ...(mergedReads[uid] || {}), ...(lCfg.bitacora_lecturas[uid] || {}) };
+    });
+    nextDb.config = {
+      ...sCfg,
+      ...lCfg,
+      correlativoOrden: Math.max(Number(sCfg.correlativoOrden) || 1, Number(lCfg.correlativoOrden) || 1),
+      forzar_actualizacion_version: lCfg.forzar_actualizacion_version || sCfg.forzar_actualizacion_version || "",
+      force_logout_all_event: lCfg.force_logout_all_event || sCfg.force_logout_all_event || null,
+      bitacora_lecturas: mergedReads
+    };
+  } else {
+    nextDb.config = serverDb.config;
+  }
+
+  db = nextDb;
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+  return serverDb;
+}
+
 function queueCloudPush(reason = "Actualización") {
   if (!GAS_API_URL) return;
   clearTimeout(cloudPushDebounceTimer);
-  cloudPushDebounceTimer = setTimeout(() => flushCloudPush(false, reason), 900);
+  cloudPushDebounceTimer = setTimeout(() => {
+    cloudPushDebounceTimer = null;
+    flushCloudPush(false, reason);
+  }, 350);
+}
+
+function scheduleCloudRetry() {
+  clearTimeout(cloudRetryTimer);
+  if (!GAS_API_URL || !hasUnsyncedLocalChanges) return;
+  cloudRetryTimer = setTimeout(() => {
+    cloudRetryTimer = null;
+    if (GAS_API_URL && hasUnsyncedLocalChanges && !cloudPushInFlight && navigator.onLine !== false) {
+      flushCloudPush(false, "Reintento automático");
+    }
+  }, 15000);
 }
 
 async function flushCloudPush(forceFull = false, reason = "Actualización") {
-  if (!GAS_API_URL) return;
-  if (cloudPushInFlight) { cloudPushPending = true; return; }
+  if (!GAS_API_URL) return true;
+  if (cloudPushInFlight) {
+    cloudPushPending = true;
+    cloudPushPendingReason = reason || "Cola";
+    return false;
+  }
+  clearTimeout(cloudRetryTimer);
+  cloudRetryTimer = null;
   cloudPushInFlight = true;
   updateCloudSyncBadge("syncing", "Guardando en Sheets...");
+
+  let syncedOk = false;
   try {
-    const fullSerialized = serializeDbForSheets();
-    const deltaPayload = {};
-    const changedTabs = [];
-    Object.keys(fullSerialized).forEach((k) => {
-      const h = quickStrHash(JSON.stringify(fullSerialized[k]));
-      if (forceFull || lastSyncedTabHashes[k] !== h) { deltaPayload[k] = fullSerialized[k]; changedTabs.push(k); }
-    });
-    if (!changedTabs.length && !forceFull) {
-      hasUnsyncedLocalChanges = false;
-      localStorage.removeItem(DIRTY_FLAG_KEY);
-      updateCloudSyncBadge("online", "Sheets Conectado");
-      return;
-    }
-    const res = await callGasApi({
-      action: "push_state", payload: deltaPayload, partial: !forceFull, changedTabs,
-      baseRevision: lastKnownCloudRevision, force: forceFull, reason,
-      actor: currentUser ? currentUser.nombre : "Sistema"
-    });
-    if (res && res.success && res.data) {
-      if (res.data.busy) { setTimeout(() => flushCloudPush(forceFull, reason), 4000); return; }
+    let effectiveForce = Boolean(forceFull || forceFullCloudResetPending);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const fullSerialized = serializeDbForSheets(db);
+      const deltaPayload = {};
+      const changedTabs = [];
+
+      Object.keys(fullSerialized).forEach((k) => {
+        const h = quickStrHash(JSON.stringify(fullSerialized[k]));
+        const tabIsDirty = dirtyTabsSet.has(k);
+        const hashChanged = Object.keys(lastSyncedTabHashes).length > 0 && lastSyncedTabHashes[k] !== h;
+        if (effectiveForce || tabIsDirty || hashChanged) {
+          deltaPayload[k] = fullSerialized[k];
+          changedTabs.push(k);
+        }
+      });
+
+      if (!changedTabs.length && !effectiveForce) {
+        hasUnsyncedLocalChanges = false;
+        localStorage.removeItem(DIRTY_FLAG_KEY);
+        dirtyTabsSet.clear();
+        explicitDeletedIds = {};
+        forceFullCloudResetPending = false;
+        saveSyncMeta();
+        updateCloudSyncBadge("online", `Sheets · ${lastCloudSyncTime}`);
+        syncedOk = true;
+        break;
+      }
+
+      const res = await callGasApi({
+        action: "push_state",
+        payload: deltaPayload,
+        partial: !effectiveForce,
+        changedTabs,
+        baseRevision: lastKnownCloudRevision,
+        force: effectiveForce,
+        reason: attempt > 0 ? `${reason} (fusionado)` : reason,
+        actor: currentUser ? currentUser.nombre : "Sistema"
+      }, 30000);
+
+      if (!res || !res.success || !res.data) {
+        throw new Error((res && res.error) || "Error en Google Sheets");
+      }
+
+      if (res.data.busy) {
+        updateCloudSyncBadge("syncing", "Sheets ocupado, reintentando...");
+        await new Promise((r) => setTimeout(r, 2500));
+        continue;
+      }
+
       if (res.data.conflict && res.data.serverState) {
+        // Fusión inteligente 3-way: preserva lo que otros dispositivos guardaron y reintenta sin perder nada
+        const serverDb = mergeServerStateWithLocal(res.data.serverState);
         lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
         localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
-        await flushCloudPush(true, reason + " (resuelto)");
-        return;
+        const serverSer = serializeDbForSheets(serverDb);
+        Object.keys(serverSer).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(serverSer[k])); });
+        baseRecordDigests = snapshotBaseDigestsFromDb(serverDb);
+        saveSyncMeta();
+        if (currentUser && !isAnyModalOpen()) renderApp();
+        continue;
       }
+
       lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
       localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
       Object.keys(fullSerialized).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(fullSerialized[k])); });
+      baseRecordDigests = snapshotBaseDigestsFromDb(db);
+      dirtyTabsSet.clear();
+      explicitDeletedIds = {};
+      forceFullCloudResetPending = false;
+      hasSyncedFromCloudOnce = true;
       hasUnsyncedLocalChanges = false;
       localStorage.removeItem(DIRTY_FLAG_KEY);
+      saveSyncMeta();
+
       lastCloudSyncTime = new Date().toLocaleTimeString("es-VE", { hour: "2-digit", minute: "2-digit" });
       lastCloudSyncError = "";
       updateCloudSyncBadge("online", `Sheets · ${lastCloudSyncTime}`);
-    } else throw new Error((res && res.error) || "Error en Sheets");
+      syncedOk = true;
+      break;
+    }
+
+    if (!syncedOk) {
+      updateCloudSyncBadge("pending", "Reintentando subida...");
+      scheduleCloudRetry();
+    }
   } catch (err) {
-    lastCloudSyncError = String(err.message || err);
-    updateCloudSyncBadge("error", "Error Nube");
+    lastCloudSyncError = String(err && err.message ? err.message : err);
+    updateCloudSyncBadge("error", "Error Nube (reintentando)");
+    scheduleCloudRetry();
   } finally {
     cloudPushInFlight = false;
-    if (cloudPushPending) { cloudPushPending = false; setTimeout(() => flushCloudPush(false, "Cola"), 600); }
+    if (cloudPushPending) {
+      const nextReason = cloudPushPendingReason || "Cola";
+      cloudPushPending = false;
+      setTimeout(() => flushCloudPush(false, nextReason), 450);
+    }
+  }
+  return syncedOk;
+}
+
+function checkRemoteForceLogoutBroadcast(remoteData, pullStartTs = 0) {
+  try {
+    const cfg = parseRemoteConfigFromPayload(remoteData);
+    const ev = cfg && cfg.force_logout_all_event ? cfg.force_logout_all_event : null;
+    const isFreshPostLoginPull = !pullStartTs || !lastManualLoginTs || pullStartTs >= lastManualLoginTs;
+    if (!ev || !ev.id) {
+      if (pendingLoginAbsorbForceLogout && isFreshPostLoginPull) pendingLoginAbsorbForceLogout = false;
+      return false;
+    }
+    const evId = String(ev.id).trim();
+    if (!evId) return false;
+    const lastSeen = localStorage.getItem(LAST_FORCE_LOGOUT_KEY) || "";
+    if (lastSeen === evId) {
+      if (pendingLoginAbsorbForceLogout && isFreshPostLoginPull) pendingLoginAbsorbForceLogout = false;
+      return false;
+    }
+    localStorage.setItem(LAST_FORCE_LOGOUT_KEY, evId);
+    if (!currentUser || !currentUser.id_usuario) return false;
+
+    // 1) Quien emitió el cierre remoto queda exento
+    if (String(ev.exempt_user_id || "") === String(currentUser.id_usuario)) {
+      if (pendingLoginAbsorbForceLogout && isFreshPostLoginPull) pendingLoginAbsorbForceLogout = false;
+      return false;
+    }
+
+    // 2) Si este equipo acaba de iniciar sesión manualmente, absorbe la señal vieja sin expulsarlo
+    const startedBeforeManualLogin = Boolean(pullStartTs && lastManualLoginTs && pullStartTs < lastManualLoginTs);
+    if (pendingLoginAbsorbForceLogout || startedBeforeManualLogin) {
+      if (!startedBeforeManualLogin) pendingLoginAbsorbForceLogout = false;
+      return false;
+    }
+
+    // 3) Si el evento es más antiguo que el último inicio de sesión manual, no expulsar
+    const evTs = Number(ev.ts) || 0;
+    if (evTs > 0 && lastManualLoginTs > evTs) return false;
+
+    // Cerrar sesión localmente y purgar caché de app para que al volver a entrar tenga versión y datos 100% limpios
+    logout();
+    clearBrowserCachesOnly();
+    Swal.fire({
+      icon: "info",
+      title: "Sesión actualizada por Administración",
+      html: `<strong>${escapeHtml(ev.triggered_by_name || "Dirección")}</strong> solicitó reiniciar las sesiones activas para aplicar mejoras del sistema.<br/><br/>Vuelve a ingresar con tu PIN para cargar los datos más recientes.`,
+      confirmButtonColor: "#542b5e",
+      confirmButtonText: "Entendido"
+    });
+    return true;
+  } catch (e) {
+    return false;
   }
 }
 
-async function pullFromCloud(silent = true) {
-  if (!GAS_API_URL || cloudPushInFlight || hasUnsyncedLocalChanges) return;
-  if (silent && isAnyModalOpen()) return;
+function checkRemoteForcedUpdate(remoteData) {
   try {
-    const res = await callGasApi({ action: "sync_all", sinceRev: lastKnownCloudRevision > 0 ? lastKnownCloudRevision : undefined }, 20000);
-    if (res && res.success && res.data) {
-      if (res.data.unchanged || res.data.busy) { updateCloudSyncBadge("online", "Sheets Conectado"); return; }
-      if ((!res.data.ordenes || !res.data.ordenes.length) && (!res.data.usuarios || !res.data.usuarios.length)) {
-        await flushCloudPush(true, "Inicialización Bauhaus Craft");
-        return;
-      }
-      hydrateDbFromSheets(res.data);
-      lastKnownCloudRevision = Number(res.data.revision) || 0;
-      localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
-      const ser = serializeDbForSheets();
-      Object.keys(ser).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(ser[k])); });
-      lastCloudSyncTime = new Date().toLocaleTimeString("es-VE", { hour: "2-digit", minute: "2-digit" });
-      updateCloudSyncBadge("online", `Sheets · ${lastCloudSyncTime}`);
-      if (currentUser && !isAnyModalOpen()) renderApp();
+    const cfg = parseRemoteConfigFromPayload(remoteData);
+    const remoteForcedVer = cfg && cfg.forzar_actualizacion_version ? String(cfg.forzar_actualizacion_version).trim() : "";
+    if (!remoteForcedVer) return false;
+    const localForcedVer = localStorage.getItem(FORCED_VERSION_KEY) || "";
+    if (localForcedVer && remoteForcedVer !== localForcedVer) {
+      localStorage.setItem(FORCED_VERSION_KEY, remoteForcedVer);
+      showToast("Actualización del sistema enviada desde Administración. Purgando caché...", "ok");
+      setTimeout(() => forceAppRefresh(true), 600);
+      return true;
     }
-  } catch (err) {
-    if (!silent) showToast("Error leyendo Sheets: " + err.message, "error");
+    localStorage.setItem(FORCED_VERSION_KEY, remoteForcedVer);
+    return false;
+  } catch (e) {
+    return false;
   }
+}
+
+async function pullFromCloud(silent = true, opts = {}) {
+  if (!GAS_API_URL || cloudPushInFlight) return false;
+  if (hasUnsyncedLocalChanges && !opts.ignoreDirty) {
+    // Nunca dejar cambios locales pendientes trabados al recargar: disparar subida automática
+    if (!cloudPushDebounceTimer) flushCloudPush(false, "Subida automática de pendientes");
+    return false;
+  }
+  if (silent && !opts.bypassModalGuard && isAnyModalOpen()) return false;
+
+  const pullStartTs = Date.now();
+  try {
+    const reqSinceRev = (!opts.forceRead && lastKnownCloudRevision > 0) ? lastKnownCloudRevision : undefined;
+    const res = await callGasApi({ action: "sync_all", sinceRev: reqSinceRev }, 22000);
+    if (!res || !res.success || !res.data) return false;
+
+    if (res.data.unchanged || res.data.busy) {
+      hasSyncedFromCloudOnce = true;
+      saveSyncMeta();
+      updateCloudSyncBadge("online", lastCloudSyncTime && lastCloudSyncTime !== "Conectado" ? `Sheets · ${lastCloudSyncTime}` : "Sheets Conectado");
+      return true;
+    }
+
+    // Evaluar señales globales de control remoto ANTES de la guardia de modales
+    if (checkRemoteForceLogoutBroadcast(res.data, pullStartTs)) return false;
+    if (checkRemoteForcedUpdate(res.data)) return true;
+
+    // Protección anti-sobrescritura si el usuario hizo cambios locales mientras esta lectura viajaba
+    if (!opts.bypassModalGuard && (hasUnsyncedLocalChanges || cloudPushInFlight || cloudPushPending || lastLocalMutationTs > pullStartTs || (silent && isAnyModalOpen()))) {
+      return false;
+    }
+
+    if (!hasAnyCloudData(res.data)) {
+      const serverRev = Number(res.data.revision) || 0;
+      if (serverRev === 0 && currentUser) {
+        // Hoja 100% virgen recién creada con setup(): subir solo perfiles y configuración limpia (cero demos)
+        await flushCloudPush(true, "Inicialización limpia Bauhaus Craft");
+      }
+      return true;
+    }
+
+    hydrateDbFromSheets(res.data);
+    lastKnownCloudRevision = Number(res.data.revision) || 0;
+    localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
+    const ser = serializeDbForSheets(db);
+    Object.keys(ser).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(ser[k])); });
+    baseRecordDigests = snapshotBaseDigestsFromDb(db);
+    hasSyncedFromCloudOnce = true;
+    saveSyncMeta();
+
+    lastCloudSyncTime = new Date().toLocaleTimeString("es-VE", { hour: "2-digit", minute: "2-digit" });
+    lastCloudSyncError = "";
+    updateCloudSyncBadge("online", `Sheets · ${lastCloudSyncTime}`);
+
+    if (currentUser) {
+      const refreshedUser = (db.usuarios || []).find((u) => u.id_usuario === currentUser.id_usuario);
+      if (refreshedUser && refreshedUser.activo === false) {
+        logout();
+        showToast("Tu perfil fue desactivado por Administración.", "warn");
+        return false;
+      }
+      if (refreshedUser) {
+        currentUser = refreshedUser;
+        const lbl = document.getElementById("active-user-label");
+        const sName = document.getElementById("sidebar-user-name");
+        const sRole = document.getElementById("sidebar-user-role");
+        if (lbl) lbl.textContent = currentUser.nombre;
+        if (sName) sName.textContent = currentUser.nombre;
+        if (sRole) sRole.textContent = currentUser.rol_label || currentUser.rol;
+      }
+      if (!isAnyModalOpen()) renderApp();
+    } else {
+      // Actualizar perfiles rápidos en la pantalla de login si llegó un nuevo usuario desde Sheets
+      renderLoginScreen();
+    }
+    return true;
+  } catch (err) {
+    lastCloudSyncError = String(err && err.message ? err.message : err);
+    if (!silent) showToast("Error leyendo Sheets: " + lastCloudSyncError, "error");
+    return false;
+  }
+}
+
+async function clearBrowserCachesOnly() {
+  try {
+    if ("caches" in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch (e) {}
+}
+
+function checkAppVersionAndCache() {
+  try {
+    const localVer = localStorage.getItem(APP_VERSION_KEY);
+    if (localVer !== CURRENT_APP_VERSION) {
+      localStorage.setItem(APP_VERSION_KEY, CURRENT_APP_VERSION);
+      clearBrowserCachesOnly();
+    }
+  } catch (e) {}
+}
+
+async function forceAppRefresh(clearLocalDbCache = true) {
+  try {
+    if (GAS_API_URL && (hasUnsyncedLocalChanges || cloudPushInFlight || cloudPushPending || cloudPushDebounceTimer)) {
+      showToast("Guardando últimos cambios en Google Sheets antes de recargar...", "ok");
+      clearTimeout(cloudPushDebounceTimer);
+      cloudPushDebounceTimer = null;
+      await flushCloudPush(false, "Guardado previo a recarga");
+    }
+    if (clearLocalDbCache && GAS_API_URL && !hasUnsyncedLocalChanges) {
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(CLOUD_REV_KEY);
+      localStorage.removeItem(SYNC_META_KEY);
+    }
+    await clearBrowserCachesOnly();
+    if ("serviceWorker" in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister()));
+    }
+  } catch (err) {}
+  showToast("Caché depurado. Recargando Bauhaus Craft...", "ok");
+  setTimeout(() => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("v", String(Date.now()));
+    window.location.replace(url.toString());
+  }, 400);
+}
+
+async function triggerRemoteUpdateForAll() {
+  if (!isManager(currentUser)) {
+    showToast("Solo Dirección o Administración puede enviar actualizaciones remotas.", "warn");
+    return false;
+  }
+  if (!GAS_API_URL) {
+    showToast("Conecta Google Sheets primero para enviar actualizaciones a otros dispositivos.", "warn");
+    return false;
+  }
+  const res = await Swal.fire({
+    icon: "question",
+    title: "¿Actualizar y depurar caché en todos los equipos?",
+    html: "Todos los teléfonos y PCs conectados purgarán su caché y recargarán automáticamente la versión más reciente (<strong>" + CURRENT_APP_VERSION + "</strong>) sin borrar ningún dato de Google Sheets.",
+    showCancelButton: true,
+    confirmButtonColor: "#542b5e",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, actualizar todos"
+  });
+  if (!res.isConfirmed) return false;
+
+  const newVer = "FORCED_" + Date.now();
+  db.config.forzar_actualizacion_version = newVer;
+  localStorage.setItem(FORCED_VERSION_KEY, newVer);
+  showToast("Enviando orden de actualización y depuración de caché...", "ok");
+  const ok = await saveDatabase(true, "Actualización remota para todos", { immediate: true, tabs: ["config_sistema"] });
+  if (ok) {
+    Swal.fire({
+      icon: "success",
+      title: "Actualización remota enviada",
+      text: "Todos los dispositivos conectados depurarán su caché y recargarán automáticamente en los próximos segundos.",
+      confirmButtonColor: "#542b5e"
+    });
+  } else {
+    showToast("No se pudo enviar la orden a Sheets. Revisa tu conexión.", "error");
+  }
+  return ok;
+}
+
+async function forceLogoutAllOtherUsers() {
+  if (!isManager(currentUser)) {
+    showToast("Solo Dirección o Administración puede cerrar sesiones remotas.", "warn");
+    return false;
+  }
+  if (!GAS_API_URL) {
+    showToast("Conecta Google Sheets primero para cerrar sesiones remotas.", "warn");
+    return false;
+  }
+  const othersCount = (db.usuarios || []).filter((u) => u && u.activo !== false && u.id_usuario !== currentUser.id_usuario).length;
+  const res = await Swal.fire({
+    icon: "warning",
+    title: "¿Cerrar sesión a todos menos a ti?",
+    html: `Se cerrará de forma remota la sesión de los demás perfiles (<strong>${othersCount} perfil(es)</strong>), incluso si dejaron la app abierta en segundo plano.<br/><br/>Tu sesión actual (<strong>${escapeHtml(currentUser.nombre)}</strong>) seguirá abierta e intacta. Al volver a ingresar con su PIN, todos cargarán versión y datos 100% limpios.`,
+    showCancelButton: true,
+    confirmButtonColor: "#dc2626",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, cerrar sesiones a todos"
+  });
+  if (!res.isConfirmed) return false;
+
+  const nowTs = Date.now();
+  const evId = "FORCE-LOGOUT-" + nowTs;
+  db.config.force_logout_all_event = {
+    id: evId,
+    ts: nowTs,
+    at: getLocalDateTimeISO(),
+    triggered_by_id: currentUser.id_usuario,
+    triggered_by_name: currentUser.nombre,
+    exempt_user_id: currentUser.id_usuario
+  };
+  localStorage.setItem(LAST_FORCE_LOGOUT_KEY, evId);
+  showToast("Enviando cierre remoto de sesiones...", "ok");
+  const ok = await saveDatabase(true, `Cierre remoto sesiones por ${currentUser.nombre}`, { immediate: true, tabs: ["config_sistema"] });
+  if (ok) {
+    Swal.fire({
+      icon: "success",
+      title: "Sesiones cerradas remotamente",
+      html: `Se transmitió el cierre de sesión a todos los demás dispositivos.<br/><br/>Tu sesión (<strong>${escapeHtml(currentUser.nombre)}</strong>) continúa activa sin interrupciones.`,
+      confirmButtonColor: "#542b5e"
+    });
+  } else {
+    showToast("No se pudo enviar la señal a Sheets. Revisa tu conexión.", "error");
+  }
+  return ok;
 }
 
 function updateCloudSyncBadge(status, label) {
@@ -930,8 +1583,8 @@ function updateCloudSyncBadge(status, label) {
   if (pill) pill.className = "sidebar-sync-pill " + (status === "online" ? "status-online" : status === "pending" || status === "syncing" ? "status-pending" : status === "error" ? "status-error" : "");
   if (text) text.textContent = label;
   if (floatPill) {
-    if (status === "pending" || status === "error") {
-      floatPill.textContent = status === "error" ? "⚠️ Error nube" : "☁️ Guardando...";
+    if (status === "pending" || status === "syncing" || status === "error") {
+      floatPill.textContent = status === "error" ? "⚠️ Error nube (toca aquí)" : "☁️ Guardando en Sheets...";
       floatPill.classList.remove("hidden");
     } else floatPill.classList.add("hidden");
   }
@@ -940,20 +1593,28 @@ function updateCloudSyncBadge(status, label) {
 async function syncNowManual() {
   if (!GAS_API_URL) { openCloudSyncModal(); return; }
   showToast("Sincronizando con Google Sheets...", "ok");
-  if (hasUnsyncedLocalChanges) await flushCloudPush(false, "Sync manual");
-  else await pullFromCloud(false);
+  if (hasUnsyncedLocalChanges) {
+    const ok = await flushCloudPush(false, "Sync manual");
+    if (ok) showToast("✅ Cambios guardados en Google Sheets.", "ok");
+  } else {
+    const ok = await pullFromCloud(false, { forceRead: true });
+    if (ok) showToast("✅ Datos actualizados desde Google Sheets.", "ok");
+  }
   fetchLiveBcvRate(true);
 }
 
 async function fetchLiveBcvRate(silent = true) {
   try {
-    const res = await fetch("https://ve.dolarapi.com/v1/dolares/oficial");
+    const res = await fetch("https://ve.dolarapi.com/v1/dolares/oficial", { cache: "no-cache" });
     if (!res.ok) return;
     const data = await res.json();
     const val = Number(data && (data.promedio || data.venta));
     if (val > 10) {
       db.config.tasaBcv = round2(val);
-      saveDatabase(false);
+      // Solo guardar en caché local para jamás sobrescribir la nube antes de sincronizar
+      if (hasSyncedFromCloudOnce || !GAS_API_URL) {
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+      }
       updateTopbarRateLabel();
       if (!silent) showToast(`Tasa BCV actualizada: Bs. ${db.config.tasaBcv.toFixed(2)}`, "ok");
     }
@@ -1028,7 +1689,7 @@ function renderLoginScreen() {
   if (dl) dl.innerHTML = activeUsers.map((u) => `<option value="${escapeHtml(u.nombre)}"></option>`).join("");
   if (quick) {
     quick.innerHTML = activeUsers.map((u) => `
-      <button type="button" class="quick-profile-chip" onclick="prefillLoginUser('${escapeHtml(u.nombre)}')">
+      <button type="button" class="quick-profile-chip" onclick="prefillLoginUserById('${escapeHtml(u.id_usuario)}')">
         <div class="quick-profile-avatar">${escapeHtml(getUserInitials(u.nombre))}</div>
         <div class="quick-profile-meta"><strong>${escapeHtml(u.nombre)}</strong><small>${escapeHtml(u.rol_label || u.rol)}</small></div>
       </button>
@@ -1041,6 +1702,11 @@ function renderLoginScreen() {
     const found = activeUsers.find((u) => u.id_usuario === savedSess.id_usuario);
     if (found && banner && rName) { rName.textContent = found.nombre; banner.classList.remove("hidden"); }
   } else if (banner) banner.classList.add("hidden");
+}
+
+function prefillLoginUserById(uid) {
+  const u = getUserById(uid);
+  if (u) prefillLoginUser(u.nombre);
 }
 
 function prefillLoginUser(name) {
@@ -1069,17 +1735,21 @@ function handleManualLogin(e) {
   const user = (db.usuarios || []).find((u) => u.activo !== false && (normalizeText(u.nombre) === normIn || normalizeText(u.nombre).startsWith(normIn)));
   if (!user) { Swal.fire({ icon: "error", title: "Usuario no encontrado", text: "Verifica el nombre o elige un perfil rápido." }); return; }
   if (String(user.pin || "").trim() !== rawPin) { Swal.fire({ icon: "error", title: "PIN incorrecto", text: `PIN incorrecto para ${user.nombre}.` }); return; }
-  enterWorkspace(user, remember);
+  enterWorkspace(user, remember, true);
 }
 
 function resumePreviousSession() {
   const saved = safeJsonParse(localStorage.getItem(SESSION_KEY), null);
   const user = saved && (db.usuarios || []).find((u) => u.id_usuario === saved.id_usuario && u.activo !== false);
-  if (user) enterWorkspace(user, true);
+  if (user) enterWorkspace(user, true, false);
 }
 
-function enterWorkspace(user, persist = true) {
+async function enterWorkspace(user, persist = true, isManualLogin = false) {
   currentUser = user;
+  if (isManualLogin) {
+    lastManualLoginTs = Date.now();
+    pendingLoginAbsorbForceLogout = true;
+  }
   if (persist) localStorage.setItem(SESSION_KEY, JSON.stringify({ id_usuario: user.id_usuario, ts: Date.now() }));
   document.getElementById("login-view").classList.add("hidden");
   document.getElementById("workspace").classList.remove("hidden");
@@ -1091,12 +1761,40 @@ function enterWorkspace(user, persist = true) {
 
   activeTab = isManager(user) ? "inicio" : "mi_bandeja";
   updateTopbarRateLabel();
-  updateCloudSyncBadge(GAS_API_URL ? "online" : "local", GAS_API_URL ? "Sheets Conectado" : "Modo Borrador (Conectar)");
+  updateCloudSyncBadge(GAS_API_URL ? "online" : "local", GAS_API_URL ? "Sheets Conectado" : "Modo Local (Conectar)");
 
   renderNavBars();
+
+  // Si es un dispositivo nuevo/limpio conectado a Sheets y no tiene datos locales sincronizados aún,
+  // esperamos a descargar Google Sheets ANTES de habilitar la pantalla para evitar sobreescrituras con estado vacío.
+  if (GAS_API_URL && !hasSyncedFromCloudOnce && !hasUnsyncedLocalChanges) {
+    isInitialCloudHydrating = true;
+    const screen = document.getElementById("screen");
+    if (screen) {
+      screen.innerHTML = `
+        <div class="card" style="max-width:460px; margin:48px auto; text-align:center; padding:34px 24px;">
+          <div style="font-size:34px; color:var(--text-accent); margin-bottom:12px;"><i class="fas fa-cloud-arrow-down fa-beat"></i></div>
+          <h2 style="font-size:1.15rem; margin-bottom:6px; color:var(--text-brand);">Sincronizando Bauhaus Craft...</h2>
+          <p style="font-size:13px; color:var(--text-muted);">Descargando inventario, clientes, órdenes y finanzas reales desde Google Sheets.</p>
+        </div>
+      `;
+    }
+    updateCloudSyncBadge("syncing", "Cargando datos...");
+    await pullFromCloud(true, { forceRead: true, bypassModalGuard: true });
+    isInitialCloudHydrating = false;
+  }
+
   renderApp();
   startLiveTicker();
-  if (GAS_API_URL) pullFromCloud(true);
+
+  if (GAS_API_URL) {
+    if (hasUnsyncedLocalChanges) {
+      // Nunca dejar cambios locales pendientes trabados al recargar: subir inmediatamente
+      flushCloudPush(false, "Sincronización al iniciar");
+    } else if (hasSyncedFromCloudOnce) {
+      pullFromCloud(true);
+    }
+  }
   fetchLiveBcvRate(true);
 }
 
@@ -1104,6 +1802,8 @@ function logout() {
   currentUser = null;
   localStorage.removeItem(SESSION_KEY);
   clearInterval(liveTickerInterval);
+  clearInterval(cloudPollInterval);
+  clearTimeout(cloudRetryTimer);
   renderLoginScreen();
 }
 
@@ -1213,7 +1913,14 @@ function startLiveTicker() {
     });
   }, 1000);
   clearInterval(cloudPollInterval);
-  cloudPollInterval = setInterval(() => { if (GAS_API_URL && currentUser) pullFromCloud(true); }, 20000);
+  cloudPollInterval = setInterval(() => {
+    if (!GAS_API_URL || !currentUser || document.hidden) return;
+    if (hasUnsyncedLocalChanges && !cloudPushInFlight && !cloudPushDebounceTimer) {
+      flushCloudPush(false, "Sync automático");
+    } else {
+      pullFromCloud(true);
+    }
+  }, 20000);
 }
 
 function getSystemAlerts() {
@@ -1903,7 +2610,11 @@ function openOrderModal(orderId = null, prefillObj = null) {
               <label>Categoría Principal</label>
               <div class="inline-add-field">
                 <select id="ord-categoria" class="form-select">
-                  ${getWorkCategories().map((c) => `<option value="${escapeHtml(c)}" ${(existing && existing.categoria === c) ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
+                  ${(() => {
+                    const cats = [...getWorkCategories()];
+                    if (existing && existing.categoria && !cats.includes(existing.categoria)) cats.unshift(existing.categoria);
+                    return cats.map((c) => `<option value="${escapeHtml(c)}" ${(existing && existing.categoria === c) ? "selected" : ""}>${escapeHtml(c)}</option>`).join("");
+                  })()}
                 </select>
                 <button type="button" class="btn btn--outline btn--sm" onclick="quickAddInlineConfigItem('categorias_trabajo', 'ord-categoria', 'Nueva categoría')" title="Agregar categoría">+</button>
               </div>
@@ -2186,12 +2897,22 @@ function renderOrderModalItemsRows() {
           Por cantidad (${it.por_cantidad ? "Cant. × Precio Unit." : "Trabajo unificado"})
         </label>
       </div>
-      <input type="number" min="1" step="1" class="form-input mono" style="padding:6px 8px; font-size:12.5px;" ${!it.por_cantidad ? "disabled" : ""} value="${it.por_cantidad ? it.cantidad : 1}" oninput="tempOrderItems[${i}].cantidad=Math.max(1,Number(this.value)||1); syncOrderTitleAndPriceFromItems(); renderOrderModalItemsRows();" title="Cantidad" />
-      <input type="number" min="0" step="0.01" class="form-input mono" style="padding:6px 8px; font-size:12.5px;" value="${it.precio_unit}" oninput="tempOrderItems[${i}].precio_unit=Number(this.value)||0; syncOrderTitleAndPriceFromItems(); updateOrderModalMarginPreview();" title="Precio $" />
-      <div class="mono item-sub-hide-sm" style="font-weight:800; font-size:12.5px; color:var(--text-brand); text-align:right;">${fmtUsd((it.por_cantidad ? it.cantidad : 1) * (Number(it.precio_unit) || 0))}</div>
+      <input type="number" min="1" step="1" class="form-input mono" style="padding:6px 8px; font-size:12.5px;" ${!it.por_cantidad ? "disabled" : ""} value="${it.por_cantidad ? it.cantidad : 1}" oninput="updateOrderItemFieldInline(${i}, 'cantidad', this.value)" title="Cantidad" />
+      <input type="number" min="0" step="0.01" class="form-input mono" style="padding:6px 8px; font-size:12.5px;" value="${it.precio_unit}" oninput="updateOrderItemFieldInline(${i}, 'precio_unit', this.value)" title="Precio $" />
+      <div id="ord-item-sub-${i}" class="mono item-sub-hide-sm" style="font-weight:800; font-size:12.5px; color:var(--text-brand); text-align:right;">${fmtUsd((it.por_cantidad ? it.cantidad : 1) * (Number(it.precio_unit) || 0))}</div>
       <button type="button" class="btn btn--danger btn--xs" style="padding:6px;" onclick="tempOrderItems.splice(${i},1); syncOrderTitleAndPriceFromItems(); renderOrderModalItemsRows();"><i class="fas fa-trash"></i></button>
     </div>
   `).join("");
+}
+
+function updateOrderItemFieldInline(idx, field, rawVal) {
+  const it = tempOrderItems[idx];
+  if (!it) return;
+  if (field === "cantidad") it.cantidad = Math.max(1, Number(rawVal) || 1);
+  else if (field === "precio_unit") it.precio_unit = Math.max(0, Number(rawVal) || 0);
+  syncOrderTitleAndPriceFromItems(true);
+  const subEl = document.getElementById(`ord-item-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtUsd((it.por_cantidad ? it.cantidad : 1) * (Number(it.precio_unit) || 0));
 }
 
 function syncOrderTitleAndPriceFromItems(updatePrice = true) {
@@ -2439,7 +3160,7 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
       ultima_actualizacion: getLocalDateTimeISO()
     });
   } else {
-    const num = Math.max(1, parseInt(String(db.config.correlativoOrden || 1), 10) || 1);
+    const num = getNextSafeOrderCorrelativo();
     db.config.correlativoOrden = num + 1;
     order = {
       id_orden: "ORD-" + Date.now(),
@@ -2726,6 +3447,7 @@ function openCancelOrderModal(orderId) {
     o.motivo_anulacion = res.value.reason;
     o.fecha_anulacion = getLocalDateTimeISO();
     o.anulado_por = currentUser.nombre;
+    o.ultima_actualizacion = getLocalDateTimeISO();
     recalcOrderFinancials(o);
     addBitacoraSystemEntry(o, "anulacion", `Pedido ANULADO por ${currentUser.nombre}. Motivo: ${res.value.reason}`);
     saveDatabase(true, `Anular #${o.codigo_orden}`);
@@ -2765,6 +3487,7 @@ function confirmReassignOrder(e, orderId) {
   o.responsable_id = newUid;
   o.responsable_nombre = newU ? newU.nombre : "";
   o.estado = document.getElementById("reas-state").value;
+  o.ultima_actualizacion = getLocalDateTimeISO();
   const note = document.getElementById("reas-note").value.trim();
   addBitacoraSystemEntry(o, "reasignacion", `Reasignada de ${oldName} → ${o.responsable_nombre}.${note ? ` ${note}` : ""}`);
   saveDatabase(true, `Reasignación #${o.codigo_orden}`);
@@ -3001,7 +3724,8 @@ function openOrderDetailModal(orderId) {
             ${showMoney ? `
               <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppOrderModal('${o.id_orden}')"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> WhatsApp</button>
               <button type="button" class="btn btn--outline btn--sm" onclick="printOrderBudgetPdf('${o.id_orden}')"><i class="fas fa-file-pdf" style="color:#dc2626;"></i> PDF</button>
-              ${o.estado !== "anulado" ? `<button type="button" class="btn btn--danger btn--sm" onclick="openCancelOrderModal('${o.id_orden}')"><i class="fas fa-ban"></i> Anular</button>` : ""}
+              ${o.estado !== "anulado" ? `<button type="button" class="btn btn--warning btn--sm" onclick="openCancelOrderModal('${o.id_orden}')"><i class="fas fa-ban"></i> Anular</button>` : ""}
+              <button type="button" class="btn btn--danger btn--sm" onclick="deleteOrderPermanently('${o.id_orden}')" title="Eliminar orden (respaldada en Papelera)"><i class="fas fa-trash"></i> Eliminar</button>
             ` : ""}
           </div>
           <div style="display:flex; gap:8px;">
@@ -3012,6 +3736,41 @@ function openOrderDetailModal(orderId) {
       </div>
     </div>
   `);
+}
+
+function deleteOrderPermanently(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) return;
+  const hasMat = Array.isArray(o.materiales_usados) && o.materiales_usados.length > 0;
+  Swal.fire({
+    icon: "warning",
+    title: `¿Eliminar Orden #${o.codigo_orden}?`,
+    html: `
+      <div style="text-align:left; font-size:13px;">
+        <p style="margin-bottom:8px;">Se eliminará <strong>#${escapeHtml(o.codigo_orden)} — ${escapeHtml(o.titulo_trabajo)}</strong> (${escapeHtml(o.nombre_cliente)}). Quedará copia recuperable en la Papelera.</p>
+        ${hasMat ? `<label style="display:flex; align-items:center; gap:7px; font-weight:700; cursor:pointer;"><input type="checkbox" id="sw-del-ord-retmat" checked style="width:16px; height:16px;" /> Devolver al inventario los materiales descontados</label>` : ""}
+      </div>
+    `,
+    showCancelButton: true,
+    confirmButtonColor: "#dc2626",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, eliminar orden"
+  }).then((res) => {
+    if (!res.isConfirmed) return;
+    if (o.inicio_activo_ts) pauseOrderTimerSilently(o);
+    if (hasMat && document.getElementById("sw-del-ord-retmat")?.checked) {
+      const prevBom = JSON.parse(JSON.stringify(o.materiales_usados));
+      o.materiales_usados = [];
+      syncOrderStockAutomatically(o, prevBom);
+    }
+    archiveToRecycleBin("orden", o.id_orden, `#${o.codigo_orden} — ${o.titulo_trabajo} (${o.nombre_cliente})`, o, "Orden eliminada por Dirección/Admin");
+    recordExplicitDelete("ordenes", o.id_orden);
+    db.ordenes = db.ordenes.filter((x) => x.id_orden !== orderId);
+    saveDatabase(true, `Eliminar orden #${o.codigo_orden}`, { immediate: true });
+    closeModal();
+    renderApp();
+    showToast(`Orden #${o.codigo_orden} eliminada (respaldada en Papelera).`, "warn");
+  });
 }
 
 function changeOrderStateDirect(orderId, newState) {
@@ -3078,8 +3837,11 @@ function renderCatalogWorksScreen() {
 }
 
 function clearDemoCatalogWorks() {
+  db.plantillas_productos.forEach((p) => {
+    if (String(p.id_plantilla || "").includes("DEMO")) recordExplicitDelete("plantillas_productos", p.id_plantilla);
+  });
   db.plantillas_productos = db.plantillas_productos.filter((p) => !String(p.id_plantilla || "").includes("DEMO"));
-  saveDatabase(true, "Limpiar trabajos demo del catálogo");
+  saveDatabase(true, "Limpiar trabajos demo del catálogo", { immediate: true });
   renderApp();
   showToast("Ejemplos de prueba retirados del catálogo.", "ok");
 }
@@ -3168,6 +3930,7 @@ function deleteProductTemplate(tplId) {
   const p = db.plantillas_productos.find((x) => x.id_plantilla === tplId);
   if (!p) return;
   archiveToRecycleBin("trabajo_catalogo", p.id_plantilla, p.nombre, p);
+  recordExplicitDelete("plantillas_productos", p.id_plantilla);
   db.plantillas_productos = db.plantillas_productos.filter((x) => x.id_plantilla !== tplId);
   saveDatabase(true, `Eliminar trabajo ${p.nombre}`);
   renderApp();
@@ -3397,6 +4160,7 @@ function markShoppingItemPurchasedAndRestock(compraId) {
 }
 
 function deleteShoppingItem(id) {
+  recordExplicitDelete("lista_compras", id);
   db.lista_compras = (db.lista_compras || []).filter((c) => c.id_compra !== id);
   saveDatabase(true, "Quitar ítem lista compras");
   renderApp();
@@ -3499,6 +4263,7 @@ function deleteMaterialWithRecycle(matId) {
   const m = getMaterialById(matId);
   if (!m) return;
   archiveToRecycleBin("material", m.id_material, m.nombre, m);
+  recordExplicitDelete("materiales", m.id_material);
   db.materiales = db.materiales.filter((x) => x.id_material !== matId);
   saveDatabase(true, `Eliminar material ${m.nombre}`);
   closeModal();
@@ -3507,6 +4272,11 @@ function deleteMaterialWithRecycle(matId) {
 
 function openMaterialRestockModal(preselectId = "") {
   const mats = db.materiales.filter((m) => m.activo !== false);
+  if (!mats.length) {
+    showToast("Agrega primero un material en Inventario antes de registrar compras.", "warn");
+    openMaterialModal();
+    return;
+  }
   const accs = getBankAccounts();
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
@@ -3790,6 +4560,7 @@ function deleteCxp(cxpId) {
   const c = (db.cuentas_por_pagar || []).find((x) => x.id_cxp === cxpId);
   if (!c) return;
   archiveToRecycleBin("cxp", c.id_cxp, `${c.proveedor}: ${c.concepto}`, c);
+  recordExplicitDelete("cuentas_por_pagar", c.id_cxp);
   db.cuentas_por_pagar = db.cuentas_por_pagar.filter((x) => x.id_cxp !== cxpId);
   saveDatabase(true, "Eliminar CxP");
   renderApp();
@@ -3822,8 +4593,6 @@ function confirmAccountTransfer(e) {
   if (fromId === toId || amt <= 0) { showToast("Elige dos cuentas distintas y monto mayor a 0.", "warn"); return; }
   const accFrom = getBankAccounts().find((a) => a.id === fromId);
   const accTo = getBankAccounts().find((a) => a.id === toId);
-  if (!accFrom || !accTo) { showToast("Selecciona cuentas válidas.", "warn"); return; }
-  if (!accFrom || !accTo) { showToast("Selecciona cuentas válidas.", "warn"); return; }
   if (!accFrom || !accTo) { showToast("Selecciona dos cuentas válidas.", "warn"); return; }
   const note = document.getElementById("trf-note").value.trim() || "Transferencia interna";
   const now = getLocalDateTimeISO();
@@ -3947,6 +4716,7 @@ function confirmOrderPayment(orderId) {
     db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now() + Math.random().toString(36).slice(2, 4), fecha_hora: getLocalDateTimeISO(), tipo: "ingreso", categoria: totalPaid >= o.saldo_pendiente ? "Liquidación de Pedido" : "Abono de Pedido", concepto: `Pago Orden #${o.codigo_orden} — ${o.nombre_cliente}`, orden_id: o.id_orden, codigo_orden: o.codigo_orden, monto_usd: amt, monto_bs: acc.moneda === "VES" ? round2(amt * rate) : 0, tasa_bcv: rate, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: l.referencia || "Pago", comprobante_foto: l.comprobante_foto || "", registrado_por: currentUser.nombre });
   });
   o.monto_abonado = round2((Number(o.monto_abonado) || 0) + totalPaid);
+  o.ultima_actualizacion = getLocalDateTimeISO();
   recalcOrderFinancials(o);
   addBitacoraSystemEntry(o, "pago", `${currentUser.nombre} cobró ${fmtUsd(totalPaid)}. Saldo: ${fmtUsd(o.saldo_pendiente)}.`);
   saveDatabase(true, `Cobro #${o.codigo_orden}`);
@@ -4003,6 +4773,7 @@ function deleteFinanceMove(id) {
   const m = db.finanzas.find((x) => x.id_movimiento === id);
   if (!m) return;
   archiveToRecycleBin("finanza", m.id_movimiento, m.concepto, m);
+  recordExplicitDelete("finanzas", m.id_movimiento);
   db.finanzas = db.finanzas.filter((x) => x.id_movimiento !== id);
   saveDatabase(true, "Eliminar movimiento");
   renderApp();
@@ -4093,7 +4864,8 @@ function renderClientsScreen() {
               <td class="mono" style="color:${sal > 0 ? "#dc2626" : "#10b981"}; font-weight:700;">${fmtUsd(sal)}</td>
               <td><div style="display:flex; gap:5px;">
                 ${waNum ? `<a href="https://wa.me/${waNum}" target="_blank" class="btn btn--outline btn--xs"><i class="fab fa-whatsapp" style="color:#16a34a;"></i></a>` : ""}
-                <button type="button" class="btn btn--outline btn--xs" onclick="openClientModal('${c.id_cliente}')"><i class="fas fa-pen"></i></button>
+                <button type="button" class="btn btn--outline btn--xs" onclick="openClientModal('${c.id_cliente}')" title="Editar"><i class="fas fa-pen"></i></button>
+                <button type="button" class="btn btn--danger btn--xs" onclick="deleteClientWithRecycle('${c.id_cliente}')" title="Eliminar"><i class="fas fa-trash"></i></button>
               </div></td>
             </tr>
           `;
@@ -4139,6 +4911,28 @@ function saveClientModal(e, cid) {
   saveDatabase(true, `Cliente ${obj.nombre}`);
   closeModal();
   renderApp();
+}
+
+function deleteClientWithRecycle(cid) {
+  const c = (db.clientes || []).find((x) => x.id_cliente === cid);
+  if (!c) return;
+  Swal.fire({
+    icon: "warning",
+    title: `¿Eliminar a ${c.nombre}?`,
+    text: "Se eliminará del directorio de clientes (quedará copia recuperable en la Papelera).",
+    showCancelButton: true,
+    confirmButtonColor: "#dc2626",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, eliminar"
+  }).then((res) => {
+    if (!res.isConfirmed) return;
+    archiveToRecycleBin("cliente", c.id_cliente, c.nombre, c);
+    recordExplicitDelete("clientes", c.id_cliente);
+    db.clientes = db.clientes.filter((x) => x.id_cliente !== cid);
+    saveDatabase(true, `Eliminar cliente ${c.nombre}`);
+    renderApp();
+    showToast(`Cliente "${c.nombre}" eliminado (respaldado en Papelera).`, "warn");
+  });
 }
 
 function renderTeamScreen() {
@@ -4219,6 +5013,7 @@ function deleteUserProfile(uid) {
   const u = getUserById(uid);
   if (!u) return;
   archiveToRecycleBin("usuario", u.id_usuario, u.nombre, u);
+  recordExplicitDelete("usuarios", u.id_usuario);
   db.usuarios = db.usuarios.filter((x) => x.id_usuario !== uid);
   saveDatabase(true, `Eliminar perfil ${u.nombre}`);
   closeModal();
@@ -4236,7 +5031,9 @@ function openProfileModal() {
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button type="submit" class="btn btn--plum btn--sm"><i class="fas fa-key"></i> Actualizar PIN</button>
             ${isManager(currentUser) ? `<button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Plantillas WhatsApp</button>` : ""}
+            <button type="button" class="btn btn--outline btn--sm" onclick="closeModal(); forceAppRefresh(true);" title="Limpia caché vieja de este navegador y recarga la versión más reciente desde la nube"><i class="fas fa-broom"></i> Depurar Caché y Recargar</button>
           </div>
+          <div style="font-size:11px; color:var(--text-muted); padding-top:4px;">Versión instalada: <strong class="mono">${CURRENT_APP_VERSION}</strong> · Rev. Nube: <strong class="mono">R${lastKnownCloudRevision || 0}</strong></div>
         </form>
         <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cerrar</button></div>
       </div>
@@ -4428,37 +5225,83 @@ function printOrderBudgetPdf(orderId) {
 
 function openCloudSyncModal() {
   const recycleCount = (db.papelera_respaldo || []).length;
+  const syncStatusHtml = !GAS_API_URL
+    ? `<span class="badge badge--muted">Modo Local (sin Google Sheets)</span>`
+    : lastCloudSyncError
+      ? `<span class="badge badge--danger"><i class="fas fa-triangle-exclamation"></i> Error: ${escapeHtml(lastCloudSyncError.slice(0, 80))}</span>`
+      : hasUnsyncedLocalChanges
+        ? `<span class="badge badge--warn"><i class="fas fa-clock"></i> Cambios pendientes por subir (${dirtyTabsSet.size} pestaña/s)</span>`
+        : `<span class="badge badge--ok"><i class="fas fa-check-circle"></i> Sincronizado · Rev. R${lastKnownCloudRevision || 0} · ${escapeHtml(lastCloudSyncTime)}</span>`;
+
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-box">
-        <div class="modal-header"><h3><i class="fas fa-cloud"></i> Google Sheets, Drive, Correlativo y Respaldos</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+      <div class="modal-box modal-box--lg">
+        <div class="modal-header"><h3><i class="fas fa-cloud"></i> Google Sheets, Caché Remota, Correlativo y Respaldos</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <div class="modal-body">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            ${syncStatusHtml}
+            <span class="mono" style="font-size:11.5px; color:var(--text-muted);">Versión ${CURRENT_APP_VERSION}</span>
+          </div>
+
           <div class="mat-bom-box">
             <strong style="color:var(--text-brand);"><i class="fas fa-link"></i> URL Google Apps Script (Code.gs)</strong>
             <input id="gas-url-input" class="form-input mono" style="font-size:12px;" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(GAS_API_URL)}" />
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
               <button type="button" class="btn btn--berry btn--sm" onclick="saveAndTestGasUrl()"><i class="fas fa-plug"></i> Guardar y Conectar</button>
-              ${GAS_API_URL ? `<button type="button" class="btn btn--plum btn--sm" onclick="flushCloudPush(true,'Subida manual')">Subir Todo</button><button type="button" class="btn btn--outline btn--sm" onclick="pullFromCloud(false)">Descargar</button>` : ""}
+              ${GAS_API_URL ? `
+                <button type="button" class="btn btn--plum btn--sm" onclick="manualPushAllFromModal()"><i class="fas fa-cloud-arrow-up"></i> Subir Todo</button>
+                <button type="button" class="btn btn--outline btn--sm" onclick="pullFromCloud(false, { forceRead: true })"><i class="fas fa-cloud-arrow-down"></i> Descargar de Nube</button>
+              ` : ""}
+              <button type="button" class="btn btn--outline btn--sm" onclick="closeModal(); forceAppRefresh(true);"><i class="fas fa-broom"></i> Depurar Caché (Este Equipo)</button>
             </div>
           </div>
 
+          ${isManager(currentUser) ? `
+            <div class="mat-bom-box" style="border-color:rgba(146,54,94,0.38); background:var(--bc-lilac-bg);">
+              <strong style="color:var(--text-brand);"><i class="fas fa-satellite-dish"></i> Despliegue Remoto y Control de Sesiones Activas</strong>
+              <div style="font-size:12px; color:var(--text-secondary); line-height:1.45;">
+                Cuando subas una actualización, puedes ordenar a todos los teléfonos y PCs abiertos que <strong>depuren su caché y recarguen</strong> la versión <strong>${CURRENT_APP_VERSION}</strong>, o cerrarles la sesión remotamente (sin cerrar la tuya) para que entren con todo limpio.
+              </div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
+                <button type="button" class="btn btn--plum btn--sm" onclick="closeModal(); triggerRemoteUpdateForAll();"><i class="fas fa-arrows-rotate"></i> Forzar Actualización y Depurar Caché en Todos</button>
+                <button type="button" class="btn btn--danger btn--sm" onclick="closeModal(); forceLogoutAllOtherUsers();"><i class="fas fa-user-slash"></i> Cerrar Sesión a Todos (Menos a Mí)</button>
+              </div>
+            </div>
+          ` : ""}
+
           <div class="mat-bom-box">
             <strong style="color:var(--text-brand);"><i class="fas fa-hashtag"></i> Siguiente Número Correlativo de Orden</strong>
-            <div style="display:flex; gap:8px; align-items:center;">
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
               <input id="cfg-correlativo-next" type="number" min="1" step="1" class="form-input mono" style="width:130px;" value="${Number(db.config.correlativoOrden || 1)}" />
               <button type="button" class="btn btn--plum btn--sm" onclick="saveCorrelativoSetting()">Actualizar (Próxima: #${formatOrderCode(db.config.correlativoOrden || 1)})</button>
             </div>
           </div>
 
           <div class="form-grid">
-            <div class="card" style="padding:12px;"><strong style="font-size:13px;">Copia JSON Local</strong><div style="display:flex; gap:6px; margin-top:8px;"><button type="button" class="btn btn--outline btn--xs" onclick="exportLocalJsonBackup()">Exportar</button><label class="btn btn--outline btn--xs" style="cursor:pointer;">Importar<input type="file" accept=".json" style="display:none;" onchange="importLocalJsonBackup(this)" /></label></div></div>
-            <div class="card" style="padding:12px;"><strong style="font-size:13px;">Papelera (${recycleCount})</strong><div style="margin-top:8px;"><button type="button" class="btn btn--warning btn--xs" onclick="openRecycleBinModal()">Abrir Papelera</button></div></div>
+            <div class="card" style="padding:12px;">
+              <strong style="font-size:13px;"><i class="fas fa-shield-halved"></i> Respaldos y JSON</strong>
+              <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
+                ${GAS_API_URL ? `<button type="button" class="btn btn--plum btn--xs" onclick="openCloudBackupsModal()"><i class="fas fa-clock-rotate-left"></i> Respaldos Nube</button>` : ""}
+                <button type="button" class="btn btn--outline btn--xs" onclick="exportLocalJsonBackup()">Exportar JSON</button>
+                <label class="btn btn--outline btn--xs" style="cursor:pointer;">Importar JSON<input type="file" accept=".json" style="display:none;" onchange="importLocalJsonBackup(this)" /></label>
+              </div>
+            </div>
+            <div class="card" style="padding:12px;">
+              <strong style="font-size:13px;"><i class="fas fa-trash-arrow-up"></i> Papelera (${recycleCount})</strong>
+              <div style="margin-top:8px;"><button type="button" class="btn btn--warning btn--xs" onclick="openRecycleBinModal()">Abrir Papelera</button></div>
+            </div>
           </div>
 
           ${isManager(currentUser) ? `
-            <div class="alert-banner alert-banner--warn" style="margin-bottom:0;">
-              <div><strong>Puesta en Cero (Arrancar en #001):</strong> Borra órdenes, clientes y finanzas demo conservando perfiles e inventario.</div>
-              <button type="button" class="btn btn--danger btn--xs" onclick="confirmResetDemoData()"><i class="fas fa-broom"></i> Poner en Cero</button>
+            <div class="mat-bom-box" style="border-color:rgba(220,38,38,0.35);">
+              <strong style="color:#dc2626;"><i class="fas fa-broom"></i> Opciones de Reset Limpio (Arrancar desde Cero)</strong>
+              <div style="font-size:12px; color:var(--text-secondary); line-height:1.45;">
+                Los cambios se guardan de forma permanente en este dispositivo y en Google Sheets para todo el equipo.
+              </div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
+                <button type="button" class="btn btn--warning btn--sm" onclick="confirmResetDemoData()"><i class="fas fa-rotate-left"></i> Reiniciar Operaciones (#001 · Conserva Inventario)</button>
+                <button type="button" class="btn btn--danger btn--sm" onclick="confirmFullFactoryReset()"><i class="fas fa-trash-can"></i> Reset Total en Cero (Borra también Inventario y Catálogo)</button>
+              </div>
             </div>
           ` : ""}
         </div>
@@ -4466,6 +5309,112 @@ function openCloudSyncModal() {
       </div>
     </div>
   `);
+}
+
+async function manualPushAllFromModal() {
+  showToast("Subiendo respaldo completo a Google Sheets...", "ok");
+  const ok = await flushCloudPush(true, "Subida completa manual");
+  if (ok) {
+    showToast("✅ Todos los datos se guardaron en Google Sheets.", "ok");
+    openCloudSyncModal();
+  } else {
+    showToast("No se pudo subir a Sheets: " + (lastCloudSyncError || "Error de conexión"), "error");
+  }
+}
+
+async function openCloudBackupsModal() {
+  if (!GAS_API_URL) { showToast("Conecta Google Sheets primero.", "warn"); return; }
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--lg">
+        <div class="modal-header"><h3><i class="fas fa-clock-rotate-left"></i> Respaldos Automáticos en la Nube</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-body" id="cloud-backups-body">
+          <div style="text-align:center; padding:26px; color:var(--text-muted);"><i class="fas fa-spinner fa-spin"></i> Consultando respaldos en Google Sheets / Drive...</div>
+        </div>
+        <div class="modal-footer" style="justify-content:space-between;">
+          <button type="button" class="btn btn--berry btn--sm" onclick="createCloudBackupNow()"><i class="fas fa-plus"></i> Crear Respaldo Ahora</button>
+          <button type="button" class="btn btn--outline" onclick="openCloudSyncModal()">Volver</button>
+        </div>
+      </div>
+    </div>
+  `);
+  try {
+    const res = await callGasApi({ action: "list_backups" }, 22000);
+    const list = (res && res.success && res.data && Array.isArray(res.data.backups)) ? res.data.backups : [];
+    const box = document.getElementById("cloud-backups-body");
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = `<p style="text-align:center; padding:24px; color:var(--text-muted);">No hay respaldos en la nube todavía. Pulsa "Crear Respaldo Ahora".</p>`;
+      return;
+    }
+    box.innerHTML = `
+      <div style="font-size:12px; color:var(--text-muted); margin-bottom:6px;">Se guardan automáticamente copias en Google Drive y en la hoja <code>Respaldos_Nube</code>.</div>
+      <div style="display:flex; flex-direction:column; gap:8px; max-height:52dvh; overflow:auto;">
+        ${list.slice(0, 30).map((b) => `
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 12px; border-radius:11px; background:var(--bg-subtle); border:1px solid var(--border-subtle);">
+            <div style="min-width:0;">
+              <div style="font-weight:800; font-size:12.5px;"><span class="badge badge--plum">R${Number(b.revision) || 0}</span> ${escapeHtml(b.motivo || b.id_respaldo)}</div>
+              <div class="mono" style="font-size:11px; color:var(--text-muted); margin-top:2px;">${escapeHtml(cleanDateISO(b.fecha_hora, true))} · ${escapeHtml(b.autor || "Sistema")} · ${escapeHtml(b.resumen || "")}</div>
+            </div>
+            ${b.recuperable ? `<button type="button" class="btn btn--outline btn--xs" onclick="restoreCloudBackupFromUi('${escapeHtml(b.id_respaldo)}')">Restaurar</button>` : ""}
+          </div>
+        `).join("")}
+      </div>
+    `;
+  } catch (err) {
+    const box = document.getElementById("cloud-backups-body");
+    if (box) box.innerHTML = `<p style="color:#dc2626; padding:16px;">Error consultando respaldos: ${escapeHtml(err.message || String(err))}</p>`;
+  }
+}
+
+async function createCloudBackupNow() {
+  if (!GAS_API_URL) return;
+  showToast("Creando respaldo en Google Drive...", "ok");
+  try {
+    if (hasUnsyncedLocalChanges) await flushCloudPush(false, "Previo a respaldo manual");
+    const res = await callGasApi({ action: "create_backup", reason: "Respaldo manual", actor: currentUser ? currentUser.nombre : "Admin" }, 28000);
+    if (res && res.success) {
+      showToast("✅ Respaldo creado en Google Drive.", "ok");
+      openCloudBackupsModal();
+    } else throw new Error((res && res.error) || "Error creando respaldo");
+  } catch (err) {
+    showToast("Error: " + (err.message || err), "error");
+  }
+}
+
+async function restoreCloudBackupFromUi(backupId) {
+  const conf = await Swal.fire({
+    icon: "warning",
+    title: "¿Restaurar este respaldo?",
+    text: `Se restaurará el estado guardado en ${backupId} (antes se crea automáticamente un respaldo de seguridad del estado actual).`,
+    showCancelButton: true,
+    confirmButtonColor: "#542b5e",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, restaurar"
+  });
+  if (!conf.isConfirmed) return;
+  showToast("Restaurando respaldo en Google Sheets...", "ok");
+  try {
+    const res = await callGasApi({ action: "restore_backup", backupId, actor: currentUser ? currentUser.nombre : "Admin" }, 30000);
+    if (res && res.success && res.data && res.data.serverState) {
+      hydrateDbFromSheets(res.data.serverState);
+      lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
+      localStorage.setItem(CLOUD_REV_KEY, String(lastKnownCloudRevision));
+      const ser = serializeDbForSheets(db);
+      Object.keys(ser).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(ser[k])); });
+      baseRecordDigests = snapshotBaseDigestsFromDb(db);
+      dirtyTabsSet.clear();
+      explicitDeletedIds = {};
+      hasUnsyncedLocalChanges = false;
+      localStorage.removeItem(DIRTY_FLAG_KEY);
+      saveSyncMeta();
+      closeModal();
+      renderApp();
+      showToast("✅ Respaldo restaurado con éxito.", "ok");
+    } else throw new Error((res && res.error) || "No se pudo restaurar");
+  } catch (err) {
+    Swal.fire({ icon: "error", title: "Error al restaurar", text: err.message || String(err), confirmButtonColor: "#542b5e" });
+  }
 }
 
 function saveCorrelativoSetting() {
@@ -4536,27 +5485,83 @@ function restoreFromRecycleBin(delId) {
   else if (entry.tipo_entidad === "finanza") db.finanzas.unshift(d);
   else if (entry.tipo_entidad === "cxp") db.cuentas_por_pagar.unshift(d);
   else if (entry.tipo_entidad === "usuario") db.usuarios.push(d);
+  else if (entry.tipo_entidad === "cliente") db.clientes.push(d);
+  else if (entry.tipo_entidad === "orden") { normalizeOrder(d); db.ordenes.unshift(d); }
   db.papelera_respaldo.splice(idx, 1);
-  saveDatabase(true, `Restaurar ${entry.etiqueta}`);
+  saveDatabase(true, `Restaurar ${entry.etiqueta}`, { immediate: true });
   openRecycleBinModal();
   renderApp();
 }
 
 function confirmResetDemoData() {
   Swal.fire({
-    icon: "question", title: "¿Poner en cero y arrancar en #001?",
-    text: "Se limpian órdenes, clientes, finanzas, CxP y compras demo. Se conservan los 4 perfiles y el inventario.",
-    showCancelButton: true, confirmButtonColor: "#92365e", confirmButtonText: "Sí, poner en cero"
-  }).then((res) => {
+    icon: "question",
+    title: "¿Reiniciar operaciones en #001?",
+    html: "Se limpiarán <strong>órdenes, clientes, finanzas, cuentas por pagar, compras, bitácora y Kardex</strong>, y las cajas volverán a <strong>$0.00</strong>.<br/><br/>Se <strong>conservan</strong> los perfiles, tu inventario de materiales y el catálogo de trabajos.",
+    showCancelButton: true,
+    confirmButtonColor: "#92365e",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, reiniciar operaciones"
+  }).then(async (res) => {
     if (!res.isConfirmed) return;
     db.ordenes = []; db.clientes = []; db.finanzas = []; db.cuentas_por_pagar = [];
     db.bitacora = []; db.movimientos_materiales = []; db.lista_compras = [];
     db.config.correlativoOrden = 1;
     db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
-    saveDatabase(true, "Puesta en cero real (#001)");
+    showToast("Guardando reinicio en la nube...", "ok");
+    const ok = await saveDatabase(true, "Reinicio de operaciones (#001)", { immediate: true, forceFullReset: true });
     closeModal();
     renderApp();
-    showToast("¡Listo! Arrancan limpios desde la Orden #001.", "ok");
+    if (ok) showToast("✅ ¡Listo! Operaciones en cero desde Orden #001 (sincronizado en Google Sheets).", "ok");
+    else showToast("Guardado local listo; se terminará de subir a Sheets al recuperar conexión.", "warn");
+  });
+}
+
+function confirmFullFactoryReset() {
+  Swal.fire({
+    icon: "warning",
+    title: "⚠️ Reset Total Limpio (Todo en Cero)",
+    html: "Esta acción dejará la app <strong>100% vacía</strong> (local y en Google Sheets):<br/><br/>• Borra <strong>inventario de materiales</strong> y <strong>catálogo de trabajos</strong><br/>• Borra <strong>órdenes, clientes, finanzas, CxP, compras y Kardex</strong><br/>• Reinicia correlativo en <strong>#001</strong> y saldos en <strong>$0.00</strong><br/>• <strong>Conserva</strong> perfiles del equipo, categorías y plantillas WhatsApp<br/><br/><small>Se crea automáticamente un respaldo en Google Drive antes de limpiar.</small>",
+    input: "text",
+    inputPlaceholder: "Escribe CERO para confirmar",
+    showCancelButton: true,
+    confirmButtonColor: "#dc2626",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Sí, vaciar todo",
+    preConfirm: (val) => {
+      if (String(val || "").trim().toUpperCase() !== "CERO") {
+        Swal.showValidationMessage("Escribe la palabra CERO para confirmar el borrado total.");
+        return false;
+      }
+      return true;
+    }
+  }).then(async (res) => {
+    if (!res.isConfirmed) return;
+    db.ordenes = [];
+    db.clientes = [];
+    db.materiales = [];
+    db.plantillas_productos = [];
+    db.finanzas = [];
+    db.cuentas_por_pagar = [];
+    db.bitacora = [];
+    db.movimientos_materiales = [];
+    db.lista_compras = [];
+    db.config.correlativoOrden = 1;
+    db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
+    showToast("Aplicando Reset Total en Google Sheets...", "ok");
+    const ok = await saveDatabase(true, "Reset Total Limpio (Todo en cero)", { immediate: true, forceFullReset: true });
+    closeModal();
+    renderApp();
+    if (ok) {
+      Swal.fire({
+        icon: "success",
+        title: "App 100% limpia y guardada en la nube",
+        text: "Ya pueden comenzar a cargar desde cero inventario, catálogo, clientes y órdenes desde la #001 sin perder cambios.",
+        confirmButtonColor: "#542b5e"
+      });
+    } else {
+      showToast("Reset guardado localmente; se sincronizará con Sheets apenas haya conexión.", "warn");
+    }
   });
 }
 
@@ -4576,7 +5581,7 @@ function importLocalJsonBackup(input) {
     try {
       const parsed = JSON.parse(ev.target.result);
       if (!parsed || !Array.isArray(parsed.usuarios)) throw new Error();
-      db = parsed; saveDatabase(true, "Importar JSON"); closeModal(); renderApp(); showToast("Respaldo restaurado.", "ok");
+      db = parsed; saveDatabase(true, "Importar JSON", { immediate: true, forceFullReset: true }); closeModal(); renderApp(); showToast("Respaldo restaurado y sincronizado.", "ok");
     } catch { showToast("Archivo JSON inválido.", "error"); }
   };
   r.readAsText(f);
@@ -4596,15 +5601,65 @@ async function triggerPwaInstall() {
   else Swal.fire({ icon: "info", title: "Instalar Bauhaus Craft", html: "En Chrome/Edge pulsa <strong>Instalar aplicación</strong> en la barra de direcciones. En iPhone pulsa <em>Compartir → Agregar a pantalla de inicio</em>.", confirmButtonColor: "#542b5e" });
 }
 
+window.addEventListener("beforeunload", (e) => {
+  if (GAS_API_URL && (hasUnsyncedLocalChanges || cloudPushInFlight || cloudPushDebounceTimer)) {
+    if (cloudPushDebounceTimer) {
+      clearTimeout(cloudPushDebounceTimer);
+      cloudPushDebounceTimer = null;
+      flushCloudPush(false, "Guardado al salir");
+    }
+    e.preventDefault();
+    e.returnValue = "Hay cambios guardándose en Google Sheets. Espera un segundo antes de cerrar.";
+    return e.returnValue;
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!GAS_API_URL) return;
+  if (document.hidden) {
+    if (hasUnsyncedLocalChanges || cloudPushDebounceTimer) {
+      clearTimeout(cloudPushDebounceTimer);
+      cloudPushDebounceTimer = null;
+      flushCloudPush(false, "Guardado en segundo plano");
+    }
+  } else if (currentUser) {
+    if (hasUnsyncedLocalChanges && !cloudPushInFlight) {
+      flushCloudPush(false, "Retomar subida");
+    } else {
+      pullFromCloud(true);
+    }
+  }
+});
+
+window.addEventListener("online", () => {
+  if (!GAS_API_URL) return;
+  if (hasUnsyncedLocalChanges && !cloudPushInFlight) {
+    showToast("Conexión restablecida. Subiendo cambios pendientes a Sheets...", "ok");
+    flushCloudPush(false, "Reconexión online");
+  } else if (currentUser) {
+    pullFromCloud(true);
+  }
+});
+
 document.addEventListener("DOMContentLoaded", () => {
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
+  checkAppVersionAndCache();
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").then((reg) => {
+      try { reg.update(); } catch (e) {}
+    }).catch(() => {});
+  }
   applyTheme();
   applyAppLayout(appLayout);
   loadDatabase();
   const savedSess = safeJsonParse(localStorage.getItem(SESSION_KEY), null);
   if (savedSess && savedSess.id_usuario) {
     const found = (db.usuarios || []).find((u) => u.id_usuario === savedSess.id_usuario && u.activo !== false);
-    if (found) { enterWorkspace(found, true); return; }
+    if (found) { enterWorkspace(found, true, false); return; }
   }
   renderLoginScreen();
+  // En la pantalla de login, actualizar silenciosamente usuarios y config desde la nube
+  // (así nuevos perfiles como Jesús o cambios de PIN aparecen al instante en cualquier equipo).
+  if (GAS_API_URL && !hasUnsyncedLocalChanges) {
+    pullFromCloud(true, { forceRead: !hasSyncedFromCloudOnce, bypassModalGuard: true });
+  }
 });
