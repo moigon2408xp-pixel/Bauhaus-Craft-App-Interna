@@ -2560,3 +2560,352 @@ body {
     max-width: none;
   }
 }
+
+/* ==========================================================================
+   SISTEMA FINANCIERO Y CONTABLE ESTILO RENACER (v4.2)
+   ========================================================================== */
+.kpi-grid--5 {
+  grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+}
+
+.bank-strip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+
+.bank-strip-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  text-align: left;
+  padding: 11px 13px;
+  border-radius: 13px;
+  background: var(--bg-subtle);
+  border: 1.5px solid var(--border-subtle);
+  color: var(--text-main);
+  cursor: pointer;
+  transition: all 0.16s ease;
+  font-family: inherit;
+}
+
+.bank-strip-card:hover {
+  border-color: var(--bc-orchid);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-sm);
+}
+
+.bank-strip-card.is-selected {
+  border-color: var(--bc-berry);
+  background: var(--bc-lilac-bg);
+  box-shadow: 0 0 0 2px rgba(146, 54, 94, 0.18);
+}
+
+.bank-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.bank-badge--usd {
+  background: rgba(16, 185, 129, 0.12);
+  color: #059669;
+  border: 1px solid rgba(16, 185, 129, 0.3);
+}
+
+.bank-badge--ves {
+  background: rgba(2, 132, 199, 0.12);
+  color: #0284c7;
+  border: 1px solid rgba(2, 132, 199, 0.3);
+}
+
+[data-theme="dark"] .bank-badge--usd {
+  color: #34d399;
+}
+
+[data-theme="dark"] .bank-badge--ves {
+  color: #38bdf8;
+}
+
+.badge--transfer {
+  background: rgba(124, 58, 237, 0.14);
+  color: #6d28d9;
+  border: 1px solid rgba(124, 58, 237, 0.3);
+}
+
+[data-theme="dark"] .badge--transfer {
+  color: #c4b5fd;
+}
+
+.ledger-filters-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.ledger-filter-select {
+  width: auto !important;
+  min-width: 148px;
+  max-width: 210px;
+  padding: 7px 10px !important;
+  font-size: 12px !important;
+}
+
+.ledger-summary-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+}
+
+.ledger-summary-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.ledger-summary-lock-note {
+  font-size: 11px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ledger-mobile-list {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ledger-mobile-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow-sm);
+}
+
+.ledger-mobile-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ledger-mobile-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+/* Calculadora Bs -> USD */
+.bs-calc-panel {
+  background: var(--bc-lilac-bg);
+  border: 1.5px dashed var(--bc-orchid);
+  border-radius: 12px;
+  padding: 11px 13px;
+  margin-top: 4px;
+}
+
+.bs-calc-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bs-calc-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text-brand);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bs-calc-chips {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.bs-calc-rate-chip {
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-main);
+  border-radius: 99px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  font-family: var(--font-mono);
+  transition: all 0.14s ease;
+}
+
+.bs-calc-rate-chip:hover {
+  border-color: var(--bc-berry);
+  background: rgba(146, 54, 94, 0.12);
+}
+
+.bs-calc-rate-chip--manual {
+  border-color: rgba(217, 119, 6, 0.55);
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+[data-theme="dark"] .bs-calc-rate-chip--manual {
+  color: #fbbf24;
+}
+
+.bs-calc-result-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-color);
+}
+
+.bs-calc-result-val {
+  font-family: var(--font-mono);
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: #059669;
+  margin-left: 6px;
+}
+
+[data-theme="dark"] .bs-calc-result-val {
+  color: #34d399;
+}
+
+.bs-calc-toggle-btn {
+  padding: 2px 8px !important;
+  font-size: 10.5px !important;
+  border-radius: 99px !important;
+  color: var(--text-accent) !important;
+  border-color: rgba(146, 54, 94, 0.4) !important;
+}
+
+/* Combobox buscable de categorías */
+.fin-cat-combobox {
+  position: relative;
+  width: 100%;
+}
+
+.fin-cat-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 60;
+  background: var(--bg-card);
+  border: 1.5px solid var(--bc-orchid);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.fin-cat-option {
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-main);
+}
+
+.fin-cat-option:hover {
+  background: var(--bc-lilac-bg);
+}
+
+.fin-cat-option--create {
+  color: var(--text-accent);
+  border-top: 1px dashed var(--border-subtle);
+  margin-top: 3px;
+}
+
+/* Filas de Matriz de Categorías, Cuentas y Transferencias */
+.cat-matrix-row,
+.bank-manage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.trf-photo-slot {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px dashed var(--border-color);
+}
+
+/* Barras de progreso de Informes por Categoría */
+.cat-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.cat-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  transition: width 0.25s ease;
+}
+
+.cat-bar-fill--ok {
+  background: linear-gradient(90deg, #10b981, #059669);
+}
+
+.cat-bar-fill--danger {
+  background: linear-gradient(90deg, #f43f5e, #dc2626);
+}
+
+@media (max-width: 960px) {
+  .ledger-desktop-wrap {
+    display: none;
+  }
+  .ledger-mobile-list {
+    display: flex;
+  }
+  .ledger-filter-select {
+    max-width: none;
+    flex: 1 1 140px;
+  }
+  .bank-manage-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
