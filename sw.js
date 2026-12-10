@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bauhaus-craft-v3';
+const CACHE_NAME = 'bauhaus-craft-v4.0';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -45,15 +45,30 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Network-First con tiempo límite (6s) y respaldo en caché para aplicar actualizaciones al instante sin colgar
   event.respondWith(
-    fetch(req, { cache: 'no-cache' })
-      .then((res) => {
-        if (res && res.status === 200 && res.type === 'basic') {
-          const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
-        }
-        return res;
-      })
-      .catch(() => caches.match(req))
+    (function () {
+      const networkPromise = fetch(req, { cache: 'no-cache' })
+        .then((res) => {
+          if (res && res.status === 200 && res.type === 'basic') {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
+          }
+          return res;
+        });
+
+      const timeoutFallback = new Promise((resolve, reject) => {
+        setTimeout(() => {
+          caches.match(req).then((cached) => {
+            if (cached) resolve(cached);
+            else reject(new Error('network_timeout_no_cache'));
+          });
+        }, 6000);
+      });
+
+      return Promise.race([networkPromise, timeoutFallback]).catch(() =>
+        networkPromise.catch(() => caches.match(req))
+      );
+    })()
   );
 });
