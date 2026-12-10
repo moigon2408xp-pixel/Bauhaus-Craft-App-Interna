@@ -24,7 +24,7 @@ const LAYOUT_KEY = "BAUHAUS_CRAFT_LAYOUT_V1";
 
 const DEFAULT_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
 let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
-const CURRENT_APP_VERSION = "2026.12.09.v4.0";
+const CURRENT_APP_VERSION = "2026.12.09.v4.1";
 
 const DEFAULT_CATEGORIES = [
   "Madera y MDF",
@@ -97,8 +97,8 @@ let ordersStateFilter = "activos";
 let ordersCategoryFilter = "todas";
 let ordersAssigneeFilter = "todos";
 let myTrayFilter = "activos";
-let materialsSubTab = "catalogo"; // 'catalogo' | 'alertas' | 'compras' | 'kardex'
-let materialsCategoryFilter = "todas";
+let materialsSubTab = "contable"; // 'contable' | 'consumibles' | 'alertas' | 'compras' | 'kardex'
+let materialsSearchQuery = "";
 let financesSubTab = "diario"; // 'diario' | 'cobrar' | 'pagar' | 'rentabilidad'
 let cloudSyncStatus = GAS_API_URL ? "online" : "local";
 let lastCloudSyncTime = GAS_API_URL ? "Conectado" : "Modo local";
@@ -506,6 +506,7 @@ function getInitialDatabase() {
       codigoPaisDefault: "58",
       tasaBcv: 0,
       correlativoOrden: 1,
+      porcentaje_consumibles: 5,
       drivePhotosUrl: "",
       bitacora_lecturas: {},
       forzar_actualizacion_version: "",
@@ -886,15 +887,19 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
   if (Array.isArray(remote.materiales)) {
     base.materiales = remote.materiales
       .filter((m) => m && (m.id_material || m.nombre))
-      .map((m) => ({
-        ...m,
-        codigo: String(m.codigo || "").trim(),
-        stock_actual: Number(m.stock_actual) || 0,
-        stock_minimo: Number(m.stock_minimo) || 0,
-        costo_unitario: Number(m.costo_unitario) || 0,
-        ultima_actualizacion: cleanDateISO(m.ultima_actualizacion || "", false),
-        activo: m.activo !== false && String(m.activo).toLowerCase() !== "false"
-      }));
+      .map((m) => {
+        const invType = getMaterialInventoryType(m);
+        return {
+          ...m,
+          codigo: String(m.codigo || "").trim(),
+          tipo_inventario: invType,
+          stock_actual: Number(m.stock_actual) || 0,
+          stock_minimo: Number(m.stock_minimo) || 0,
+          costo_unitario: Number(m.costo_unitario) || 0,
+          ultima_actualizacion: cleanDateISO(m.ultima_actualizacion || "", false),
+          activo: m.activo !== false && String(m.activo).toLowerCase() !== "false"
+        };
+      });
   }
   if (Array.isArray(remote.movimientos_materiales)) {
     base.movimientos_materiales = remote.movimientos_materiales
@@ -2009,6 +2014,11 @@ document.addEventListener("click", (e) => {
   if (dd && !dd.classList.contains("hidden") && !e.target.closest(".notif-bell-wrapper")) dd.classList.add("hidden");
   const cp = document.getElementById("client-picker-dd");
   if (cp && !cp.classList.contains("hidden") && !e.target.closest(".client-picker-wrap")) cp.classList.add("hidden");
+  document.querySelectorAll(".mat-picker-wrap .client-picker-dropdown:not(.hidden)").forEach((el) => {
+    if (!e.target.closest(".mat-picker-wrap") || !el.closest(".mat-picker-wrap").contains(e.target)) {
+      el.classList.add("hidden");
+    }
+  });
 });
 
 function renderApp() {
@@ -2059,11 +2069,11 @@ function renderModulesLauncherDashboard() {
     { title: "Mi Bandeja de Trabajo", desc: "Tus pedidos asignados con cronómetro exacto al segundo, materiales y fotos/videos.", icon: "fa-inbox", bg: "linear-gradient(135deg,#b24474,#92365e)", badge: `${myActive.length} en mesa`, cta: "Abrir mi bandeja", onclick: "navigateTab('mi_bandeja')" },
     { title: "Órdenes y Producción", desc: "Cotizaciones, multi-trabajos, entregas por horario, reasignación y pedidos anulados.", icon: "fa-clipboard-list", bg: "linear-gradient(135deg,#6e3b7a,#542b5e)", badge: `${activeOrders.length} activas`, cta: "Ver órdenes", onclick: "navigateTab('ordenes')" },
     { title: "Catálogo de Trabajos", desc: "Define tipos de trabajo (Por Cantidad o Unificado), precios sugeridos y recetas base.", icon: "fa-tags", bg: "linear-gradient(135deg,#9333ea,#6b21a8)", badge: `${db.plantillas_productos.length} trabajos`, cta: "Gestionar catálogo", onclick: "navigateTab('catalogo')" },
-    { title: "Control de Inventario", desc: "Existencias de madera, viniles, cartulinas, descuento automático, mermas y Kardex.", icon: "fa-boxes-stacked", bg: "linear-gradient(135deg,#a66aa8,#7b4680)", badge: lowMaterials.length ? `${lowMaterials.length} bajos` : `${db.materiales.length} insumos`, badgeWarn: lowMaterials.length > 0, cta: "Abrir inventario", onclick: "materialsSubTab='catalogo'; navigateTab('materiales')" },
+    { title: "Control de Inventario", desc: "Inventario Contable (por pedido), Consumibles de Taller (stock mínimo), salida manual y Kardex.", icon: "fa-boxes-stacked", bg: "linear-gradient(135deg,#a66aa8,#7b4680)", badge: lowMaterials.length ? `${lowMaterials.length} bajos` : `${db.materiales.length} insumos`, badgeWarn: lowMaterials.length > 0, cta: "Abrir inventario", onclick: "materialsSubTab='contable'; navigateTab('materiales')" },
     { title: "Lista de Compras", desc: "Lista de reposición automática de stock bajo, presupuesto USD/Bs y envío a WhatsApp.", icon: "fa-cart-shopping", bg: "linear-gradient(135deg,#f59e0b,#d97706)", badge: `${pendingShop.length} pendientes`, cta: "Ver compras", onclick: "materialsSubTab='compras'; navigateTab('materiales')" },
     { title: "Finanzas y Cuentas", desc: "Cajas USD/Bs, transferencias, cuentas por cobrar (Partida Doble) y cuentas por pagar.", icon: "fa-wallet", bg: "linear-gradient(135deg,#10b981,#047857)", badge: fmtUsd(totalDisp), cta: "Abrir finanzas", onclick: "navigateTab('finanzas')" },
     { title: "Clientes", desc: "Directorio alfabético con teléfono (+58), historial de pedidos y WhatsApp directo.", icon: "fa-address-book", bg: "linear-gradient(135deg,#0284c7,#0369a1)", badge: `${db.clientes.length} clientes`, cta: "Ver clientes", onclick: "navigateTab('clientes')" },
-    { title: "Equipo, Mensajes y Nube", desc: "Perfiles con PIN, categorías/temáticas editables, plantillas WhatsApp y Google Sheets.", icon: "fa-users-gear", bg: "linear-gradient(135deg,#475569,#1e293b)", badge: `${db.usuarios.length} perfiles`, cta: "Configurar", onclick: "navigateTab('equipo')" }
+    { title: "Equipo, Mensajes y Nube", desc: "Perfiles con PIN, categorías y unidades editables, plantillas WhatsApp y Google Sheets.", icon: "fa-users-gear", bg: "linear-gradient(135deg,#475569,#1e293b)", badge: `${db.usuarios.length} perfiles`, cta: "Configurar", onclick: "navigateTab('equipo')" }
   ];
 
   return `
@@ -2074,7 +2084,7 @@ function renderModulesLauncherDashboard() {
       </div>
       <div class="page-actions">
         <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Mensajes WA</button>
-        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías / Temáticas</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías y Unidades</button>
         <button type="button" class="btn btn--berry" onclick="openOrderModal()"><i class="fas fa-plus-circle"></i> Nueva Orden</button>
       </div>
     </div>
@@ -2140,7 +2150,7 @@ function renderStudioKanbanDashboard() {
         <p class="page-subtitle">Mueve pedidos adelante o atrás entre fases · Entregados y Anulados visibles al final</p>
       </div>
       <div class="page-actions">
-        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías / Temáticas</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías y Unidades</button>
         <button type="button" class="btn btn--outline btn--sm" onclick="materialsSubTab='compras'; navigateTab('materiales')"><i class="fas fa-cart-shopping"></i> Compras (${(db.lista_compras || []).filter((c) => !c.comprado).length})</button>
         <button type="button" class="btn btn--berry" onclick="openOrderModal()"><i class="fas fa-plus-circle"></i> Nueva Orden</button>
       </div>
@@ -2260,7 +2270,7 @@ function renderExecutiveSidebarDashboard() {
   const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
   const totalPendingCobro = db.ordenes.filter((o) => o.estado !== "anulado").reduce((s, o) => s + (Number(o.saldo_pendiente) || 0), 0);
   const totalDisponible = getBankAccounts().reduce((s, a) => s + Math.max(0, getAccountBalance(a.id)), 0);
-  const totalMatValor = db.materiales.reduce((s, m) => s + (Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0), 0);
+  const totalMatValor = db.materiales.filter((m) => m.activo !== false && getMaterialInventoryType(m) === "contable").reduce((s, m) => s + (Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0), 0);
 
   const teamLoadHtml = db.usuarios.filter((u) => u.activo !== false).map((u) => {
     const mine = activeOrders.filter((o) => o.responsable_id === u.id_usuario);
@@ -2386,7 +2396,7 @@ function renderOrdersScreen() {
         <p class="page-subtitle">Control completo por fechas, estados, materiales automáticos y correlativos</p>
       </div>
       <div class="page-actions">
-        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías / Temáticas</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías y Unidades</button>
         <div class="layout-switcher-pills">
           <button type="button" class="layout-pill-btn ${ordersViewMode === "cards" ? "active" : ""}" onclick="ordersViewMode='cards'; renderApp();"><i class="fas fa-grip"></i> Tarjetas</button>
           <button type="button" class="layout-pill-btn ${ordersViewMode === "kanban" ? "active" : ""}" onclick="ordersViewMode='kanban'; renderApp();"><i class="fas fa-columns"></i> Kanban</button>
@@ -2456,7 +2466,7 @@ function renderOrderCard(o, isTrayView = false) {
         ${o.estado === "anulado" ? `<div style="font-size:12px; color:#dc2626; font-weight:700; margin-top:4px;">Motivo anulación: ${escapeHtml(o.motivo_anulacion || "No especificado")}</div>` : ""}
         <div class="order-meta-row" style="margin-top:5px;">
           <span><i class="fas fa-user" style="color:var(--bc-orchid);"></i> <strong>${escapeHtml(o.nombre_cliente)}</strong></span>
-          <span><i class="fas fa-tag" style="color:var(--text-accent);"></i> ${escapeHtml(o.categoria)}${o.tematica ? ` · <em>${escapeHtml(o.tematica)}</em>` : ""}</span>
+          <span><i class="fas fa-tag" style="color:var(--text-accent);"></i> ${escapeHtml(o.categoria)}</span>
           <span><i class="fas fa-calendar-plus"></i> Tomado: ${formatShortDate(o.fecha_toma_pedido)}</span>
           <span><i class="fas fa-calendar-check"></i> Entrega: <strong>${formatShortDate(o.fecha_entrega)}</strong> (${escapeHtml(o.hora_entrega || "Por acordar")})</span>
           <span><i class="fas fa-user-pen"></i> ${escapeHtml(o.responsable_nombre || "Sin asignar")}</span>
@@ -2512,7 +2522,7 @@ function renderOrdersTable(orders) {
               return `
                 <tr>
                   <td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td>
-                  <td><strong style="cursor:pointer;" onclick="openOrderDetailModal('${o.id_orden}')">${escapeHtml(o.titulo_trabajo)}</strong><div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(o.nombre_cliente)}${o.tematica ? ` · ${escapeHtml(o.tematica)}` : ""}</div></td>
+                  <td><strong style="cursor:pointer;" onclick="openOrderDetailModal('${o.id_orden}')">${escapeHtml(o.titulo_trabajo)}</strong><div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(o.nombre_cliente)}</div></td>
                   <td>${escapeHtml(o.categoria)}</td>
                   <td>${escapeHtml(o.responsable_nombre || "—")}</td>
                   <td class="mono" style="font-size:11.5px;">
@@ -2588,6 +2598,11 @@ function openOrderModal(orderId = null, prefillObj = null) {
           <!-- CLIENTE (SELECTOR DESPLEGABLE ALFABÉTICO REAL) + TELÉFONO +58 -->
           <div class="form-grid">
             <div class="form-field">
+              <label>N° de Orden (Correlativo editable)</label>
+              <input id="ord-codigo" class="form-input mono" required placeholder="Ej: 001 o 645" value="${escapeHtml(nextCode)}" />
+            </div>
+
+            <div class="form-field">
               <label>Cliente * (Lista alfabética o escribe uno nuevo)</label>
               <div class="client-picker-wrap">
                 <input id="ord-cliente" class="form-input" autocomplete="off" required placeholder="Toca para ver clientes A-Z o escribir..." value="${escapeHtml(defClient)}" onfocus="renderClientPickerDropdown(this.value)" oninput="renderClientPickerDropdown(this.value)" />
@@ -2605,7 +2620,7 @@ function openOrderModal(orderId = null, prefillObj = null) {
               </div>
             </div>
 
-            <!-- CATEGORÍA Y TEMÁTICA DESPLEGABLES CON BOTÓN + RÁPIDO -->
+            <!-- CATEGORÍA DESPLEGABLE CON BOTÓN + RÁPIDO -->
             <div class="form-field">
               <label>Categoría Principal</label>
               <div class="inline-add-field">
@@ -2617,17 +2632,6 @@ function openOrderModal(orderId = null, prefillObj = null) {
                   })()}
                 </select>
                 <button type="button" class="btn btn--outline btn--sm" onclick="quickAddInlineConfigItem('categorias_trabajo', 'ord-categoria', 'Nueva categoría')" title="Agregar categoría">+</button>
-              </div>
-            </div>
-
-            <div class="form-field">
-              <label>Temática / Estilo</label>
-              <div class="inline-add-field">
-                <select id="ord-tematica" class="form-select">
-                  <option value="">— Sin temática específica —</option>
-                  ${getWorkThemes().map((t) => `<option value="${escapeHtml(t)}" ${defTheme === t ? "selected" : ""}>${escapeHtml(t)}</option>`).join("")}
-                </select>
-                <button type="button" class="btn btn--outline btn--sm" onclick="quickAddInlineConfigItem('tematicas', 'ord-tematica', 'Nueva temática')" title="Agregar temática">+</button>
               </div>
             </div>
 
@@ -2721,8 +2725,8 @@ function openOrderModal(orderId = null, prefillObj = null) {
           <div class="mat-bom-box">
             <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
               <div>
-                <strong style="font-size:13.5px; color:var(--text-brand);"><i class="fas fa-boxes-stacked"></i> Materiales del Trabajo (Descuento Automático en Inventario)</strong>
-                <div style="font-size:11.5px; color:var(--text-muted);">Todo material agregado aquí se descuenta automáticamente del stock al guardar.</div>
+                <strong style="font-size:13.5px; color:var(--text-brand);"><i class="fas fa-boxes-stacked"></i> Materiales del Trabajo (Inventario Contable · Descuento Automático)</strong>
+                <div style="font-size:11.5px; color:var(--text-muted);">Solo muestra materiales de <strong>Inventario Contable</strong>. Los consumibles (silicón, tintas, pega) se controlan aparte por stock mínimo.</div>
               </div>
               <button type="button" class="btn btn--plum btn--xs" onclick="addBomRowToOrderModal()"><i class="fas fa-plus"></i> Agregar Material</button>
             </div>
@@ -2935,53 +2939,166 @@ function syncOrderTitleAndPriceFromItems(updatePrice = true) {
   updateOrderModalMarginPreview();
 }
 
+function getMaterialInventoryType(m) {
+  if (!m) return "contable";
+  if (m.tipo_inventario === "consumible") return "consumible";
+  const cat = normalizeText(m.categoria || "");
+  if (cat.includes("consumible")) return "consumible";
+  return "contable";
+}
+
+function getConsumablesReserveStats() {
+  const rawPct = db && db.config && db.config.porcentaje_consumibles !== undefined ? db.config.porcentaje_consumibles : 5;
+  const pct = Math.max(0, Math.min(50, round2(Number(rawPct) || 0)));
+  const totalSales = round2((db && db.ordenes || []).filter((o) => o && o.estado !== "anulado").reduce((s, o) => s + (Number(o.precio_venta) || 0), 0));
+  const accrued = round2(totalSales * (pct / 100));
+  const spent = round2((db && db.finanzas || []).filter((f) => f && f.tipo === "egreso" && normalizeText(f.categoria || "").includes("consumible")).reduce((s, f) => s + (Number(f.monto_usd) || 0), 0));
+  const available = round2(accrued - spent);
+  return { pct, totalSales, accrued, spent, available };
+}
+
+function getActiveMaterialsSorted(invTypeFilter = "all") {
+  return (db && Array.isArray(db.materiales) ? db.materiales : [])
+    .filter((m) => {
+      if (!m || m.activo === false) return false;
+      if (invTypeFilter === "contable" && getMaterialInventoryType(m) !== "contable") return false;
+      if (invTypeFilter === "consumible" && getMaterialInventoryType(m) !== "consumible") return false;
+      return true;
+    })
+    .slice()
+    .sort((a, b) => String(a.nombre || "").localeCompare(String(b.nombre || ""), "es", { sensitivity: "base" }));
+}
+
+function formatMaterialPickerLabel(m) {
+  if (!m) return "";
+  return `${m.codigo ? `[${m.codigo}] ` : ""}${m.nombre}`;
+}
+
+function filterMaterialsByCodeOrName(list, rawQuery) {
+  const q = normalizeText(rawQuery);
+  if (!q) return list;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  return list.filter((m) => {
+    const hay = normalizeText(`${m.codigo || ""} ${m.nombre || ""} ${m.presentacion_compra || ""} ${m.ubicacion || ""} ${m.proveedor || ""}`);
+    return tokens.every((tk) => hay.includes(tk));
+  });
+}
+
 function renderOrderModalBomRows() {
   const box = document.getElementById("ord-bom-rows");
   if (!box) return;
   if (!tempOrderBom.length) {
-    box.innerHTML = `<div style="font-size:12px; color:var(--text-muted); text-align:center; padding:6px;">Sin materiales agregados todavía.</div>`;
+    box.innerHTML = `<div style="font-size:12px; color:var(--text-muted); text-align:center; padding:6px;">Sin materiales agregados todavía. Pulsa <strong>"+ Agregar Material"</strong> y busca por código o nombre.</div>`;
     return;
   }
-  const activeMats = db.materiales.filter((m) => m.activo !== false);
-  box.innerHTML = tempOrderBom.map((row, idx) => {
+  box.innerHTML = `
+    <div class="mat-bom-head">
+      <span>Material (busca por código o nombre)</span>
+      <span>Cant.</span>
+      <span>Merma</span>
+      <span class="bom-subtotal-hide-sm" style="text-align:right;">Subtotal</span>
+      <span></span>
+    </div>
+  ` + tempOrderBom.map((row, idx) => {
+    const m = row.material_id ? getMaterialById(row.material_id) : null;
+    const displayLabel = m ? formatMaterialPickerLabel(m) : (row.nombre || "");
     const sub = round2(((Number(row.cantidad) || 0) + (Number(row.merma) || 0)) * (Number(row.costo_unitario) || 0));
     return `
       <div class="mat-bom-row">
-        <select class="form-select" style="padding:6px 8px; font-size:12.5px;" onchange="updateTempBomItem(${idx}, 'material_id', this.value)">
-          ${activeMats.map((m) => `<option value="${m.id_material}" ${m.id_material === row.material_id ? "selected" : ""}>${escapeHtml(m.nombre)} (${m.stock_actual} ${m.unidad} · ${fmtUsd(m.costo_unitario)})</option>`).join("")}
-        </select>
+        <div class="client-picker-wrap mat-picker-wrap">
+          <input
+            id="bom-mat-input-${idx}"
+            class="form-input"
+            style="padding:6px 10px; font-size:12.5px;"
+            autocomplete="off"
+            placeholder="Escribe código o nombre del material..."
+            value="${escapeHtml(displayLabel)}"
+            onfocus="openBomMaterialPicker(${idx}, '')"
+            oninput="openBomMaterialPicker(${idx}, this.value)"
+          />
+          <div id="bom-mat-dd-${idx}" class="client-picker-dropdown hidden"></div>
+        </div>
         <input type="number" min="0" step="0.05" class="form-input mono" style="padding:6px 8px; font-size:12.5px;" value="${row.cantidad}" oninput="updateTempBomItem(${idx}, 'cantidad', this.value)" title="Cantidad" />
         <input type="number" min="0" step="0.05" class="form-input mono" style="padding:6px 8px; font-size:12.5px;" value="${row.merma || 0}" oninput="updateTempBomItem(${idx}, 'merma', this.value)" title="Merma" />
-        <div class="mono bom-subtotal-hide-sm" style="font-weight:800; font-size:12.5px; color:var(--text-brand); text-align:right;">${fmtUsd(sub)}</div>
+        <div id="bom-sub-${idx}" class="mono bom-subtotal-hide-sm" style="font-weight:800; font-size:12.5px; color:var(--text-brand); text-align:right;">${fmtUsd(sub)}</div>
         <button type="button" class="btn btn--danger btn--xs" style="padding:6px;" onclick="removeTempBomItem(${idx})"><i class="fas fa-trash"></i></button>
       </div>
     `;
   }).join("");
 }
 
-function addBomRowToOrderModal() {
-  const firstMat = db.materiales.find((m) => m.activo !== false);
-  if (!firstMat) { showToast("Agrega materiales primero en Inventario.", "warn"); return; }
-  tempOrderBom.push({
-    material_id: firstMat.id_material, nombre: firstMat.nombre, unidad: firstMat.unidad,
-    cantidad: 1, merma: 0, costo_unitario: Number(firstMat.costo_unitario) || 0,
-    subtotal: Number(firstMat.costo_unitario) || 0, descontado_qty: 0
+function openBomMaterialPicker(idx, queryText = "") {
+  document.querySelectorAll(".mat-picker-wrap .client-picker-dropdown:not(.hidden)").forEach((el) => {
+    if (el.id !== `bom-mat-dd-${idx}`) el.classList.add("hidden");
   });
+  const dd = document.getElementById(`bom-mat-dd-${idx}`);
+  if (!dd) return;
+  const activeMats = getActiveMaterialsSorted("contable");
+  const matches = filterMaterialsByCodeOrName(activeMats, queryText);
+  if (!matches.length) {
+    dd.innerHTML = `<div style="padding:12px; font-size:12px; color:var(--text-muted); text-align:center;">Sin materiales que coincidan con "${escapeHtml(queryText)}".</div>`;
+  } else {
+    dd.innerHTML = matches.map((m) => `
+      <div class="client-picker-item" onclick="selectBomMaterialFromPicker(${idx}, '${escapeHtml(m.id_material)}')">
+        <div style="min-width:0;">
+          <strong>${escapeHtml(m.nombre)}</strong>
+          <div style="font-size:11px; color:var(--text-muted);">
+            ${m.codigo ? `<span class="mono" style="font-weight:700; color:var(--text-brand);">${escapeHtml(m.codigo)}</span> · ` : ""}Stock: <strong style="color:${Number(m.stock_actual) <= Number(m.stock_minimo) ? "#dc2626" : "#10b981"};">${m.stock_actual} ${escapeHtml(m.unidad)}</strong>
+          </div>
+        </div>
+        <span class="mono" style="font-size:11.5px; font-weight:700; color:var(--text-accent); flex-shrink:0;">${fmtUsd(m.costo_unitario)}</span>
+      </div>
+    `).join("");
+  }
+  dd.classList.remove("hidden");
+}
+
+function selectBomMaterialFromPicker(idx, matId) {
+  const row = tempOrderBom[idx];
+  const m = getMaterialById(matId);
+  if (!row || !m) return;
+  row.material_id = m.id_material;
+  row.nombre = m.nombre;
+  row.unidad = m.unidad;
+  row.costo_unitario = Number(m.costo_unitario) || 0;
+  row.subtotal = round2(((Number(row.cantidad) || 0) + (Number(row.merma) || 0)) * row.costo_unitario);
+  const inp = document.getElementById(`bom-mat-input-${idx}`);
+  if (inp) inp.value = formatMaterialPickerLabel(m);
+  const subEl = document.getElementById(`bom-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtUsd(row.subtotal);
+  document.getElementById(`bom-mat-dd-${idx}`)?.classList.add("hidden");
+  updateOrderModalMarginPreview();
+}
+
+function addBomRowToOrderModal() {
+  const activeMats = getActiveMaterialsSorted("contable");
+  if (!activeMats.length) { showToast("Agrega primero materiales en Inventario Contable.", "warn"); return; }
+  tempOrderBom.push({
+    material_id: "", nombre: "", unidad: "",
+    cantidad: 1, merma: 0, costo_unitario: 0,
+    subtotal: 0, descontado_qty: 0
+  });
+  const newIdx = tempOrderBom.length - 1;
   renderOrderModalBomRows();
   updateOrderModalMarginPreview();
+  const inp = document.getElementById(`bom-mat-input-${newIdx}`);
+  if (inp) {
+    inp.focus();
+    openBomMaterialPicker(newIdx, "");
+  }
 }
 
 function updateTempBomItem(idx, field, val) {
   const row = tempOrderBom[idx];
   if (!row) return;
   if (field === "material_id") {
-    const m = getMaterialById(val);
-    if (m) { row.material_id = m.id_material; row.nombre = m.nombre; row.unidad = m.unidad; row.costo_unitario = Number(m.costo_unitario) || 0; }
-    renderOrderModalBomRows();
-  } else {
-    row[field] = Math.max(0, Number(val) || 0);
+    selectBomMaterialFromPicker(idx, val);
+    return;
   }
+  row[field] = Math.max(0, Number(val) || 0);
   row.subtotal = round2(((Number(row.cantidad) || 0) + (Number(row.merma) || 0)) * (Number(row.costo_unitario) || 0));
+  const subEl = document.getElementById(`bom-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtUsd(row.subtotal);
   updateOrderModalMarginPreview();
 }
 
@@ -2996,9 +3113,12 @@ function updateOrderModalMarginPreview() {
   if (!el) return;
   const precio = Number(document.getElementById("ord-precio")?.value || 0);
   const costoMat = round2(tempOrderBom.reduce((s, r) => s + (((Number(r.cantidad) || 0) + (Number(r.merma) || 0)) * (Number(r.costo_unitario) || 0)), 0));
+  const consPct = getConsumablesReserveStats().pct;
+  const consRes = round2(precio * (consPct / 100));
   const util = round2(precio - costoMat);
   const pct = precio > 0 ? Math.round((util / precio) * 100) : 0;
-  el.innerHTML = `Materiales: <span style="color:#d97706;">${fmtUsd(costoMat)}</span> · Utilidad: <span style="color:${util >= 0 ? "#10b981" : "#dc2626"};">${fmtUsd(util)} (${pct}%)</span>`;
+  const resTag = consPct > 0 ? ` · Fondo Consumibles (${consPct}%): <span style="color:#7c3aed;">${fmtUsd(consRes)}</span>` : "";
+  el.innerHTML = `Materiales: <span style="color:#d97706;">${fmtUsd(costoMat)}</span>${resTag} · Utilidad: <span style="color:${util >= 0 ? "#10b981" : "#dc2626"};">${fmtUsd(util)} (${pct}%)</span>`;
 }
 
 async function handleTempOrderMediaUpload(input, type) {
@@ -3145,34 +3265,51 @@ function saveOrderFromModal(e, existingId, forceProduction = false) {
 
   let order = existingId ? getOrderById(existingId) : null;
   const prevBom = order ? JSON.parse(JSON.stringify(order.materiales_usados || [])) : [];
+  const validBom = tempOrderBom.filter((r) => r && r.material_id);
+
+  const rawCodeInput = (document.getElementById("ord-codigo")?.value || "").trim().replace(/^#/, "");
+  let resolvedCode = order ? order.codigo_orden : formatOrderCode(getNextSafeOrderCorrelativo());
+  if (rawCodeInput) {
+    resolvedCode = formatOrderCode(rawCodeInput);
+    const dup = db.ordenes.find((o) => o.id_orden !== (order ? order.id_orden : "") && String(o.codigo_orden || "").toUpperCase() === resolvedCode.toUpperCase());
+    if (dup) {
+      showToast(`Ya existe la orden #${resolvedCode}. Elige otro número.`, "warn");
+      return;
+    }
+  }
+  if (/^\d+$/.test(resolvedCode)) {
+    const codeNum = parseInt(resolvedCode, 10);
+    if (codeNum >= (Number(db.config.correlativoOrden) || 1)) {
+      db.config.correlativoOrden = codeNum + 1;
+    }
+  }
 
   if (order) {
     Object.assign(order, {
+      codigo_orden: resolvedCode,
       cliente_id: cli.id_cliente, nombre_cliente: clienteNombre, telefono_cliente: telefono,
-      titulo_trabajo: titulo, categoria, tematica, responsable_id: respId,
+      titulo_trabajo: titulo, categoria, tematica: order.tematica || "", responsable_id: respId,
       responsable_nombre: respUser ? respUser.nombre : "", estado,
       fecha_toma_pedido: fechaToma, fecha_entrega: fechaEntrega, hora_entrega: horaEntrega,
       prioridad, precio_venta: precio, descripcion,
       items: JSON.parse(JSON.stringify(tempOrderItems)),
-      materiales_usados: JSON.parse(JSON.stringify(tempOrderBom)),
+      materiales_usados: JSON.parse(JSON.stringify(validBom)),
       fotos_referencia: [...tempOrderRefPhotos],
       videos_enlaces: JSON.parse(JSON.stringify(tempOrderVideosLinks)),
       ultima_actualizacion: getLocalDateTimeISO()
     });
   } else {
-    const num = getNextSafeOrderCorrelativo();
-    db.config.correlativoOrden = num + 1;
     order = {
       id_orden: "ORD-" + Date.now(),
-      codigo_orden: formatOrderCode(num),
+      codigo_orden: resolvedCode,
       cliente_id: cli.id_cliente, nombre_cliente: clienteNombre, telefono_cliente: telefono,
-      titulo_trabajo: titulo, categoria, tematica, descripcion,
+      titulo_trabajo: titulo, categoria, tematica: "", descripcion,
       items: JSON.parse(JSON.stringify(tempOrderItems)),
       fecha_ingreso: fechaToma, fecha_toma_pedido: fechaToma, fecha_entrega: fechaEntrega, hora_entrega: horaEntrega,
       prioridad, estado, responsable_id: respId, responsable_nombre: respUser ? respUser.nombre : "",
       precio_venta: precio, monto_abonado: abonoInicial, saldo_pendiente: Math.max(0, round2(precio - abonoInicial)),
       costo_materiales: 0, utilidad_estimada: 0, tiempo_real_min: 0, tiempo_real_seg: 0, inicio_activo_ts: null,
-      materiales_usados: JSON.parse(JSON.stringify(tempOrderBom)),
+      materiales_usados: JSON.parse(JSON.stringify(validBom)),
       fotos_referencia: [...tempOrderRefPhotos],
       videos_enlaces: JSON.parse(JSON.stringify(tempOrderVideosLinks)),
       fotos_finales: [], comprobantes: [], tiempo_sesiones: [], notas: "", ultima_actualizacion: getLocalDateTimeISO()
@@ -3525,7 +3662,7 @@ function saveQuickBomForOrder(orderId) {
   const o = getOrderById(orderId);
   if (!o) return;
   const prevBom = JSON.parse(JSON.stringify(o.materiales_usados || []));
-  o.materiales_usados = JSON.parse(JSON.stringify(tempOrderBom));
+  o.materiales_usados = JSON.parse(JSON.stringify(tempOrderBom.filter((r) => r && r.material_id)));
   syncOrderStockAutomatically(o, prevBom);
   recalcOrderFinancials(o);
   o.ultima_actualizacion = getLocalDateTimeISO();
@@ -3674,7 +3811,6 @@ function openOrderDetailModal(orderId) {
             <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
               <span class="badge ${st.badge}"><i class="fas ${st.icon}"></i> ${escapeHtml(st.label)}</span>
               <span class="badge badge--plum">${escapeHtml(o.categoria)}</span>
-              ${o.tematica ? `<span class="badge badge--berry">${escapeHtml(o.tematica)}</span>` : ""}
               <span class="badge badge--info"><i class="fas fa-stopwatch"></i> ${formatTimerClock(o)}</span>
             </div>
             ${o.estado !== "anulado" ? `
@@ -3799,7 +3935,7 @@ function renderCatalogWorksScreen() {
       </div>
       <div class="page-actions">
         ${hasDemoCatalog ? `<button type="button" class="btn btn--outline btn--sm" onclick="clearDemoCatalogWorks()"><i class="fas fa-broom"></i> Quitar Ejemplos de Prueba</button>` : ""}
-        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías / Temáticas</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías y Unidades</button>
         <button type="button" class="btn btn--berry" onclick="openProductTemplateModal()"><i class="fas fa-plus-circle"></i> Nuevo Trabajo</button>
       </div>
     </div>
@@ -3884,21 +4020,57 @@ function openProductTemplateModal(tplId = null) {
 function renderTemplateBomRows() {
   const box = document.getElementById("tpl-bom-rows");
   if (!box) return;
-  const mats = db.materiales.filter((m) => m.activo !== false);
-  box.innerHTML = !tempTemplateBom.length ? `<div style="font-size:12px; color:var(--text-muted);">Sin insumos base.</div>` : tempTemplateBom.map((r, i) => `
-    <div style="display:grid; grid-template-columns:1fr 100px 34px; gap:8px; margin-top:6px;">
-      <select class="form-select" style="padding:6px 8px; font-size:12.5px;" onchange="tempTemplateBom[${i}].material_id=this.value;">${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === r.material_id ? "selected" : ""}>${escapeHtml(m.nombre)} (${m.unidad})</option>`).join("")}</select>
-      <input type="number" min="0.05" step="0.05" class="form-input mono" style="padding:6px 8px;" value="${r.cantidad}" oninput="tempTemplateBom[${i}].cantidad=Number(this.value)||0;" />
-      <button type="button" class="btn btn--danger btn--xs" onclick="tempTemplateBom.splice(${i},1); renderTemplateBomRows();"><i class="fas fa-trash"></i></button>
-    </div>
-  `).join("");
+  box.innerHTML = !tempTemplateBom.length ? `<div style="font-size:12px; color:var(--text-muted);">Sin insumos base.</div>` : tempTemplateBom.map((r, i) => {
+    const m = r.material_id ? getMaterialById(r.material_id) : null;
+    const label = m ? formatMaterialPickerLabel(m) : "";
+    return `
+      <div style="display:grid; grid-template-columns:1fr 100px 34px; gap:8px; margin-top:6px;">
+        <div class="client-picker-wrap mat-picker-wrap">
+          <input id="tpl-mat-input-${i}" class="form-input" style="padding:6px 10px; font-size:12.5px;" autocomplete="off" placeholder="Escribe código o nombre del insumo..." value="${escapeHtml(label)}" onfocus="openTemplateMaterialPicker(${i}, '')" oninput="openTemplateMaterialPicker(${i}, this.value)" />
+          <div id="tpl-mat-dd-${i}" class="client-picker-dropdown hidden"></div>
+        </div>
+        <input type="number" min="0.05" step="0.05" class="form-input mono" style="padding:6px 8px;" value="${r.cantidad}" oninput="tempTemplateBom[${i}].cantidad=Number(this.value)||0;" />
+        <button type="button" class="btn btn--danger btn--xs" onclick="tempTemplateBom.splice(${i},1); renderTemplateBomRows();"><i class="fas fa-trash"></i></button>
+      </div>
+    `;
+  }).join("");
+}
+
+function openTemplateMaterialPicker(idx, queryText = "") {
+  document.querySelectorAll(".mat-picker-wrap .client-picker-dropdown:not(.hidden)").forEach((el) => {
+    if (el.id !== `tpl-mat-dd-${idx}`) el.classList.add("hidden");
+  });
+  const dd = document.getElementById(`tpl-mat-dd-${idx}`);
+  if (!dd) return;
+  const matches = filterMaterialsByCodeOrName(getActiveMaterialsSorted("contable"), queryText);
+  dd.innerHTML = !matches.length
+    ? `<div style="padding:10px; font-size:12px; color:var(--text-muted); text-align:center;">Sin coincidencias.</div>`
+    : matches.map((m) => `
+      <div class="client-picker-item" onclick="selectTemplateMaterialFromPicker(${idx}, '${escapeHtml(m.id_material)}')">
+        <div><strong>${escapeHtml(m.nombre)}</strong><div style="font-size:11px; color:var(--text-muted);">${m.codigo ? `<span class="mono">${escapeHtml(m.codigo)}</span> · ` : ""}${escapeHtml(m.unidad)}</div></div>
+        <span class="mono" style="font-size:11.5px; color:var(--text-brand);">${fmtUsd(m.costo_unitario)}</span>
+      </div>
+    `).join("");
+  dd.classList.remove("hidden");
+}
+
+function selectTemplateMaterialFromPicker(idx, matId) {
+  const m = getMaterialById(matId);
+  if (!m || !tempTemplateBom[idx]) return;
+  tempTemplateBom[idx].material_id = m.id_material;
+  const inp = document.getElementById(`tpl-mat-input-${idx}`);
+  if (inp) inp.value = formatMaterialPickerLabel(m);
+  document.getElementById(`tpl-mat-dd-${idx}`)?.classList.add("hidden");
 }
 
 function addTemplateBomRow() {
-  const first = db.materiales.find((m) => m.activo !== false);
-  if (!first) return;
-  tempTemplateBom.push({ material_id: first.id_material, cantidad: 1 });
+  const mats = getActiveMaterialsSorted("contable");
+  if (!mats.length) { showToast("Agrega primero materiales en Inventario Contable.", "warn"); return; }
+  tempTemplateBom.push({ material_id: "", cantidad: 1 });
+  const newIdx = tempTemplateBom.length - 1;
   renderTemplateBomRows();
+  const inp = document.getElementById(`tpl-mat-input-${newIdx}`);
+  if (inp) { inp.focus(); openTemplateMaterialPicker(newIdx, ""); }
 }
 
 function saveProductTemplateModal(e, tplId) {
@@ -3911,7 +4083,7 @@ function saveProductTemplateModal(e, tplId) {
     precio_sugerido: round2(document.getElementById("tp-precio").value),
     medidas_default: document.getElementById("tp-medidas").value.trim(),
     descripcion_base: document.getElementById("tp-desc").value.trim(),
-    materiales_base: JSON.parse(JSON.stringify(tempTemplateBom)),
+    materiales_base: JSON.parse(JSON.stringify(tempTemplateBom.filter((r) => r && r.material_id))),
     activo: true
   };
   if (tplId) {
@@ -3940,78 +4112,184 @@ function deleteProductTemplate(tplId) {
 /* ============================================================================
    11. CONTROL DE INVENTARIO + LISTA DE COMPRAS + KARDEX + CONFIGURADOR LISTAS
    ============================================================================ */
-function renderMaterialsScreen() {
-  const q = normalizeText(globalSearchQuery);
-  const lowList = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
-  const shopPending = (db.lista_compras || []).filter((c) => !c.comprado);
-  const totalInvUsd = db.materiales.reduce((s, m) => s + (Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0), 0);
-  const filteredMats = db.materiales.filter((m) => {
-    if (m.activo === false) return false;
-    if (materialsSubTab === "alertas" && Number(m.stock_actual) > Number(m.stock_minimo)) return false;
-    if (materialsCategoryFilter !== "todas" && m.categoria !== materialsCategoryFilter) return false;
-    if (q && !normalizeText(`${m.codigo} ${m.nombre} ${m.categoria} ${m.proveedor}`).includes(q)) return false;
-    return true;
+function getFilteredSortedMaterials() {
+  const effectiveTab = materialsSubTab === "catalogo" ? "contable" : materialsSubTab;
+  let list = [];
+  if (effectiveTab === "contable") {
+    list = getActiveMaterialsSorted("contable");
+  } else if (effectiveTab === "consumibles") {
+    list = getActiveMaterialsSorted("consumible");
+  } else if (effectiveTab === "alertas") {
+    list = getActiveMaterialsSorted("all").filter((m) => Number(m.stock_actual) <= Number(m.stock_minimo));
+  } else {
+    list = getActiveMaterialsSorted("all");
+  }
+  const combinedQuery = (materialsSearchQuery || globalSearchQuery || "").trim();
+  if (combinedQuery) {
+    list = filterMaterialsByCodeOrName(list, combinedQuery);
+  }
+  return list;
+}
+
+function renderMaterialsTableRowsHtml(filteredMats) {
+  const effectiveTab = materialsSubTab === "catalogo" ? "contable" : materialsSubTab;
+  const isConsumableView = effectiveTab === "consumibles";
+  const isAlertsView = effectiveTab === "alertas";
+  const showMoneyCols = isManager(currentUser) && !isConsumableView;
+  const colSpan = showMoneyCols ? 7 : 5;
+  if (!filteredMats.length) {
+    const qTxt = (materialsSearchQuery || globalSearchQuery || "").trim();
+    const emptyMsg = qTxt
+      ? `No se encontraron productos para "<strong>${escapeHtml(qTxt)}</strong>".`
+      : isConsumableView
+        ? `Aún no has cargado consumibles de taller (silicón, tintas, pega, pinturas). Pulsa <strong>"+ Nuevo Consumible"</strong> para empezar.`
+        : isAlertsView
+          ? `¡Excelente! No tienes materiales por debajo del stock mínimo.`
+          : `Tu Inventario Contable está vacío. Pulsa <strong>"+ Nuevo Material"</strong> para agregar tus insumos.`;
+    return `<tr><td colspan="${colSpan}" style="text-align:center; padding:28px; color:var(--text-muted);">${emptyMsg}</td></tr>`;
+  }
+  return filteredMats.map((m) => {
+    const isLow = Number(m.stock_actual) <= Number(m.stock_minimo);
+    const invType = getMaterialInventoryType(m);
+    const typePill = isAlertsView
+      ? `<span class="badge ${invType === "consumible" ? "badge--info" : "badge--plum"}" style="margin-left:6px; font-size:10px;">${invType === "consumible" ? "Consumible" : "Contable"}</span>`
+      : "";
+    return `
+      <tr>
+        <td>
+          <strong>${escapeHtml(m.nombre)}</strong>${typePill}
+          <div style="font-size:11px; color:var(--text-muted);">${m.codigo ? `<span class="mono" style="font-weight:700; color:var(--text-brand);">${escapeHtml(m.codigo)}</span>` : ""} ${m.presentacion_compra ? `${m.codigo ? "· " : ""}${escapeHtml(m.presentacion_compra)}` : ""}${isConsumableView && Number(m.costo_unitario) > 0 ? ` · Ref: ${fmtUsd(m.costo_unitario)}` : ""}</div>
+        </td>
+        <td class="mono" style="font-weight:800; color:${isLow ? "#dc2626" : "#10b981"};">${m.stock_actual} ${escapeHtml(m.unidad)}</td>
+        <td class="mono" style="color:var(--text-muted);">${m.stock_minimo}</td>
+        ${showMoneyCols ? `<td class="mono">${fmtUsd(m.costo_unitario)}</td><td class="mono">${fmtUsd(round2(m.stock_actual * m.costo_unitario))}</td>` : ""}
+        <td style="font-size:12px;">${escapeHtml(m.ubicacion || "—")}</td>
+        <td>
+          <div style="display:flex; gap:5px; flex-wrap:nowrap;">
+            <button type="button" class="btn btn--berry btn--xs" onclick="openMaterialExitModal('${m.id_material}')" title="Salida Manual / Descontar sin orden"><i class="fas fa-minus"></i></button>
+            <button type="button" class="btn btn--warning btn--xs" onclick="addMaterialToShoppingList('${m.id_material}')" title="Agregar a Lista de Compras"><i class="fas fa-cart-plus"></i></button>
+            ${isManager(currentUser) ? `
+              <button type="button" class="btn btn--success btn--xs" onclick="openMaterialRestockModal('${m.id_material}')" title="Entrada / Compra"><i class="fas fa-plus"></i></button>
+              <button type="button" class="btn btn--outline btn--xs" onclick="openMaterialModal('${m.id_material}')" title="Editar"><i class="fas fa-pen"></i></button>
+            ` : ""}
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function handleMaterialsSearchInput(val) {
+  materialsSearchQuery = String(val || "");
+  const clearBtn = document.getElementById("materials-search-clear");
+  if (clearBtn) clearBtn.classList.toggle("hidden", !materialsSearchQuery.trim());
+  const tbody = document.getElementById("materials-table-tbody");
+  if (tbody) tbody.innerHTML = renderMaterialsTableRowsHtml(getFilteredSortedMaterials());
+}
+
+function clearMaterialsSearch() {
+  materialsSearchQuery = "";
+  const inp = document.getElementById("materials-search-input");
+  if (inp) { inp.value = ""; inp.focus(); }
+  handleMaterialsSearchInput("");
+}
+
+function openConsumablesReservePercentModal() {
+  const stats = getConsumablesReserveStats();
+  Swal.fire({
+    icon: "info",
+    title: "Fondo de Reposición de Consumibles",
+    html: `<p style="font-size:13px; text-align:left; line-height:1.5; margin-bottom:10px;">Define qué porcentaje de tus ventas se aparta automáticamente para reponer consumibles de taller (silicón, tintas, pega, pinturas) sin mezclarlos con el inventario contable.</p><label style="font-weight:700; font-size:12.5px; display:block; text-align:left;">Porcentaje de ventas (%):</label>`,
+    input: "number",
+    inputValue: stats.pct,
+    inputAttributes: { min: "0", max: "50", step: "0.5" },
+    showCancelButton: true,
+    confirmButtonColor: "#542b5e",
+    cancelButtonText: "Cancelar",
+    confirmButtonText: "Guardar %"
+  }).then((res) => {
+    if (!res.isConfirmed) return;
+    const val = Math.max(0, Math.min(50, round2(Number(res.value) || 0)));
+    db.config.porcentaje_consumibles = val;
+    saveDatabase(true, `Porcentaje fondo consumibles -> ${val}%`);
+    renderApp();
+    showToast(`Fondo de consumibles configurado en ${val}% de las ventas.`, "ok");
   });
+}
+
+function renderMaterialsScreen() {
+  if (materialsSubTab === "catalogo") materialsSubTab = "contable";
+  const contableMats = getActiveMaterialsSorted("contable");
+  const consumableMats = getActiveMaterialsSorted("consumible");
+  const lowList = getActiveMaterialsSorted("all").filter((m) => Number(m.stock_actual) <= Number(m.stock_minimo));
+  const shopPending = (db.lista_compras || []).filter((c) => !c.comprado);
+  const contableCapitalUsd = round2(contableMats.reduce((s, m) => s + (Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0), 0));
+  const consStats = getConsumablesReserveStats();
+  const filteredMats = getFilteredSortedMaterials();
+  const isConsumableView = materialsSubTab === "consumibles";
+  const showMoneyCols = isManager(currentUser) && !isConsumableView;
 
   return `
     <div class="page-header">
-      <div><h1 class="page-title"><i class="fas fa-boxes-stacked"></i> Control de Inventario</h1><p class="page-subtitle">Stock de materiales, descuento automático en órdenes, lista de compras y Kardex</p></div>
+      <div><h1 class="page-title"><i class="fas fa-boxes-stacked"></i> Control de Inventario (A–Z)</h1><p class="page-subtitle">Inventario Contable (por pedido) + Consumibles de Taller (stock mínimo) · Salida manual sin orden y Kardex</p></div>
       <div class="page-actions">
+        <button type="button" class="btn btn--outline btn--sm" onclick="openMaterialExitModal()"><i class="fas fa-minus-circle" style="color:#92365e;"></i> Salida Manual</button>
         ${isManager(currentUser) ? `
-          <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías</button>
           <button type="button" class="btn btn--plum btn--sm" onclick="openMaterialRestockModal()"><i class="fas fa-cart-plus"></i> Comprar / Reponer</button>
-          <button type="button" class="btn btn--berry btn--sm" onclick="openMaterialModal()"><i class="fas fa-plus-circle"></i> Nuevo Material</button>
+          <button type="button" class="btn btn--berry btn--sm" onclick="openMaterialModal(null, '${isConsumableView ? "consumible" : "contable"}')"><i class="fas fa-plus-circle"></i> ${isConsumableView ? "Nuevo Consumible" : "Nuevo Material"}</button>
         ` : ""}
       </div>
     </div>
 
     <div class="kpi-grid">
-      <div class="kpi-card" style="--kpi-accent:#542b5e;"><div class="kpi-icon"><i class="fas fa-boxes-stacked"></i></div><div><div class="kpi-label">Insumos</div><div class="kpi-value">${db.materiales.filter((m) => m.activo !== false).length}</div></div></div>
-      <div class="kpi-card" style="--kpi-accent:#d97706; cursor:pointer;" onclick="materialsSubTab='alertas'; renderApp();"><div class="kpi-icon"><i class="fas fa-triangle-exclamation"></i></div><div><div class="kpi-label">Stock Bajo</div><div class="kpi-value">${lowList.length}</div></div></div>
-      <div class="kpi-card" style="--kpi-accent:#f59e0b; cursor:pointer;" onclick="materialsSubTab='compras'; renderApp();"><div class="kpi-icon"><i class="fas fa-cart-shopping"></i></div><div><div class="kpi-label">Lista de Compras</div><div class="kpi-value">${shopPending.length}</div></div></div>
-      ${isManager(currentUser) ? `<div class="kpi-card" style="--kpi-accent:#059669;"><div class="kpi-icon"><i class="fas fa-dollar-sign"></i></div><div><div class="kpi-label">Valor en Stock</div><div class="kpi-value">${fmtUsd(totalInvUsd)}</div><div class="kpi-sub">${fmtBs(totalInvUsd)}</div></div></div>` : ""}
+      <div class="kpi-card" style="--kpi-accent:#542b5e; cursor:pointer;" onclick="materialsSubTab='contable'; renderApp();"><div class="kpi-icon"><i class="fas fa-boxes-stacked"></i></div><div><div class="kpi-label">Inv. Contable (${contableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(contableCapitalUsd) : `${contableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Capital en mercancía · ${fmtBs(contableCapitalUsd)}` : "Descuento por pedido"}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#0284c7; cursor:pointer;" onclick="materialsSubTab='consumibles'; renderApp();"><div class="kpi-icon"><i class="fas fa-bottle-droplet"></i></div><div><div class="kpi-label">Consumibles (${consumableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(consStats.available) : `${consumableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Fondo ${consStats.pct}% ventas (${fmtUsd(consStats.accrued)} - ${fmtUsd(consStats.spent)})` : "Control por stock mínimo"}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#d97706; cursor:pointer;" onclick="materialsSubTab='alertas'; renderApp();"><div class="kpi-icon"><i class="fas fa-triangle-exclamation"></i></div><div><div class="kpi-label">Stock Bajo</div><div class="kpi-value">${lowList.length}</div><div class="kpi-sub">Alertas de reposición</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#f59e0b; cursor:pointer;" onclick="materialsSubTab='compras'; renderApp();"><div class="kpi-icon"><i class="fas fa-cart-shopping"></i></div><div><div class="kpi-label">Lista de Compras</div><div class="kpi-value">${shopPending.length}</div><div class="kpi-sub">Pendientes por comprar</div></div></div>
     </div>
 
     <div class="filter-bar">
-      <button type="button" class="pill-tab ${materialsSubTab === "catalogo" ? "active" : ""}" onclick="materialsSubTab='catalogo'; renderApp();">Inventario General</button>
+      <button type="button" class="pill-tab ${materialsSubTab === "contable" ? "active" : ""}" onclick="materialsSubTab='contable'; renderApp();"><i class="fas fa-boxes-stacked"></i> Inv. Contable (${contableMats.length})</button>
+      <button type="button" class="pill-tab ${materialsSubTab === "consumibles" ? "active" : ""}" onclick="materialsSubTab='consumibles'; renderApp();"><i class="fas fa-bottle-droplet"></i> Consumibles Taller (${consumableMats.length})</button>
       <button type="button" class="pill-tab ${materialsSubTab === "alertas" ? "active" : ""}" onclick="materialsSubTab='alertas'; renderApp();">Stock Bajo (${lowList.length})</button>
-      <button type="button" class="pill-tab ${materialsSubTab === "compras" ? "active" : ""}" onclick="materialsSubTab='compras'; renderApp();"><i class="fas fa-cart-shopping"></i> Lista de Compras (${shopPending.length})</button>
+      <button type="button" class="pill-tab ${materialsSubTab === "compras" ? "active" : ""}" onclick="materialsSubTab='compras'; renderApp();"><i class="fas fa-cart-shopping"></i> Compras (${shopPending.length})</button>
       <button type="button" class="pill-tab ${materialsSubTab === "kardex" ? "active" : ""}" onclick="materialsSubTab='kardex'; renderApp();">Kardex (${db.movimientos_materiales.length})</button>
-      ${(materialsSubTab === "catalogo" || materialsSubTab === "alertas") ? `
-        <select class="form-select" style="width:auto; margin-left:auto;" onchange="materialsCategoryFilter=this.value; renderApp();">
-          <option value="todas">Todas las categorías</option>
-          ${getWorkCategories().map((c) => `<option value="${escapeHtml(c)}" ${materialsCategoryFilter === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
-        </select>
+      ${(materialsSubTab === "contable" || materialsSubTab === "consumibles" || materialsSubTab === "alertas") ? `
+        <div class="inv-search-box">
+          <i class="fas fa-search search-icon"></i>
+          <input
+            type="search"
+            id="materials-search-input"
+            class="inv-search-input"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Buscar producto por código o nombre..."
+            value="${escapeHtml(materialsSearchQuery)}"
+            oninput="handleMaterialsSearchInput(this.value)"
+          />
+          <button type="button" id="materials-search-clear" class="inv-search-clear ${materialsSearchQuery.trim() ? "" : "hidden"}" onclick="clearMaterialsSearch()" title="Limpiar búsqueda">
+            <i class="fas fa-times-circle"></i>
+          </button>
+        </div>
       ` : ""}
     </div>
 
+    ${isConsumableView ? `
+      <div class="alert-banner alert-banner--info" style="margin-bottom:14px;">
+        <div style="font-size:12.5px; line-height:1.45;">
+          <strong><i class="fas fa-bottle-droplet" style="color:#0284c7;"></i> Inventario de Taller / Consumibles (Stock Mínimo):</strong>
+          Pinturas, silicón, pega blanca, tintas. No se descuentan por orden ni se mezclan en el capital contable; usa el botón <strong>➖</strong> cuando se acabe una unidad.
+          ${isManager(currentUser) ? `<div style="margin-top:4px;"><strong>Fondo de Reposición (${consStats.pct}% de ventas):</strong> Apartado <span class="mono">${fmtUsd(consStats.accrued)}</span> · Gastado <span class="mono">${fmtUsd(consStats.spent)}</span> · Disponible <strong class="mono" style="color:${consStats.available >= 0 ? "#059669" : "#dc2626"};">${fmtUsd(consStats.available)}</strong></div>` : ""}
+        </div>
+        ${isManager(currentUser) ? `<button type="button" class="btn btn--outline btn--sm" onclick="openConsumablesReservePercentModal()"><i class="fas fa-percent"></i> Ajustar ${consStats.pct}%</button>` : ""}
+      </div>
+    ` : ""}
+
     ${materialsSubTab === "kardex" ? renderMaterialsKardexTable() : materialsSubTab === "compras" ? renderShoppingListTab() : `
       <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
-        <thead><tr><th>Material</th><th>Categoría</th><th>Stock</th><th>Mínimo</th>${isManager(currentUser) ? `<th>Costo Unit.</th><th>Valor</th>` : ""}<th>Ubicación</th><th>Acciones</th></tr></thead>
-        <tbody>
-          ${filteredMats.map((m) => {
-            const isLow = Number(m.stock_actual) <= Number(m.stock_minimo);
-            return `
-              <tr>
-                <td><strong>${escapeHtml(m.nombre)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(m.codigo || "")} ${m.presentacion_compra ? `· ${escapeHtml(m.presentacion_compra)}` : ""}</div></td>
-                <td><span class="badge badge--plum">${escapeHtml(m.categoria)}</span></td>
-                <td class="mono" style="font-weight:800; color:${isLow ? "#dc2626" : "#10b981"};">${m.stock_actual} ${escapeHtml(m.unidad)}</td>
-                <td class="mono" style="color:var(--text-muted);">${m.stock_minimo}</td>
-                ${isManager(currentUser) ? `<td class="mono">${fmtUsd(m.costo_unitario)}</td><td class="mono">${fmtUsd(round2(m.stock_actual * m.costo_unitario))}</td>` : ""}
-                <td style="font-size:12px;">${escapeHtml(m.ubicacion || "—")}</td>
-                <td>
-                  <div style="display:flex; gap:5px;">
-                    <button type="button" class="btn btn--warning btn--xs" onclick="addMaterialToShoppingList('${m.id_material}')" title="Agregar a Lista de Compras"><i class="fas fa-cart-plus"></i></button>
-                    ${isManager(currentUser) ? `
-                      <button type="button" class="btn btn--success btn--xs" onclick="openMaterialRestockModal('${m.id_material}')" title="Entrada / Compra"><i class="fas fa-plus"></i></button>
-                      <button type="button" class="btn btn--outline btn--xs" onclick="openMaterialAdjustModal('${m.id_material}')" title="Merma / Ajuste"><i class="fas fa-sliders"></i></button>
-                      <button type="button" class="btn btn--outline btn--xs" onclick="openMaterialModal('${m.id_material}')" title="Editar"><i class="fas fa-pen"></i></button>
-                    ` : `<button type="button" class="btn btn--outline btn--xs" onclick="openMaterialAdjustModal('${m.id_material}')">Merma</button>`}
-                  </div>
-                </td>
-              </tr>
-            `;
-          }).join("")}
+        <thead><tr><th>${isConsumableView ? "Consumible de Taller (A–Z)" : "Material (A–Z)"}</th><th>Stock</th><th>Mínimo</th>${showMoneyCols ? `<th>Costo Unit.</th><th>Valor</th>` : ""}<th>Ubicación</th><th>Acciones</th></tr></thead>
+        <tbody id="materials-table-tbody">
+          ${renderMaterialsTableRowsHtml(filteredMats)}
         </tbody>
       </table></div></div>
     `}
@@ -4087,7 +4365,7 @@ function autoPopulateShoppingListFromLowStock() {
 }
 
 function openAddCustomShoppingItemModal() {
-  const mats = db.materiales.filter((m) => m.activo !== false);
+  const mats = getActiveMaterialsSorted();
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box modal-box--sm">
@@ -4151,7 +4429,9 @@ function markShoppingItemPurchasedAndRestock(compraId) {
     }
     if (document.getElementById("sw-buy-fin")?.checked && paid > 0 && isManager(currentUser)) {
       const acc = getBankAccounts()[0];
-      db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: "Compra de Materiales", concepto: `Compra: ${item.cantidad} ${item.unidad} ${item.nombre}`, orden_id: "", codigo_orden: "", monto_usd: paid, monto_bs: round2(paid * (Number(db.config.tasaBcv) || 0)), tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: item.proveedor || "Lista Compras", comprobante_foto: "", registrado_por: currentUser.nombre });
+      const boughtMat = item.material_id ? getMaterialById(item.material_id) : null;
+      const finCat = boughtMat && getMaterialInventoryType(boughtMat) === "consumible" ? "Reposición Consumibles Taller" : "Compra de Materiales";
+      db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra: ${item.cantidad} ${item.unidad} ${item.nombre}`, orden_id: "", codigo_orden: "", monto_usd: paid, monto_bs: round2(paid * (Number(db.config.tasaBcv) || 0)), tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: item.proveedor || "Lista Compras", comprobante_foto: "", registrado_por: currentUser.nombre });
     }
     saveDatabase(true, `Compra ${item.nombre}`);
     renderApp();
@@ -4185,7 +4465,7 @@ function renderMaterialsKardexTable() {
           <tr>
             <td class="mono" style="font-size:11.5px;">${escapeHtml(mv.fecha_hora)}</td>
             <td><strong>${escapeHtml(mv.material_nombre)}</strong></td>
-            <td><span class="badge ${mv.cantidad >= 0 ? "badge--ok" : "badge--berry"}">${mv.tipo === "compra" ? "Compra" : mv.tipo === "devolucion_orden" ? "Devolución" : mv.tipo === "consumo_orden" ? "Uso Orden" : "Merma"}</span></td>
+            <td><span class="badge ${mv.cantidad >= 0 ? "badge--ok" : mv.tipo === "salida_manual" ? "badge--warn" : "badge--berry"}">${mv.tipo === "compra" ? "Compra" : mv.tipo === "devolucion_orden" ? "Devolución" : mv.tipo === "consumo_orden" ? "Uso Orden" : mv.tipo === "salida_manual" ? "Salida Manual" : mv.tipo === "ajuste" ? "Ajuste" : "Merma"}</span></td>
             <td class="mono" style="font-weight:800; color:${mv.cantidad >= 0 ? "#10b981" : "#dc2626"};">${mv.cantidad > 0 ? "+" : ""}${mv.cantidad} ${escapeHtml(mv.unidad)}</td>
             <td class="mono">${fmtUsd(mv.costo_total)}</td>
             <td style="font-size:12px;">${mv.codigo_orden ? `<span class="order-code-tag">#${escapeHtml(mv.codigo_orden)}</span> ` : ""}${escapeHtml(mv.motivo)}</td>
@@ -4197,27 +4477,34 @@ function renderMaterialsKardexTable() {
   `;
 }
 
-function openMaterialModal(matId = null) {
+function openMaterialModal(matId = null, defaultInvType = null) {
   const m = matId ? getMaterialById(matId) : null;
+  const invType = m ? getMaterialInventoryType(m) : (defaultInvType === "consumible" ? "consumible" : "contable");
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box">
-        <div class="modal-header"><h3><i class="fas fa-boxes-stacked"></i> ${m ? "Editar Material" : "Nuevo Material"}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-header"><h3><i class="fas ${invType === "consumible" ? "fa-bottle-droplet" : "fa-boxes-stacked"}"></i> ${m ? "Editar Material" : (invType === "consumible" ? "Nuevo Consumible de Taller" : "Nuevo Material Contable")}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="mat-form" class="modal-body" onsubmit="saveMaterialFromModal(event, '${m ? m.id_material : ""}')">
           <div class="form-grid">
-            <div class="form-field"><label>Nombre *</label><input id="mat-nombre" class="form-input" required value="${escapeHtml(m ? m.nombre : "")}" /></div>
-            <div class="form-field"><label>Código</label><input id="mat-codigo" class="form-input mono" value="${escapeHtml(m ? m.codigo : "")}" /></div>
-            <div class="form-field"><label>Categoría</label><select id="mat-categoria" class="form-select">${getWorkCategories().map((c) => `<option value="${escapeHtml(c)}" ${(m && m.categoria === c) ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}</select></div>
+            <div class="form-field form-field--full">
+              <label>Tipo de Inventario *</label>
+              <select id="mat-inv-type" class="form-select" onchange="toggleMaterialTypeModalHint()">
+                <option value="contable" ${invType === "contable" ? "selected" : ""}>📦 Inventario Contable (Descuento por pedido / aparece en órdenes)</option>
+                <option value="consumible" ${invType === "consumible" ? "selected" : ""}>🧴 Consumible de Taller (Silicón, tintas, pega · Control por stock mínimo, no aparece en factura)</option>
+              </select>
+            </div>
+            <div class="form-field form-field--full"><label>Nombre del Material *</label><input id="mat-nombre" class="form-input" required placeholder="Ej: Cartulina Opalina 200g / Silicón líquido" value="${escapeHtml(m ? m.nombre : "")}" /></div>
+            <div class="form-field"><label>Código</label><input id="mat-codigo" class="form-input mono" placeholder="Ej: PF-200 / CONS-SIL" value="${escapeHtml(m ? m.codigo : "")}" /></div>
             <div class="form-field"><label>Unidad</label><select id="mat-unidad" class="form-select">${getMaterialUnits().map((u) => `<option value="${escapeHtml(u)}" ${(m && m.unidad === u) ? "selected" : ""}>${escapeHtml(u)}</option>`).join("")}</select></div>
             <div class="form-field"><label>Stock Actual</label><input id="mat-stock" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_actual : 0}" /></div>
-            <div class="form-field"><label>Stock Mínimo</label><input id="mat-min" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_minimo : 5}" /></div>
+            <div class="form-field"><label>Stock Mínimo (Alerta)</label><input id="mat-min" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_minimo : 5}" /></div>
           </div>
-          <div class="mat-bom-box">
-            <strong style="color:var(--text-brand); font-size:12.5px;"><i class="fas fa-calculator"></i> Calculadora de Costo Unitario</strong>
+          <div id="mat-cost-box" class="mat-bom-box">
+            <strong style="color:var(--text-brand); font-size:12.5px;"><i class="fas fa-calculator"></i> Calculadora de Costo Unitario <span id="mat-cost-opt-tag" style="font-weight:600; font-size:11px; color:var(--text-muted);">${invType === "consumible" ? "(Referencia opcional para consumibles)" : ""}</span></strong>
             <div class="form-grid form-grid--3">
               <div class="form-field"><label>Costo Paquete/Rollo ($)</label><input id="calc-pack-cost" type="number" min="0" step="0.01" class="form-input mono" oninput="calcUnitMaterialCost()" /></div>
-              <div class="form-field"><label>Trae (hojas/m)</label><input id="calc-pack-qty" type="number" min="0.01" step="0.01" class="form-input mono" oninput="calcUnitMaterialCost()" /></div>
-              <div class="form-field"><label>Costo Unitario ($) *</label><input id="mat-costo" type="number" min="0" step="0.001" required class="form-input mono" value="${m ? m.costo_unitario : 0}" /></div>
+              <div class="form-field"><label>Trae (hojas/m/und)</label><input id="calc-pack-qty" type="number" min="0.01" step="0.01" class="form-input mono" oninput="calcUnitMaterialCost()" /></div>
+              <div class="form-field"><label>Costo Unitario ($)</label><input id="mat-costo" type="number" min="0" step="0.001" class="form-input mono" value="${m ? m.costo_unitario : 0}" /></div>
             </div>
           </div>
           <div class="form-grid">
@@ -4236,6 +4523,12 @@ function openMaterialModal(matId = null) {
   `);
 }
 
+function toggleMaterialTypeModalHint() {
+  const t = document.getElementById("mat-inv-type")?.value || "contable";
+  const tag = document.getElementById("mat-cost-opt-tag");
+  if (tag) tag.textContent = t === "consumible" ? "(Referencia opcional para consumibles)" : "";
+}
+
 function calcUnitMaterialCost() {
   const c = Number(document.getElementById("calc-pack-cost")?.value || 0);
   const q = Number(document.getElementById("calc-pack-qty")?.value || 0);
@@ -4244,15 +4537,25 @@ function calcUnitMaterialCost() {
 
 function saveMaterialFromModal(e, matId) {
   e.preventDefault();
+  const existingMat = matId ? getMaterialById(matId) : null;
+  const invType = document.getElementById("mat-inv-type")?.value === "consumible" ? "consumible" : "contable";
   const data = {
-    nombre: document.getElementById("mat-nombre").value.trim(), codigo: document.getElementById("mat-codigo").value.trim().toUpperCase(),
-    categoria: document.getElementById("mat-categoria").value, unidad: document.getElementById("mat-unidad").value,
-    stock_actual: Number(document.getElementById("mat-stock").value) || 0, stock_minimo: Number(document.getElementById("mat-min").value) || 0,
-    costo_unitario: Number(document.getElementById("mat-costo").value) || 0, presentacion_compra: document.getElementById("mat-pres").value.trim(),
-    proveedor: document.getElementById("mat-prov").value.trim(), ubicacion: document.getElementById("mat-ubic").value.trim(),
-    notas: document.getElementById("mat-notas").value.trim(), activo: true, ultima_actualizacion: getTodayISO()
+    nombre: document.getElementById("mat-nombre").value.trim(),
+    codigo: document.getElementById("mat-codigo").value.trim().toUpperCase(),
+    tipo_inventario: invType,
+    categoria: invType === "consumible" ? "Consumible Taller" : "Inventario Contable",
+    unidad: document.getElementById("mat-unidad").value,
+    stock_actual: Number(document.getElementById("mat-stock").value) || 0,
+    stock_minimo: Number(document.getElementById("mat-min").value) || 0,
+    costo_unitario: Number(document.getElementById("mat-costo").value) || 0,
+    presentacion_compra: document.getElementById("mat-pres").value.trim(),
+    proveedor: document.getElementById("mat-prov").value.trim(),
+    ubicacion: document.getElementById("mat-ubic").value.trim(),
+    notas: document.getElementById("mat-notas").value.trim(),
+    activo: true,
+    ultima_actualizacion: getTodayISO()
   };
-  if (matId) Object.assign(getMaterialById(matId) || {}, data);
+  if (matId) Object.assign(existingMat || {}, data);
   else db.materiales.unshift({ id_material: "MAT-" + Date.now(), ...data });
   saveDatabase(true, `Material ${data.nombre}`);
   closeModal();
@@ -4271,7 +4574,7 @@ function deleteMaterialWithRecycle(matId) {
 }
 
 function openMaterialRestockModal(preselectId = "") {
-  const mats = db.materiales.filter((m) => m.activo !== false);
+  const mats = getActiveMaterialsSorted();
   if (!mats.length) {
     showToast("Agrega primero un material en Inventario antes de registrar compras.", "warn");
     openMaterialModal();
@@ -4283,7 +4586,7 @@ function openMaterialRestockModal(preselectId = "") {
       <div class="modal-box modal-box--sm">
         <div class="modal-header"><h3><i class="fas fa-cart-plus"></i> Comprar / Reponer Material</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="restock-form" class="modal-body" onsubmit="confirmMaterialRestock(event)">
-          <div class="form-field"><label>Material *</label><select id="res-mat" class="form-select">${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === preselectId ? "selected" : ""}>${escapeHtml(m.nombre)} (${m.stock_actual} ${m.unidad})</option>`).join("")}</select></div>
+          <div class="form-field"><label>Material (A–Z) *</label><select id="res-mat" class="form-select">${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === preselectId ? "selected" : ""}>${escapeHtml(formatMaterialPickerLabel(m))} (${m.stock_actual} ${m.unidad})</option>`).join("")}</select></div>
           <div class="form-grid">
             <div class="form-field"><label>Cantidad *</label><input id="res-qty" type="number" min="0.05" step="0.05" required class="form-input mono" /></div>
             <div class="form-field"><label>Total Pagado ($) *</label><input id="res-total" type="number" min="0" step="0.01" required class="form-input mono" /></div>
@@ -4310,7 +4613,8 @@ function confirmMaterialRestock(e) {
   db.movimientos_materiales.unshift({ id_mov_mat: "MM-" + Date.now(), fecha_hora: getLocalDateTimeISO(), material_id: mat.id_material, material_nombre: mat.nombre, tipo: "compra", cantidad: qty, unidad: mat.unidad, costo_unitario: uCost, costo_total: tot, orden_id: "", codigo_orden: "", motivo: document.getElementById("res-note").value.trim() || "Reposición", usuario_nombre: currentUser.nombre, stock_resultante: mat.stock_actual });
   if (document.getElementById("res-to-finance")?.checked && tot > 0) {
     const acc = getBankAccounts().find((a) => a.id === document.getElementById("res-account").value) || getBankAccounts()[0];
-    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: "Compra de Materiales", concepto: `Compra ${qty} ${mat.unidad} ${mat.nombre}`, orden_id: "", codigo_orden: "", monto_usd: tot, monto_bs: round2(tot * (Number(db.config.tasaBcv) || 0)), tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: document.getElementById("res-note").value.trim() || "Compra", comprobante_foto: "", registrado_por: currentUser.nombre });
+    const finCat = getMaterialInventoryType(mat) === "consumible" ? "Reposición Consumibles Taller" : "Compra de Materiales";
+    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra ${qty} ${mat.unidad} ${mat.nombre}`, orden_id: "", codigo_orden: "", monto_usd: tot, monto_bs: round2(tot * (Number(db.config.tasaBcv) || 0)), tasa_bcv: Number(db.config.tasaBcv) || 0, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: document.getElementById("res-note").value.trim() || "Compra", comprobante_foto: "", registrado_por: currentUser.nombre });
   }
   saveDatabase(true, `Compra ${mat.nombre}`);
   closeModal();
@@ -4318,35 +4622,135 @@ function confirmMaterialRestock(e) {
   showToast(`+${qty} ${mat.unidad} agregados a ${mat.nombre}.`, "ok");
 }
 
-function openMaterialAdjustModal(matId) {
-  const m = getMaterialById(matId);
-  if (!m) return;
-  Swal.fire({
-    title: `Merma / Ajuste: ${m.nombre}`,
-    html: `<div style="text-align:left; font-size:13px;"><label style="font-weight:700;">Cantidad a descontar:</label><input id="sw-adj-q" type="number" min="0.05" step="0.05" value="1" class="swal2-input" style="margin:6px 0; width:100%;" /><label style="font-weight:700;">Motivo:</label><input id="sw-adj-r" class="swal2-input" placeholder="Ej: Error de corte" style="margin:6px 0; width:100%;" /></div>`,
-    showCancelButton: true, confirmButtonColor: "#92365e", confirmButtonText: "Descontar"
-  }).then((r) => {
-    if (!r.isConfirmed) return;
-    const q = Number(document.getElementById("sw-adj-q")?.value || 0);
-    if (q <= 0) return;
-    m.stock_actual = Math.max(0, round2((Number(m.stock_actual) || 0) - q));
-    db.movimientos_materiales.unshift({ id_mov_mat: "MM-" + Date.now(), fecha_hora: getLocalDateTimeISO(), material_id: m.id_material, material_nombre: m.nombre, tipo: "merma", cantidad: -q, unidad: m.unidad, costo_unitario: Number(m.costo_unitario) || 0, costo_total: round2(q * (Number(m.costo_unitario) || 0)), orden_id: "", codigo_orden: "", motivo: document.getElementById("sw-adj-r")?.value.trim() || "Merma", usuario_nombre: currentUser.nombre, stock_resultante: m.stock_actual });
-    saveDatabase(true, `Merma ${m.nombre}`);
-    renderApp();
+function openMaterialExitModal(preselectId = "") {
+  const mats = getActiveMaterialsSorted("all");
+  if (!mats.length) {
+    showToast("No hay materiales en el inventario todavía.", "warn");
+    return;
+  }
+  const selectedMat = (preselectId && getMaterialById(preselectId)) || mats[0];
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header"><h3><i class="fas fa-minus-circle"></i> Salida Manual / Movimiento de Stock</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <form id="mat-exit-form" class="modal-body" onsubmit="confirmMaterialExitModal(event)">
+          <div class="form-field">
+            <label>Material / Consumible (A–Z) *</label>
+            <select id="exit-mat-id" class="form-select" onchange="updateMaterialExitPreview()">
+              ${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === selectedMat.id_material ? "selected" : ""}>${getMaterialInventoryType(m) === "consumible" ? "🧴 " : "📦 "}${escapeHtml(formatMaterialPickerLabel(m))} (${m.stock_actual} ${escapeHtml(m.unidad)})</option>`).join("")}
+            </select>
+          </div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label>Tipo de Movimiento</label>
+              <select id="exit-move-type" class="form-select" onchange="updateMaterialExitPreview()">
+                <option value="salida_manual">📤 Salida Manual (sin orden)</option>
+                <option value="merma">📉 Merma / Daño / Desperdicio</option>
+                <option value="ajuste">🔄 Ajuste Exacto (Fijar stock)</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label id="exit-qty-label">Cantidad a descontar *</label>
+              <input id="exit-qty" type="number" min="0" step="0.05" required class="form-input mono" value="1" oninput="updateMaterialExitPreview()" />
+            </div>
+          </div>
+          <div id="exit-stock-preview" style="padding:10px 12px; border-radius:10px; background:var(--bg-subtle); font-size:12.5px; border:1px solid var(--border-subtle);"></div>
+          <div class="form-field">
+            <label>Motivo / Observación</label>
+            <input id="exit-reason" class="form-input" placeholder="Ej: Se acabó unidad / Uso taller / Venta directa / Muestra" />
+          </div>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button>
+          <button type="submit" form="mat-exit-form" class="btn btn--berry"><i class="fas fa-check"></i> Registrar Movimiento</button>
+        </div>
+      </div>
+    </div>
+  `);
+  updateMaterialExitPreview();
+}
+
+function updateMaterialExitPreview() {
+  const mat = getMaterialById(document.getElementById("exit-mat-id")?.value);
+  const type = document.getElementById("exit-move-type")?.value || "salida_manual";
+  const qty = Math.max(0, Number(document.getElementById("exit-qty")?.value || 0));
+  const lbl = document.getElementById("exit-qty-label");
+  const prev = document.getElementById("exit-stock-preview");
+  if (!mat || !prev) return;
+  if (lbl) lbl.textContent = type === "ajuste" ? `Nuevo stock exacto (${mat.unidad}) *` : `Cantidad a descontar (${mat.unidad}) *`;
+  const cur = Number(mat.stock_actual) || 0;
+  const next = type === "ajuste" ? round2(qty) : Math.max(0, round2(cur - qty));
+  const willBeLow = next <= Number(mat.stock_minimo || 0);
+  prev.innerHTML = `
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+      <span>Stock actual: <strong class="mono">${cur} ${escapeHtml(mat.unidad)}</strong></span>
+      <span>→ Quedará en: <strong class="mono" style="color:${willBeLow ? "#dc2626" : "#10b981"};">${next} ${escapeHtml(mat.unidad)}</strong></span>
+    </div>
+    ${willBeLow ? `<div style="margin-top:5px; font-size:11.5px; color:#d97706; font-weight:700;"><i class="fas fa-triangle-exclamation"></i> Quedará en Stock Bajo (mínimo: ${mat.stock_minimo} ${escapeHtml(mat.unidad)}).</div>` : ""}
+  `;
+}
+
+function confirmMaterialExitModal(e) {
+  e.preventDefault();
+  const mat = getMaterialById(document.getElementById("exit-mat-id")?.value);
+  const type = document.getElementById("exit-move-type")?.value || "salida_manual";
+  const rawVal = Number(document.getElementById("exit-qty")?.value || 0);
+  if (!mat) return;
+  if (type !== "ajuste" && rawVal <= 0) { showToast("Indica una cantidad mayor a 0.", "warn"); return; }
+  if (type === "ajuste" && rawVal < 0) { showToast("El stock no puede ser negativo.", "warn"); return; }
+
+  const cur = Number(mat.stock_actual) || 0;
+  const next = type === "ajuste" ? round2(rawVal) : Math.max(0, round2(cur - rawVal));
+  const delta = round2(next - cur);
+  if (Math.abs(delta) < 0.0001) { showToast("El stock no cambió.", "warn"); return; }
+
+  const defaultReason = type === "ajuste" ? "Ajuste manual de conteo" : type === "merma" ? "Merma / Desperdicio" : "Salida manual sin orden";
+  const reason = (document.getElementById("exit-reason")?.value || "").trim() || defaultReason;
+
+  mat.stock_actual = next;
+  mat.ultima_actualizacion = getTodayISO();
+  db.movimientos_materiales.unshift({
+    id_mov_mat: "MM-" + Date.now(),
+    fecha_hora: getLocalDateTimeISO(),
+    material_id: mat.id_material,
+    material_nombre: mat.nombre,
+    tipo: type,
+    cantidad: delta,
+    unidad: mat.unidad,
+    costo_unitario: Number(mat.costo_unitario) || 0,
+    costo_total: round2(Math.abs(delta) * (Number(mat.costo_unitario) || 0)),
+    orden_id: "",
+    codigo_orden: "",
+    motivo: reason,
+    usuario_nombre: currentUser ? currentUser.nombre : "Sistema",
+    stock_resultante: mat.stock_actual
   });
+
+  saveDatabase(true, `${type === "ajuste" ? "Ajuste" : "Salida"} ${mat.nombre}`);
+  closeModal();
+  renderApp();
+
+  if (mat.stock_actual <= Number(mat.stock_minimo || 0)) {
+    showToast(`⚠️ ${mat.nombre} quedó en ${mat.stock_actual} ${mat.unidad} (Stock Bajo · listo para reponer).`, "warn");
+  } else {
+    showToast(`✅ Movimiento registrado: ${mat.nombre} → ${mat.stock_actual} ${mat.unidad}.`, "ok");
+  }
+}
+
+function openMaterialAdjustModal(matId) {
+  openMaterialExitModal(matId);
 }
 
 function openCustomListsModal() {
-  const cats = getWorkCategories(), themes = getWorkThemes(), units = getMaterialUnits();
+  const cats = getWorkCategories(), units = getMaterialUnits();
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box modal-box--lg">
-        <div class="modal-header"><h3><i class="fas fa-sliders"></i> Categorías, Temáticas y Unidades Editables</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-header"><h3><i class="fas fa-sliders"></i> Categorías de Trabajos y Unidades Editables</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <div class="modal-body">
           ${[
-            { key: "categorias_trabajo", title: "Categorías / Tipos de Trabajo", list: cats, badge: "badge--plum", inp: "cfg-new-cat", ph: "Ej: Sublimación / Acrílico Láser" },
-            { key: "tematicas", title: "Temáticas y Estilos", list: themes, badge: "badge--berry", inp: "cfg-new-theme", ph: "Ej: Princesas / Safari / Navidad" },
-            { key: "unidades_material", title: "Unidades de Medida", list: units, badge: "badge--info", inp: "cfg-new-unit", ph: "Ej: caja / docena / par" }
+            { key: "categorias_trabajo", title: "Categorías / Tipos de Trabajo (Órdenes y Catálogo)", list: cats, badge: "badge--plum", inp: "cfg-new-cat", ph: "Ej: Sublimación / Acrílico Láser" },
+            { key: "unidades_material", title: "Unidades de Medida (Inventario)", list: units, badge: "badge--info", inp: "cfg-new-unit", ph: "Ej: caja / docena / par" }
           ].map((sec) => `
             <div class="mat-bom-box">
               <strong style="color:var(--text-brand);">${sec.title} (${sec.list.length})</strong>
@@ -4727,7 +5131,7 @@ function confirmOrderPayment(orderId) {
 
 function openFinanceMoveModal(tipo = "egreso") {
   const isIng = tipo === "ingreso";
-  const cats = isIng ? ["Venta Directa", "Abono de Pedido", "Diseño", "Otro Ingreso"] : ["Compra de Materiales", "Mantenimiento Máquinas", "Servicios / Local / Internet", "Empaque y Delivery", "Publicidad", "Pago Personal / Apoyo", "Retiro Socias", "Otro Gasto"];
+  const cats = isIng ? ["Venta Directa", "Abono de Pedido", "Diseño", "Otro Ingreso"] : ["Compra de Materiales", "Reposición Consumibles Taller", "Mantenimiento Máquinas", "Servicios / Local / Internet", "Empaque y Delivery", "Publicidad", "Pago Personal / Apoyo", "Retiro Socias", "Otro Gasto"];
   const accs = getBankAccounts();
   window.__tempFinPhoto = "";
   openModalHtml(`
@@ -4938,10 +5342,10 @@ function deleteClientWithRecycle(cid) {
 function renderTeamScreen() {
   return `
     <div class="page-header">
-      <div><h1 class="page-title"><i class="fas fa-users-gear"></i> Equipo y Ajustes del Sistema</h1><p class="page-subtitle">Perfiles, categorías/temáticas, mensajes WhatsApp, correlativo y nube</p></div>
+      <div><h1 class="page-title"><i class="fas fa-users-gear"></i> Equipo y Ajustes del Sistema</h1><p class="page-subtitle">Perfiles, categorías y unidades, mensajes WhatsApp, correlativo y nube</p></div>
       <div class="page-actions">
         <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Mensajes WhatsApp</button>
-        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías / Temáticas</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías y Unidades</button>
         <button type="button" class="btn btn--outline btn--sm" onclick="openCloudSyncModal()"><i class="fas fa-cloud"></i> Sheets / Correlativo</button>
         <button type="button" class="btn btn--berry" onclick="openUserModal()"><i class="fas fa-user-plus"></i> Nuevo Perfil</button>
       </div>
