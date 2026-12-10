@@ -3116,3 +3116,329 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==========================================================================
+   v4.5 — NOTIFICACIONES EN VIVO, TRABAJO EN EQUIPO Y PLANTILLA PROPUESTA WA
+   ========================================================================== */
+@keyframes bcBellRing {
+  0%, 100% { transform: rotate(0deg); }
+  15%, 45% { transform: rotate(16deg); }
+  30%, 60% { transform: rotate(-14deg); }
+  75% { transform: rotate(8deg); }
+}
+
+.bell-ringing {
+  animation: bcBellRing 0.75s ease-in-out 2;
+  color: var(--bc-berry) !important;
+}
+
+.notif-dropdown-toolbar {
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.notif-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.notif-action-btn:hover {
+  border-color: var(--bc-berry);
+  color: var(--bc-berry);
+}
+
+.notif-action-btn--primary {
+  background: var(--bc-berry);
+  border-color: var(--bc-berry);
+  color: #fff;
+}
+
+.notif-action-btn--primary:hover {
+  background: var(--bc-plum);
+  border-color: var(--bc-plum);
+  color: #fff;
+}
+
+.notif-push-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.notif-push-pill--ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.notif-push-pill--warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+.notif-item--bitacora {
+  border-left: 3px solid var(--bc-berry);
+}
+
+.live-activity-banner {
+  position: fixed;
+  top: 74px;
+  right: 18px;
+  z-index: 270000;
+  width: min(390px, calc(100vw - 24px));
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: var(--bg-elevated);
+  border: 1.5px solid var(--bc-berry);
+  box-shadow: 0 14px 36px rgba(45, 22, 54, 0.25);
+  animation: fadeInUp 0.22s ease;
+}
+
+.live-activity-banner__icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 15px;
+}
+
+.live-activity-banner__body {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.live-activity-banner__title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--text-brand);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.live-activity-banner__msg {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.live-activity-banner__cta {
+  margin-top: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--bc-berry);
+}
+
+.live-activity-banner__close {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+/* Selector multi-persona (Trabajo en Equipo) */
+.team-picker-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.team-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 7px;
+}
+
+.team-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 12px;
+  border: 1.5px solid var(--border-color);
+  background: var(--bg-card);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  user-select: none;
+}
+
+.team-chip input[type="checkbox"] {
+  display: none;
+}
+
+.team-chip:hover {
+  border-color: var(--bc-orchid);
+}
+
+.team-chip.is-selected {
+  background: var(--bc-lilac-bg);
+  border-color: var(--bc-berry);
+  box-shadow: 0 0 0 2px rgba(146, 54, 94, 0.14);
+}
+
+.team-chip-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--bc-plum);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.team-chip.is-selected .team-chip-avatar {
+  background: var(--bc-berry);
+}
+
+.team-chip-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.team-chip-meta strong {
+  font-size: 12px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.team-chip-meta small {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.team-chip-check {
+  font-size: 12px;
+  color: var(--bc-berry);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.team-chip.is-selected .team-chip-check {
+  opacity: 1;
+}
+
+.team-picker-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Panel Imagen de Propuesta en Modal WhatsApp */
+.wa-proposal-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(162, 28, 175, 0.06), rgba(84, 43, 94, 0.05));
+  border: 1.5px solid rgba(162, 28, 175, 0.28);
+}
+
+.wa-proposal-preview-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 11px;
+  border: 1.5px dashed var(--border-color);
+  background: var(--bg-card);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.wa-proposal-preview-filled {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1.5px solid rgba(162, 28, 175, 0.32);
+  background: var(--bg-card);
+}
+
+.wa-proposal-preview-filled img {
+  width: 78px;
+  height: 78px;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 1.5px solid var(--border-color);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.wa-proposal-thumbs {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.wa-proposal-thumb {
+  width: 52px;
+  height: 52px;
+  object-fit: cover;
+  border-radius: 9px;
+  border: 1.5px solid var(--border-color);
+  cursor: pointer;
+  transition: transform 0.15s ease, border-color 0.15s ease;
+}
+
+.wa-proposal-thumb:hover {
+  transform: scale(1.06);
+  border-color: var(--bc-berry);
+}
+
+@media (max-width: 720px) {
+  .live-activity-banner {
+    top: 66px;
+    right: 10px;
+    left: 10px;
+    width: auto;
+  }
+  .team-picker-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
