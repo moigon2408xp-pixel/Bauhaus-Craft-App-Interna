@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bauhaus-craft-v4.4';
+const CACHE_NAME = 'bauhaus-craft-v4.5';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -30,6 +30,26 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.action === 'skipWaiting') {
     self.skipWaiting();
   }
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const orderId = (event.notification && event.notification.data && event.notification.data.orderId) || '';
+  const targetUrl = (event.notification && event.notification.data && event.notification.data.url) || './';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
+      for (const client of clientsList) {
+        if ('focus' in client) {
+          client.focus();
+          if (orderId) {
+            try { client.postMessage({ action: 'open_order_bitacora', orderId }); } catch (e) {}
+          }
+          return;
+        }
+      }
+      if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
+    })
+  );
 });
 
 self.addEventListener('fetch', (event) => {
