@@ -71,6 +71,10 @@ const DEFAULT_THEMES = [
 ];
 
 const DEFAULT_MATERIAL_UNITS = ["hoja", "pliego", "metro", "cm", "unidad", "pieza", "lámina", "paquete", "rollo", "ml"];
+const CONSUMABLE_SUBCATEGORIES = [
+  "Insumos consumibles",
+  "Desgaste de herramientas/Equipos"
+];
 
 const DELIVERY_TIME_BLOCKS = [
   "Por acordar",
@@ -122,6 +126,7 @@ let ordersCategoryFilter = "todas";
 let ordersAssigneeFilter = "todos";
 let myTrayFilter = "activos";
 let materialsSubTab = "contable"; // 'contable' | 'consumibles' | 'alertas' | 'compras' | 'kardex'
+let consumablesCatFilter = "todas"; // 'todas' | 'Insumos consumibles' | 'Desgaste de herramientas/Equipos'
 let materialsSearchQuery = "";
 let financesSubTab = "diario"; // 'diario' | 'cobrar' | 'pagar' | 'rentabilidad'
 let ledgerSearchQuery = "";
@@ -3303,38 +3308,38 @@ function openOrderModal(orderId = null, prefillObj = null) {
               </div>
             </div>
 
-            <!-- PASO 2: INSUMOS / CONSUMIBLES -->
+            <!-- PASO 2: INSUMOS Y DESGASTE -->
             <div class="quote-step-card">
               <div class="quote-step-head">
                 <div class="quote-step-title">
                   <span class="quote-step-num">2</span>
                   <div>
-                    <strong>Insumos y Consumibles</strong>
-                    <div style="font-size:11px; color:var(--text-muted);">Silicón, tintas, pega, pinturas — elige porcentaje sobre Materiales Directos o monto fijo ($).</div>
+                    <strong>% Insumos y Desgaste</strong>
+                    <div style="font-size:11px; color:var(--text-muted);">Cubre insumos consumibles (silicón, tintas, pega) y desgaste de herramientas/equipos (cuchillas, tapetes).</div>
                   </div>
                 </div>
                 <div class="quote-mode-pills">
                   <input type="hidden" id="ord-cons-mode" value="${initConsMode}" />
-                  <button type="button" id="qc-cons-mode-pct" class="quote-mode-pill ${initConsMode === "pct" ? "active" : ""}" onclick="setQuoteConsMode('pct')">% s/ Materiales</button>
+                  <button type="button" id="qc-cons-mode-pct" class="quote-mode-pill ${initConsMode === "pct" ? "active" : ""}" onclick="setQuoteConsMode('pct')">% Insumos y Desgaste</button>
                   <button type="button" id="qc-cons-mode-monto" class="quote-mode-pill ${initConsMode === "monto" ? "active" : ""}" onclick="setQuoteConsMode('monto')">$ Monto Fijo</button>
                 </div>
               </div>
               <div class="quote-step-inline">
                 <div id="qc-cons-pct-wrap" class="quote-inline-input ${initConsMode === "pct" ? "" : "hidden"}">
-                  <label style="font-size:12px; font-weight:700;">Porcentaje (%):</label>
+                  <label style="font-size:12px; font-weight:700;">% Insumos y Desgaste:</label>
                   <input id="ord-pct-consumibles" type="number" min="0" max="100" step="0.5" class="form-input mono" style="width:92px; padding:6px 9px; font-weight:800;" value="${initConsPct}" oninput="updateOrderQuoteCalculator(true)" />
-                  <span style="font-size:12px; color:var(--text-muted);">% de Materiales Directos</span>
+                  <span style="font-size:12px; color:var(--text-muted);">% s/ Materiales Directos</span>
                 </div>
                 <div id="qc-cons-monto-wrap" class="quote-inline-input ${initConsMode === "monto" ? "" : "hidden"}">
                   <label style="font-size:12px; font-weight:700;">Monto Fijo ($ USD):</label>
                   <input id="ord-cons-monto-fijo" type="number" min="0" step="0.01" class="form-input mono" style="width:110px; padding:6px 9px; font-weight:800;" value="${initConsMonto > 0 ? initConsMonto.toFixed(2) : ""}" placeholder="0.00" oninput="updateOrderQuoteCalculator(true)" />
                 </div>
                 <div class="mono" style="margin-left:auto; text-align:right; font-size:12.5px;">
-                  <span style="color:var(--text-muted);">Insumos:</span> <strong id="qc-cons-subtotal" style="color:#0284c7;">+$0.00</strong>
+                  <span style="color:var(--text-muted);">Insumos y Desgaste:</span> <strong id="qc-cons-subtotal" style="color:#0284c7;">+$0.00</strong>
                 </div>
               </div>
               <div class="quote-step-subtotal quote-step-subtotal--cost">
-                <span><i class="fas fa-receipt"></i> Costo Total de Producción (Mat. Directos + Insumos):</span>
+                <span><i class="fas fa-receipt"></i> Costo Total de Producción (Mat. Directos + Insumos y Desgaste):</span>
                 <strong id="qc-total-cost" class="mono">$0.00</strong>
               </div>
             </div>
@@ -3603,8 +3608,16 @@ function getMaterialInventoryType(m) {
   if (!m) return "contable";
   if (m.tipo_inventario === "consumible") return "consumible";
   const cat = normalizeText(m.categoria || "");
-  if (cat.includes("consumible")) return "consumible";
+  if (cat.includes("consumible") || cat.includes("desgaste") || cat.includes("herramienta")) return "consumible";
   return "contable";
+}
+
+function getConsumableSubcategory(m) {
+  const cat = normalizeText((m && m.categoria) || "");
+  if (cat.includes("desgaste") || cat.includes("herramienta") || cat.includes("equipo")) {
+    return "Desgaste de herramientas/Equipos";
+  }
+  return "Insumos consumibles";
 }
 
 function getConsumablesReserveStats() {
@@ -3821,7 +3834,7 @@ function updateOrderQuoteCalculator(syncToPrice = true) {
     const consRes = round2(costoMat * (consPct / 100));
     const util = round2(precio - costoMat - consRes);
     const pct = precio > 0 ? Math.round((util / precio) * 100) : 0;
-    el.innerHTML = `Mat. Directos: <span style="color:#d97706;">${fmtUsd(costoMat)}</span> · Fondo Insumos (${consPct}%): <span style="color:#0284c7;">−${fmtUsd(consRes)}</span> · Utilidad Neta: <span style="color:${util >= 0 ? "#10b981" : "#dc2626"};">${fmtUsd(util)} (${pct}%)</span>`;
+    el.innerHTML = `Mat. Directos: <span style="color:#d97706;">${fmtUsd(costoMat)}</span> · % Insumos y Desgaste (${consPct}%): <span style="color:#0284c7;">−${fmtUsd(consRes)}</span> · Utilidad Neta: <span style="color:${util >= 0 ? "#10b981" : "#dc2626"};">${fmtUsd(util)} (${pct}%)</span>`;
     return;
   }
 
@@ -4488,7 +4501,7 @@ function openOrderMaterialsQuickModal(orderId) {
             <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding-top:8px; border-top:1px dashed var(--border-color);">
               <label style="display:inline-flex; align-items:center; gap:7px; font-size:12px; font-weight:700; color:var(--text-secondary);">
                 <i class="fas fa-bottle-droplet" style="color:#0284c7;"></i>
-                <span>% Fondo Insumos (s/ Mat. Directos):</span>
+                <span>% Insumos y Desgaste (s/ Mat. Directos):</span>
                 <input id="ord-pct-consumibles" type="number" min="0" max="100" step="0.5" class="form-input mono" style="width:76px; padding:4px 8px; font-size:12.5px; font-weight:800;" value="${getOrderConsumablesPct(o)}" oninput="updateOrderModalMarginPreview()" />
                 <span>%</span>
               </label>
@@ -4724,7 +4737,7 @@ function openOrderDetailModal(orderId) {
             <div class="kpi-grid kpi-grid--5" style="margin-bottom:0;">
               <div class="kpi-card" style="--kpi-accent:#542b5e; padding:11px;"><div><div class="kpi-label">Venta Total</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.precio_venta)}</div><div class="kpi-sub">${fmtBs(o.precio_venta)}</div></div></div>
               <div class="kpi-card" style="--kpi-accent:#d97706; padding:11px;"><div><div class="kpi-label">Mat. Directos</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.costo_materiales)}</div><div class="kpi-sub">${(o.materiales_usados || []).length} ítems</div></div></div>
-              <div class="kpi-card" style="--kpi-accent:#0284c7; padding:11px;"><div><div class="kpi-label">Fondo Insumos (${o.consumibles_modo === "monto" ? "Fijo" : `${getOrderConsumablesPct(o)}%`})</div><div class="kpi-value" style="font-size:1.05rem; color:#0284c7;">−${fmtUsd(o.fondo_consumibles || 0)}</div><div class="kpi-sub">${o.consumibles_modo === "monto" ? "Monto fijo" : "s/ Mat. Directos"}</div></div></div>
+              <div class="kpi-card" style="--kpi-accent:#0284c7; padding:11px;"><div><div class="kpi-label">Insumos y Desgaste (${o.consumibles_modo === "monto" ? "Fijo" : `${getOrderConsumablesPct(o)}%`})</div><div class="kpi-value" style="font-size:1.05rem; color:#0284c7;">−${fmtUsd(o.fondo_consumibles || 0)}</div><div class="kpi-sub">${o.consumibles_modo === "monto" ? "Monto fijo" : "s/ Mat. Directos"}</div></div></div>
               <div class="kpi-card" style="--kpi-accent:#059669; padding:11px;"><div><div class="kpi-label">Utilidad Neta (${marginPct}%)</div><div class="kpi-value" style="font-size:1.05rem; color:#10b981;">${fmtUsd(o.utilidad_estimada)}</div><div class="kpi-sub">Venta − Mat − Fondo</div></div></div>
               <div class="kpi-card" style="--kpi-accent:${o.saldo_pendiente > 0 ? "#dc2626" : "#059669"}; padding:11px;"><div><div class="kpi-label">Saldo Pendiente</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.saldo_pendiente)}</div><div class="kpi-sub">Abonado: ${fmtUsd(o.monto_abonado)}</div></div></div>
             </div>
@@ -5001,6 +5014,9 @@ function getFilteredSortedMaterials() {
     list = getActiveMaterialsSorted("contable");
   } else if (effectiveTab === "consumibles") {
     list = getActiveMaterialsSorted("consumible");
+    if (consumablesCatFilter !== "todas") {
+      list = list.filter((m) => getConsumableSubcategory(m) === consumablesCatFilter);
+    }
   } else if (effectiveTab === "alertas") {
     list = getActiveMaterialsSorted("all").filter((m) => Number(m.stock_actual) <= Number(m.stock_minimo));
   } else {
@@ -5033,9 +5049,13 @@ function renderMaterialsTableRowsHtml(filteredMats) {
   return filteredMats.map((m) => {
     const isLow = Number(m.stock_actual) <= Number(m.stock_minimo);
     const invType = getMaterialInventoryType(m);
+    const subCat = invType === "consumible" ? getConsumableSubcategory(m) : "";
+    const isToolWear = subCat === "Desgaste de herramientas/Equipos";
     const typePill = isAlertsView
-      ? `<span class="badge ${invType === "consumible" ? "badge--info" : "badge--plum"}" style="margin-left:6px; font-size:10px;">${invType === "consumible" ? "Insumo / Consumible" : "Material Directo"}</span>`
-      : "";
+      ? `<span class="badge ${invType === "consumible" ? (isToolWear ? "badge--warn" : "badge--info") : "badge--plum"}" style="margin-left:6px; font-size:10px;">${invType === "consumible" ? escapeHtml(subCat) : "Material Directo"}</span>`
+      : isConsumableView
+        ? `<span class="badge ${isToolWear ? "badge--warn" : "badge--info"}" style="margin-left:6px; font-size:10px;"><i class="fas ${isToolWear ? "fa-screwdriver-wrench" : "fa-bottle-droplet"}"></i> ${escapeHtml(subCat)}</span>`
+        : "";
     return `
       <tr>
         <td>
@@ -5082,17 +5102,17 @@ function openConsumablesReservePercentModal() {
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box modal-box--sm">
         <div class="modal-header">
-          <h3><i class="fas fa-bottle-droplet"></i> Fondo de Insumos y Consumibles</h3>
+          <h3><i class="fas fa-bottle-droplet"></i> % Insumos y Desgaste — Fondo de Reposición</h3>
           <button type="button" class="modal-close-btn" onclick="closeModal()">×</button>
         </div>
         <form id="cons-pct-form" class="modal-body" onsubmit="saveConsumablesReservePercentModal(event)">
           <div style="font-size:12.5px; color:var(--text-secondary); line-height:1.5; background:var(--bg-subtle); padding:11px 13px; border-radius:11px;">
-            <div><strong>Base de cálculo:</strong> Se aplica únicamente sobre los <strong>Materiales Directos</strong> usados en cada orden (cartulinas, papel, vinil, MDF), <em>no</em> sobre el precio de venta.</div>
-            <div style="margin-top:5px;"><strong>Utilidad Neta de Orden:</strong> <code style="font-weight:800;">Venta − Mat. Directos − Fondo Consumibles</code></div>
-            <div style="margin-top:5px; font-size:11.5px; color:var(--text-muted);">También puedes ajustar este porcentaje de forma individual dentro de cada orden de trabajo.</div>
+            <div><strong>Base de cálculo:</strong> Se aplica únicamente sobre los <strong>Materiales Directos</strong> usados en cada orden (cartulinas, papel, vinil, MDF) y cubre tanto <strong>Insumos consumibles</strong> como <strong>Desgaste de herramientas/Equipos</strong>.</div>
+            <div style="margin-top:5px;"><strong>Utilidad Neta de Orden:</strong> <code style="font-weight:800;">Venta − Mat. Directos − Insumos y Desgaste</code></div>
+            <div style="margin-top:5px; font-size:11.5px; color:var(--text-muted);">También puedes ajustar <strong>% Insumos y Desgaste</strong> (o poner monto fijo $) dentro de cada orden al cotizar.</div>
           </div>
           <div class="form-field">
-            <label>Porcentaje por defecto (% sobre Materiales Directos) *</label>
+            <label>% Insumos y Desgaste por defecto (sobre Materiales Directos) *</label>
             <input id="cfg-cons-pct-input" type="number" min="0" max="100" step="0.5" required class="form-input mono" style="font-size:1.15rem; font-weight:800;" value="${stats.pct}" />
           </div>
           <label style="display:flex; align-items:flex-start; gap:8px; font-size:12.5px; cursor:pointer; padding:9px 11px; border-radius:10px; background:var(--bg-subtle);">
@@ -5155,7 +5175,7 @@ function renderMaterialsScreen() {
 
     <div class="kpi-grid">
       <div class="kpi-card" style="--kpi-accent:#542b5e; cursor:pointer;" onclick="materialsSubTab='contable'; renderApp();"><div class="kpi-icon"><i class="fas fa-boxes-stacked"></i></div><div><div class="kpi-label">Materiales Directos (${contableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(contableCapitalUsd) : `${contableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Capital en materiales · ${fmtBs(contableCapitalUsd)}` : "Descuento por pedido"}</div></div></div>
-      <div class="kpi-card" style="--kpi-accent:#0284c7; cursor:pointer;" onclick="materialsSubTab='consumibles'; renderApp();"><div class="kpi-icon"><i class="fas fa-bottle-droplet"></i></div><div><div class="kpi-label">Insumos y Consumibles (${consumableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(consStats.available) : `${consumableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Fondo ${consStats.pct}% s/ Mat. Dir. (${fmtUsd(consStats.accrued)} − ${fmtUsd(consStats.spent)})` : "Control por stock mínimo"}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#0284c7; cursor:pointer;" onclick="materialsSubTab='consumibles'; renderApp();"><div class="kpi-icon"><i class="fas fa-bottle-droplet"></i></div><div><div class="kpi-label">Insumos y Consumibles (${consumableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(consStats.available) : `${consumableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `% Insumos y Desgaste ${consStats.pct}% (${fmtUsd(consStats.accrued)} − ${fmtUsd(consStats.spent)})` : "Control por stock mínimo"}</div></div></div>
       <div class="kpi-card" style="--kpi-accent:#d97706; cursor:pointer;" onclick="materialsSubTab='alertas'; renderApp();"><div class="kpi-icon"><i class="fas fa-triangle-exclamation"></i></div><div><div class="kpi-label">Stock Bajo</div><div class="kpi-value">${lowList.length}</div><div class="kpi-sub">Alertas de reposición</div></div></div>
       <div class="kpi-card" style="--kpi-accent:#f59e0b; cursor:pointer;" onclick="materialsSubTab='compras'; renderApp();"><div class="kpi-icon"><i class="fas fa-cart-shopping"></i></div><div><div class="kpi-label">Lista de Compras</div><div class="kpi-value">${shopPending.length}</div><div class="kpi-sub">Pendientes por comprar</div></div></div>
     </div>
@@ -5186,16 +5206,24 @@ function renderMaterialsScreen() {
       ` : ""}
     </div>
 
-    ${isConsumableView ? `
-      <div class="alert-banner alert-banner--info" style="margin-bottom:14px;">
+    ${isConsumableView ? (() => {
+      const countCons = consumableMats.filter((m) => getConsumableSubcategory(m) === "Insumos consumibles").length;
+      const countWear = consumableMats.filter((m) => getConsumableSubcategory(m) === "Desgaste de herramientas/Equipos").length;
+      return `
+      <div class="alert-banner alert-banner--info" style="margin-bottom:10px;">
         <div style="font-size:12.5px; line-height:1.45;">
           <strong><i class="fas fa-bottle-droplet" style="color:#0284c7;"></i> Insumos y Consumibles (Control por Stock Mínimo):</strong>
-          Pinturas, silicón, pega blanca, tintas. No se descuentan por orden ni se mezclan con Materiales Directos; usa el botón <strong>➖</strong> cuando se acabe una unidad.
-          ${isManager(currentUser) ? `<div style="margin-top:4px;"><strong>Fondo de Reposición (${consStats.pct}% por defecto sobre Materiales Directos · editable en cada orden):</strong> Base Mat. Dir. <span class="mono">${fmtUsd(consStats.totalDirectMaterials)}</span> · Apartado <span class="mono">${fmtUsd(consStats.accrued)}</span> · Gastado <span class="mono">${fmtUsd(consStats.spent)}</span> · Disponible <strong class="mono" style="color:${consStats.available >= 0 ? "#059669" : "#dc2626"};">${fmtUsd(consStats.available)}</strong></div>` : ""}
+          Agrupado en <strong>Insumos consumibles</strong> (silicón, tintas, pega, pinturas) y <strong>Desgaste de herramientas/Equipos</strong> (cuchillas, tapetes, brocas, repuestos). Usa el botón <strong>➖</strong> cuando se agote o desgaste una unidad.
+          ${isManager(currentUser) ? `<div style="margin-top:4px;"><strong>Fondo % Insumos y Desgaste (${consStats.pct}% por defecto sobre Mat. Directos · editable en cada orden):</strong> Base Mat. Dir. <span class="mono">${fmtUsd(consStats.totalDirectMaterials)}</span> · Apartado <span class="mono">${fmtUsd(consStats.accrued)}</span> · Gastado <span class="mono">${fmtUsd(consStats.spent)}</span> · Disponible <strong class="mono" style="color:${consStats.available >= 0 ? "#059669" : "#dc2626"};">${fmtUsd(consStats.available)}</strong></div>` : ""}
         </div>
         ${isManager(currentUser) ? `<button type="button" class="btn btn--outline btn--sm" onclick="openConsumablesReservePercentModal()"><i class="fas fa-percent"></i> Ajustar ${consStats.pct}%</button>` : ""}
       </div>
-    ` : ""}
+      <div class="filter-bar" style="margin-bottom:12px;">
+        <button type="button" class="pill-tab ${consumablesCatFilter === "todas" ? "active" : ""}" onclick="consumablesCatFilter='todas'; renderApp();">Todos los Insumos (${consumableMats.length})</button>
+        <button type="button" class="pill-tab ${consumablesCatFilter === "Insumos consumibles" ? "active" : ""}" onclick="consumablesCatFilter='Insumos consumibles'; renderApp();"><i class="fas fa-bottle-droplet"></i> Insumos consumibles (${countCons})</button>
+        <button type="button" class="pill-tab ${consumablesCatFilter === "Desgaste de herramientas/Equipos" ? "active" : ""}" onclick="consumablesCatFilter='Desgaste de herramientas/Equipos'; renderApp();"><i class="fas fa-screwdriver-wrench"></i> Desgaste de herramientas/Equipos (${countWear})</button>
+      </div>
+    `; })() : ""}
 
     ${materialsSubTab === "kardex" ? renderMaterialsKardexTable() : materialsSubTab === "compras" ? renderShoppingListTab() : `
       <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
@@ -5393,6 +5421,7 @@ function renderMaterialsKardexTable() {
 function openMaterialModal(matId = null, defaultInvType = null) {
   const m = matId ? getMaterialById(matId) : null;
   const invType = m ? getMaterialInventoryType(m) : (defaultInvType === "consumible" ? "consumible" : "contable");
+  const consSubCat = m ? getConsumableSubcategory(m) : (consumablesCatFilter !== "todas" && invType === "consumible" ? consumablesCatFilter : "Insumos consumibles");
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box">
@@ -5403,10 +5432,17 @@ function openMaterialModal(matId = null, defaultInvType = null) {
               <label>Tipo de Inventario *</label>
               <select id="mat-inv-type" class="form-select" onchange="toggleMaterialTypeModalHint()">
                 <option value="contable" ${invType === "contable" ? "selected" : ""}>📦 1. Materiales Directos (Descuento por pedido / aparece en órdenes)</option>
-                <option value="consumible" ${invType === "consumible" ? "selected" : ""}>🧴 2. Insumos y Consumibles (Silicón, tintas, pega · Control por stock mínimo, no aparece en factura)</option>
+                <option value="consumible" ${invType === "consumible" ? "selected" : ""}>🧴 2. Insumos y Consumibles (Control por stock mínimo, no aparece en factura)</option>
               </select>
             </div>
-            <div class="form-field form-field--full"><label>Nombre del Producto *</label><input id="mat-nombre" class="form-input" required placeholder="Ej: Cartulina Opalina 200g / Silicón líquido" value="${escapeHtml(m ? m.nombre : "")}" /></div>
+            <div id="mat-cons-subcat-wrap" class="form-field form-field--full ${invType === "consumible" ? "" : "hidden"}">
+              <label>Categoría de Insumos *</label>
+              <select id="mat-cons-subcat" class="form-select">
+                <option value="Insumos consumibles" ${consSubCat === "Insumos consumibles" ? "selected" : ""}>🧴 Insumos consumibles (Silicón, tintas, pega, pinturas)</option>
+                <option value="Desgaste de herramientas/Equipos" ${consSubCat === "Desgaste de herramientas/Equipos" ? "selected" : ""}>🛠️ Desgaste de herramientas/Equipos (Cuchillas, tapetes, brocas, repuestos)</option>
+              </select>
+            </div>
+            <div class="form-field form-field--full"><label>Nombre del Producto *</label><input id="mat-nombre" class="form-input" required placeholder="Ej: Cartulina Opalina 200g / Silicón líquido / Cuchilla Cameo" value="${escapeHtml(m ? m.nombre : "")}" /></div>
             <div class="form-field"><label>Código</label><input id="mat-codigo" class="form-input mono" placeholder="Ej: PF-200 / CONS-SIL" value="${escapeHtml(m ? m.codigo : "")}" /></div>
             <div class="form-field"><label>Unidad</label><select id="mat-unidad" class="form-select">${getMaterialUnits().map((u) => `<option value="${escapeHtml(u)}" ${(m && m.unidad === u) ? "selected" : ""}>${escapeHtml(u)}</option>`).join("")}</select></div>
             <div class="form-field"><label>Stock Actual</label><input id="mat-stock" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_actual : 0}" /></div>
@@ -5440,6 +5476,8 @@ function toggleMaterialTypeModalHint() {
   const t = document.getElementById("mat-inv-type")?.value || "contable";
   const tag = document.getElementById("mat-cost-opt-tag");
   if (tag) tag.textContent = t === "consumible" ? "(Referencia opcional para consumibles)" : "";
+  const subWrap = document.getElementById("mat-cons-subcat-wrap");
+  if (subWrap) subWrap.classList.toggle("hidden", t !== "consumible");
 }
 
 function calcUnitMaterialCost() {
@@ -5452,11 +5490,15 @@ function saveMaterialFromModal(e, matId) {
   e.preventDefault();
   const existingMat = matId ? getMaterialById(matId) : null;
   const invType = document.getElementById("mat-inv-type")?.value === "consumible" ? "consumible" : "contable";
+  const consSubCat = document.getElementById("mat-cons-subcat")?.value || "Insumos consumibles";
+  const resolvedCat = invType === "consumible"
+    ? (CONSUMABLE_SUBCATEGORIES.includes(consSubCat) ? consSubCat : "Insumos consumibles")
+    : "Materiales Directos";
   const data = {
     nombre: document.getElementById("mat-nombre").value.trim(),
     codigo: document.getElementById("mat-codigo").value.trim().toUpperCase(),
     tipo_inventario: invType,
-    categoria: invType === "consumible" ? "Insumos y Consumibles" : "Materiales Directos",
+    categoria: resolvedCat,
     unidad: document.getElementById("mat-unidad").value,
     stock_actual: Number(document.getElementById("mat-stock").value) || 0,
     stock_minimo: Number(document.getElementById("mat-min").value) || 0,
@@ -8308,7 +8350,7 @@ function renderProfitabilityReport() {
       <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">INGRESOS OPERATIVOS</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#059669;">+${fmtUsd(ingOp)}</div><div style="font-size:11px; color:var(--text-muted);">${fmtBs(ingOp)}</div></div>
       <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">EGRESOS OPERATIVOS</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#dc2626;">-${fmtUsd(egrOp)}</div><div style="font-size:11px; color:var(--text-muted);">${fmtBs(egrOp)}</div></div>
       <div class="card" style="padding:12px 16px;"><small style="color:var(--text-muted); font-weight:700;">BALANCE OPERATIVO NETO</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:${netOp >= 0 ? "var(--text-brand)" : "#dc2626"};">${netOp >= 0 ? "+" : "-"}${fmtUsd(Math.abs(netOp))}</div><div style="font-size:11px; color:var(--text-muted);">${fmtBs(Math.abs(netOp))}</div></div>
-      <div class="card" style="padding:12px 16px; cursor:pointer;" onclick="openConsumablesReservePercentModal()"><small style="color:var(--text-muted); font-weight:700;">FONDO INSUMOS (${consStats.pct}% s/ Mat.)</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#0284c7;">${fmtUsd(consStats.available)}</div><div style="font-size:11px; color:var(--text-muted);">Apart. ${fmtUsd(consStats.accrued)} · Gast. ${fmtUsd(consStats.spent)} · clic p/ editar</div></div>
+      <div class="card" style="padding:12px 16px; cursor:pointer;" onclick="openConsumablesReservePercentModal()"><small style="color:var(--text-muted); font-weight:700;">% INSUMOS Y DESGASTE (${consStats.pct}% s/ Mat.)</small><div class="mono" style="font-size:1.25rem; font-weight:800; color:#0284c7;">${fmtUsd(consStats.available)}</div><div style="font-size:11px; color:var(--text-muted);">Apart. ${fmtUsd(consStats.accrued)} · Gast. ${fmtUsd(consStats.spent)} · clic p/ editar</div></div>
     </div>
 
     <div class="form-grid" style="margin-bottom:16px;">
@@ -8334,12 +8376,12 @@ function renderProfitabilityReport() {
         <div class="mono" style="font-size:12px; display:flex; gap:12px; flex-wrap:wrap;">
           <span>Ventas: <strong>${fmtUsd(totVenta)}</strong></span>
           <span style="color:#d97706;">Mat. Directos: <strong>${fmtUsd(totMat)}</strong></span>
-          <span style="color:#0284c7;">Fondo Insumos: <strong>−${fmtUsd(totFondo)}</strong></span>
+          <span style="color:#0284c7;">Insumos y Desgaste: <strong>−${fmtUsd(totFondo)}</strong></span>
           <span style="color:#059669;">Utilidad Neta: <strong>${fmtUsd(totUtil)} (${avgM}%)</strong></span>
         </div>
       </div>
       <div class="table-wrap" style="border:none;"><table class="bc-table">
-        <thead><tr><th>#</th><th>Trabajo</th><th>Tiempo</th><th>Venta</th><th>Mat. Directos</th><th>Fondo Insumos</th><th>Utilidad Neta</th><th>Margen</th></tr></thead>
+        <thead><tr><th>#</th><th>Trabajo</th><th>Tiempo</th><th>Venta</th><th>Mat. Directos</th><th>Insumos y Desgaste</th><th>Utilidad Neta</th><th>Margen</th></tr></thead>
         <tbody>
           ${!ords.length ? `<tr><td colspan="8" style="text-align:center; padding:22px; color:var(--text-muted);">Sin órdenes en este rango.</td></tr>` : ords.map((o) => {
             const m = o.precio_venta > 0 ? Math.round((o.utilidad_estimada / o.precio_venta) * 100) : 0;
@@ -8458,7 +8500,7 @@ function renderTeamScreen() {
     <div class="page-header">
       <div><h1 class="page-title"><i class="fas fa-users-gear"></i> Equipo y Ajustes del Sistema</h1><p class="page-subtitle">Perfiles, categorías y unidades, mensajes WhatsApp, correlativo y nube</p></div>
       <div class="page-actions">
-        <button type="button" class="btn btn--outline btn--sm" onclick="openConsumablesReservePercentModal()"><i class="fas fa-bottle-droplet" style="color:#0284c7;"></i> Fondo Insumos (${getGlobalConsumablesPct()}%)</button>
+        <button type="button" class="btn btn--outline btn--sm" onclick="openConsumablesReservePercentModal()"><i class="fas fa-bottle-droplet" style="color:#0284c7;"></i> % Insumos y Desgaste (${getGlobalConsumablesPct()}%)</button>
         <button type="button" class="btn btn--outline btn--sm" onclick="openWhatsAppTemplatesModal()"><i class="fab fa-whatsapp" style="color:#16a34a;"></i> Mensajes WhatsApp</button>
         <button type="button" class="btn btn--outline btn--sm" onclick="openCustomListsModal()"><i class="fas fa-sliders"></i> Categorías y Unidades</button>
         <button type="button" class="btn btn--outline btn--sm" onclick="openCloudSyncModal()"><i class="fas fa-cloud"></i> Sheets / Correlativo</button>
