@@ -26,7 +26,7 @@ const NOTIF_READS_KEY = "BAUHAUS_CRAFT_NOTIF_READS_V1";
 
 const DEFAULT_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
 let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
-const CURRENT_APP_VERSION = "2026.12.10.v4.5c";
+const CURRENT_APP_VERSION = "2026.12.11.v4.6";
 const IDB_DB_NAME = "BauhausCraftStorage_V1";
 const IDB_STORE_NAME = "kv";
 
@@ -130,6 +130,7 @@ let ordersAssigneeFilter = "todos";
 let myTrayFilter = "activos";
 let materialsSubTab = "contable"; // 'contable' | 'consumibles' | 'alertas' | 'compras' | 'kardex'
 let consumablesCatFilter = "todas"; // 'todas' | 'Insumos consumibles' | 'Desgaste de herramientas/Equipos'
+let consumablesLifecycleFilter = "todos"; // 'todos' | 'con_ciclo' | 'vigente' | 'por_vencer' | 'vencido'
 let materialsSearchQuery = "";
 let financesSubTab = "diario"; // 'diario' | 'cobrar' | 'pagar' | 'rentabilidad'
 let ledgerSearchQuery = "";
@@ -453,6 +454,142 @@ function getUserById(uid) { return (db && db.usuarios || []).find((u) => u.id_us
 function getMaterialById(mid) { return (db && db.materiales || []).find((m) => m.id_material === mid) || null; }
 function getOrderById(oid) { return (db && db.ordenes || []).find((o) => o.id_orden === oid) || null; }
 
+function normalizeOrderCodeCompare(code) {
+  const s = String(code || "").trim().replace(/^#/, "");
+  if (!s) return "";
+  if (/^\d+$/.test(s)) return String(parseInt(s, 10));
+  return s.toUpperCase();
+}
+
+function extractOrderCodeFromMovement(mv) {
+  if (!mv) return "";
+  if (mv.codigo_orden && String(mv.codigo_orden).trim()) return formatOrderCode(mv.codigo_orden);
+  const m = String(mv.motivo || "").match(/orden\s*#\s*([A-Za-z0-9-]+)/i);
+  return m && m[1] ? formatOrderCode(m[1]) : "";
+}
+
+function findOrderFromReference(orderId = "", orderCode = "") {
+  const cleanId = String(orderId || "").trim();
+  const cleanCode = normalizeOrderCodeCompare(orderCode);
+  let order = cleanId ? getOrderById(cleanId) : null;
+  if (!order && cleanCode) {
+    order = (db && db.ordenes || []).find((o) => normalizeOrderCodeCompare(o && o.codigo_orden) === cleanCode) || null;
+  }
+  if (order) return { order, archivedEntry: null };
+
+  const archivedEntry = (db && db.papelera_respaldo || []).find((p) => {
+    if (!p || p.tipo_entidad !== "orden") return false;
+    if (cleanId && String(p.id_entidad || "") === cleanId) return true;
+    const dCode = normalizeOrderCodeCompare(p.datos && p.datos.codigo_orden);
+    if (cleanCode && dCode && dCode === cleanCode) return true;
+    return false;
+  }) || null;
+  return { order: null, archivedEntry };
+}
+
+function renderOrderCodeLinkHtml(orderId, orderCode, opts = {}) {
+  const code = formatOrderCode(orderCode || "");
+  if (!code) return "";
+  const safeId = escapeHtml(String(orderId || "")).replace(/'/g, "&#39;");
+  const safeCode = escapeHtml(code).replace(/'/g, "&#39;");
+  const safeMatId = escapeHtml(String(opts.materialId || "")).replace(/'/g, "&#39;");
+  const fromKardexFlag = opts.fromKardex ? "true" : "false";
+  const extraStyle = opts.style ? ` style="${opts.style}"` : "";
+  return `<button type="button" class="order-code-tag order-code-tag--link"${extraStyle} onclick="event.stopPropagation(); openOrderFromReference('${safeId}', '${safeCode}', '${safeMatId}', ${fromKardexFlag})" title="Abrir Orden #${safeCode} y ver sus materiales y movimientos">#${escapeHtml(code)} <i class="fas fa-arrow-up-right-from-square order-code-link-ico"></i></button>`;
+}
+
+function openOrderFromReference(orderId = "", orderCode = "", highlightMaterialId = "", fromKardex = false) {
+  const { order, archivedEntry } = findOrderFromReference(orderId, orderCode);
+  if (order) {
+    openOrderDetailModal(order.id_orden, {
+      highlightMaterialId: String(highlightMaterialId || ""),
+      fromKardex: Boolean(fromKardex)
+    });
+    return;
+  }
+  if (archivedEntry) {
+    const d = archivedEntry.datos || {};
+    const mats = Array.isArray(d.materiales_usados) ? d.materiales_usados : [];
+    const matsHtml = mats.length
+      ? `<div style="margin-top:8px; padding:8px 10px; border-radius:8px; background:#f8fafc; border:1px solid #e2e8f0; font-size:12px;">
+           <strong>Materiales registrados en esa orden:</strong>
+           <ul style="margin:5px 0 0 16px; padding:0;">${mats.map((m) => `<li>${escapeHtml(m.nombre || m.material_id)}: ${m.cantidad}${Number(m.merma) > 0 ? ` (+${m.merma} merma)` : ""} ${escapeHtml(m.unidad || "")}</li>`).join("")}</ul>
+         </div>`
+      : "";
+    Swal.fire({
+      icon: "info",
+      title: `Orden #${escapeHtml(d.codigo_orden || orderCode)} está en Papelera`,
+      html: `
+        <div style="text-align:left; font-size:13px; line-height:1.45;">
+          <div><strong>Trabajo:</strong> ${escapeHtml(d.titulo_trabajo || archivedEntry.etiqueta || "—")}</div>
+          <div><strong>Cliente:</strong> ${escapeHtml(d.nombre_cliente || "—")}</div>
+          <div><strong>Eliminada:</strong> ${escapeHtml(archivedEntry.fecha_eliminacion || "—")} por ${escapeHtml(archivedEntry.eliminado_por || "—")}</div>
+          ${matsHtml}
+        </div>
+      `,
+      showCancelButton: isManager(currentUser),
+      confirmButtonText: isManager(currentUser) ? "Abrir Papelera" : "Entendido",
+      cancelButtonText: "Cerrar",
+      confirmButtonColor: "#542b5e"
+    }).then((res) => {
+      if (res.isConfirmed && isManager(currentUser) && typeof openRecycleBinModal === "function") {
+        openRecycleBinModal();
+      }
+    });
+    return;
+  }
+  showToast(`No se encontró la Orden #${orderCode || orderId} en los registros actuales.`, "warn");
+}
+
+function goToOrderInOrdersTab(orderId) {
+  const o = getOrderById(orderId);
+  if (!o) {
+    showToast("La orden ya no está disponible.", "warn");
+    return;
+  }
+  closeModal();
+  const orderDate = o.fecha_entrega || o.fecha_toma_pedido || o.fecha_ingreso;
+  if (!matchesGlobalDateRange(orderDate)) {
+    globalDateFrom = "";
+    globalDateTo = "";
+    const fEl = document.getElementById("global-date-from");
+    const tEl = document.getElementById("global-date-to");
+    if (fEl) fEl.value = "";
+    if (tEl) tEl.value = "";
+  }
+  if (globalSearchQuery) {
+    globalSearchQuery = "";
+    const gInp = document.getElementById("global-search-input");
+    if (gInp) gInp.value = "";
+    const cBtn = document.getElementById("clear-search-btn");
+    if (cBtn) cBtn.classList.add("hidden");
+  }
+  if (isManager(currentUser)) {
+    ordersCategoryFilter = "todas";
+    ordersAssigneeFilter = "todos";
+    if (o.estado === "entregado" || o.estado === "anulado") {
+      ordersStateFilter = o.estado;
+      if (ordersViewMode === "kanban") ordersViewMode = "cards";
+    } else if (ordersStateFilter !== "activos" && ordersStateFilter !== "todas" && ordersStateFilter !== o.estado) {
+      ordersStateFilter = "activos";
+    }
+    navigateTab("ordenes");
+  } else {
+    myTrayFilter = (o.estado === "listo" || o.estado === "entregado") ? "terminados" : "activos";
+    navigateTab("mi_bandeja");
+  }
+  setTimeout(() => {
+    const el = document.querySelector(`[data-order-id="${o.id_orden}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.remove("order-card--flash-highlight");
+      void el.offsetWidth;
+      el.classList.add("order-card--flash-highlight");
+      setTimeout(() => el.classList.remove("order-card--flash-highlight"), 2800);
+    }
+  }, 80);
+}
+
 function getActiveWorkshopRate() {
   const cfg = (db && db.config) || {};
   const manual = Number(cfg.tasaManual) || 0;
@@ -730,6 +867,7 @@ function getInitialDatabase() {
       porcentaje_consumibles: 5,
       ordenes_pct_consumibles: {},
       ordenes_cotizacion_meta: {},
+      materiales_ciclo_meta: {},
       drivePhotosUrl: "",
       bitacora_lecturas: {},
       forzar_actualizacion_version: "",
@@ -1027,6 +1165,8 @@ function loadDatabase() {
   if (!Array.isArray(db.config.tematicas) || !db.config.tematicas.length) db.config.tematicas = [...DEFAULT_THEMES];
   if (!Array.isArray(db.config.unidades_material) || !db.config.unidades_material.length) db.config.unidades_material = [...DEFAULT_MATERIAL_UNITS];
   if (!db.config.wa_templates) db.config.wa_templates = { ...DEFAULT_WA_TEMPLATES };
+  if (!db.config.materiales_ciclo_meta || typeof db.config.materiales_ciclo_meta !== "object") db.config.materiales_ciclo_meta = {};
+  db.materiales.forEach((m) => applyLifecycleFieldsToMaterial(m, db.config.materiales_ciclo_meta));
   db.ordenes.forEach((o) => normalizeOrder(o));
 }
 
@@ -1448,6 +1588,7 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
     if (!Array.isArray(base.config.cuentas_por_cobrar_manuales)) base.config.cuentas_por_cobrar_manuales = [];
     if (!base.config.ordenes_pct_consumibles || typeof base.config.ordenes_pct_consumibles !== "object") base.config.ordenes_pct_consumibles = {};
     if (!base.config.ordenes_cotizacion_meta || typeof base.config.ordenes_cotizacion_meta !== "object") base.config.ordenes_cotizacion_meta = {};
+    if (!base.config.materiales_ciclo_meta || typeof base.config.materiales_ciclo_meta !== "object") base.config.materiales_ciclo_meta = {};
     if (!base.config.wa_templates) base.config.wa_templates = { ...DEFAULT_WA_TEMPLATES };
   }
 
@@ -1470,11 +1611,12 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
       }));
   }
   if (Array.isArray(remote.materiales)) {
+    const cicloMetaMap = (base.config && base.config.materiales_ciclo_meta) || {};
     base.materiales = remote.materiales
       .filter((m) => m && (m.id_material || m.nombre))
       .map((m) => {
         const invType = getMaterialInventoryType(m);
-        return {
+        const cleanMat = {
           ...m,
           codigo: String(m.codigo || "").trim(),
           tipo_inventario: invType,
@@ -1484,6 +1626,8 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
           ultima_actualizacion: cleanDateISO(m.ultima_actualizacion || "", false),
           activo: m.activo !== false && String(m.activo).toLowerCase() !== "false"
         };
+        applyLifecycleFieldsToMaterial(cleanMat, cicloMetaMap);
+        return cleanMat;
       });
   }
   if (Array.isArray(remote.movimientos_materiales)) {
@@ -1753,6 +1897,7 @@ function mergeServerStateWithLocal(serverRemote) {
       force_logout_all_event: lCfg.force_logout_all_event || sCfg.force_logout_all_event || null,
       ordenes_pct_consumibles: { ...(sCfg.ordenes_pct_consumibles || {}), ...(lCfg.ordenes_pct_consumibles || {}) },
       ordenes_cotizacion_meta: { ...(sCfg.ordenes_cotizacion_meta || {}), ...(lCfg.ordenes_cotizacion_meta || {}) },
+      materiales_ciclo_meta: { ...(sCfg.materiales_ciclo_meta || {}), ...(lCfg.materiales_ciclo_meta || {}) },
       bitacora_lecturas: mergedReads
     };
   } else {
@@ -2491,7 +2636,7 @@ function logout() {
 function getAllowedTabsForUser(user) {
   const myCount = (db.ordenes || []).filter((o) => isOrderAssignedToUser(o, user.id_usuario) && isOrderPendingInTray(o)).length;
   const activeOrders = (db.ordenes || []).filter((o) => o.estado !== "entregado" && o.estado !== "anulado").length;
-  const lowStockCount = (db.materiales || []).filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo)).length;
+  const lowStockCount = (db.materiales || []).filter((m) => isMaterialAlerting(m)).length;
 
   const tabs = [];
   if (isManager(user)) {
@@ -2947,18 +3092,43 @@ function getSystemAlerts() {
     });
   });
 
-  // 3) STOCK BAJO (solo Dirección/Admin o gestores de inventario)
+  // 3) STOCK BAJO Y DESGASTE / MANTENIMIENTO PREVENTIVO (solo Dirección/Admin o gestores de inventario)
   if (!currentUser || isManager(currentUser)) {
-    (db.materiales || []).filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo)).forEach((m) => {
-      alerts.push({
-        group: "stock",
-        color: "#d97706",
-        bg: "rgba(245,158,11,0.16)",
-        icon: "fa-box-open",
-        title: `Stock bajo: ${m.nombre}`,
-        desc: `Quedan ${m.stock_actual} ${m.unidad} (mín. ${m.stock_minimo}).`,
-        action: () => { materialsSubTab = "alertas"; navigateTab("materiales"); }
-      });
+    (db.materiales || []).filter((m) => m && m.activo !== false).forEach((m) => {
+      const aInfo = getMaterialAlertInfo(m);
+      const lc = aInfo.lifecycle;
+      if (aInfo.isCycleExpired) {
+        alerts.push({
+          group: "stock",
+          color: "#dc2626",
+          bg: "rgba(220,38,38,0.14)",
+          icon: lc.tipoCiclo === "mantenimiento" ? "fa-screwdriver-wrench" : "fa-calendar-xmark",
+          title: `${lc.label}: ${m.nombre}`,
+          desc: `${lc.remainingLabel} (Hasta ${formatShortDate(lc.dueDate)} · ciclo ${lc.durationLabel}).`,
+          action: () => { materialsSubTab = "alertas"; navigateTab("materiales"); }
+        });
+      } else if (aInfo.isCycleSoon) {
+        alerts.push({
+          group: "stock",
+          color: "#d97706",
+          bg: "rgba(245,158,11,0.16)",
+          icon: "fa-hourglass-half",
+          title: `Por cumplir ciclo: ${m.nombre}`,
+          desc: `${lc.remainingLabel} (Vence ${formatShortDate(lc.dueDate)} · ciclo ${lc.durationLabel}).`,
+          action: () => { materialsSubTab = "consumibles"; consumablesLifecycleFilter = "por_vencer"; navigateTab("materiales"); }
+        });
+      }
+      if (aInfo.isStockLow) {
+        alerts.push({
+          group: "stock",
+          color: "#d97706",
+          bg: "rgba(245,158,11,0.16)",
+          icon: "fa-box-open",
+          title: `Stock bajo: ${m.nombre}`,
+          desc: `Quedan ${m.stock_actual} ${m.unidad} (mín. ${m.stock_minimo}).`,
+          action: () => { materialsSubTab = "alertas"; navigateTab("materiales"); }
+        });
+      }
     });
   }
 
@@ -3079,7 +3249,7 @@ function renderModulesLauncherDashboard() {
   const activeOrders = scoped.filter((o) => o.estado !== "entregado" && o.estado !== "anulado");
   const myActive = activeOrders.filter((o) => isOrderAssignedToUser(o, currentUser.id_usuario) && isOrderPendingInTray(o));
   const urgentOrders = activeOrders.filter((o) => ["overdue", "today", "soon"].includes(getOrderUrgency(o).level));
-  const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
+  const lowMaterials = db.materiales.filter((m) => isMaterialAlerting(m));
   const pendingShop = (db.lista_compras || []).filter((c) => !c.comprado);
   const totalDisp = getBalancesPorCuenta().totalLiquido;
   const totalCobrar = getTotalPendingReceivables();
@@ -3159,7 +3329,7 @@ function renderModulesLauncherDashboard() {
 function renderStudioKanbanDashboard() {
   const scoped = getDateFilteredOrders();
   const activeOrders = scoped.filter((o) => o.estado !== "entregado" && o.estado !== "anulado");
-  const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
+  const lowMaterials = db.materiales.filter((m) => isMaterialAlerting(m));
   const totalDisp = getBalancesPorCuenta().totalLiquido;
   const totalPending = getTotalPendingReceivables();
 
@@ -3287,7 +3457,7 @@ function renderExecutiveSidebarDashboard() {
   const activeOrders = scoped.filter((o) => o.estado !== "entregado" && o.estado !== "anulado");
   const dueToday = activeOrders.filter((o) => o.fecha_entrega && o.fecha_entrega <= getTodayISO());
   const runningOrders = activeOrders.filter((o) => Boolean(o.inicio_activo_ts));
-  const lowMaterials = db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo));
+  const lowMaterials = db.materiales.filter((m) => isMaterialAlerting(m));
   const totalPendingCobro = getTotalPendingReceivables();
   const totalDisponible = getBalancesPorCuenta().totalLiquido;
   const totalMatValor = db.materiales.filter((m) => m.activo !== false && getMaterialInventoryType(m) === "contable").reduce((s, m) => s + (Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0), 0);
@@ -3320,7 +3490,7 @@ function renderExecutiveSidebarDashboard() {
 
     ${lowMaterials.length > 0 ? `
       <div class="alert-banner alert-banner--warn">
-        <div><strong><i class="fas fa-triangle-exclamation" style="color:#d97706;"></i> Stock Bajo:</strong> Hay <strong>${lowMaterials.length} material(es)</strong> por debajo del mínimo.</div>
+        <div><strong><i class="fas fa-triangle-exclamation" style="color:#d97706;"></i> Stock Bajo / Mantenimiento:</strong> Hay <strong>${lowMaterials.length} registro(s)</strong> que requieren reposición o mantenimiento preventivo.</div>
         <button type="button" class="btn btn--warning btn--sm" onclick="materialsSubTab='compras'; navigateTab('materiales');">Ver Lista de Compras</button>
       </div>
     ` : ""}
@@ -3466,7 +3636,7 @@ function renderOrderCard(o, isTrayView = false) {
   const borderClass = o.estado === "anulado" ? "" : (urg.cardClass || (isRunning ? "order-card--running" : isUnstarted ? "order-card--unstarted" : ""));
 
   return `
-    <article class="order-card ${borderClass}" style="${o.estado === "anulado" ? "opacity:0.75; border-color:rgba(220,38,38,0.45);" : ""}">
+    <article class="order-card ${borderClass}" data-order-id="${o.id_orden}" style="${o.estado === "anulado" ? "opacity:0.75; border-color:rgba(220,38,38,0.45);" : ""}">
       <div class="order-card-top">
         <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
           <span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span>
@@ -3542,8 +3712,8 @@ function renderOrdersTable(orders) {
               const st = getStateMeta(o.estado);
               const urg = getOrderUrgency(o);
               return `
-                <tr>
-                  <td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td>
+                <tr data-order-id="${o.id_orden}">
+                  <td>${renderOrderCodeLinkHtml(o.id_orden, o.codigo_orden)}</td>
                   <td><strong style="cursor:pointer;" onclick="openOrderDetailModal('${o.id_orden}')">${escapeHtml(o.titulo_trabajo)}</strong><div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(o.nombre_cliente)}</div></td>
                   <td>${escapeHtml(o.categoria)}</td>
                   <td>${escapeHtml(formatOrderAssigneesLabel(o))}</td>
@@ -4094,6 +4264,253 @@ function getConsumableSubcategory(m) {
     return "Desgaste de herramientas/Equipos";
   }
   return "Insumos consumibles";
+}
+
+function parseBoolLoose(val) {
+  if (val === true || val === 1) return true;
+  if (val === false || val === 0 || val === null || val === undefined || val === "") return false;
+  const s = String(val).trim().toLowerCase();
+  return s === "true" || s === "1" || s === "si" || s === "sí" || s === "yes";
+}
+
+function addLifecycleDurationToDate(startIso, durationVal, durationUnit = "meses") {
+  const clean = cleanDateISO(startIso, false);
+  if (!clean) return "";
+  const parts = clean.split("-").map((n) => parseInt(n, 10));
+  if (parts.length !== 3 || parts.some(isNaN)) return "";
+  const val = Math.max(1, Math.round(Number(durationVal) || 0));
+  const y = parts[0], m = parts[1], d = parts[2];
+  if (String(durationUnit || "meses").toLowerCase().startsWith("d")) {
+    const dt = new Date(y, m - 1, d, 12, 0, 0);
+    dt.setDate(dt.getDate() + val);
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+  }
+  const totalMonths = (y * 12 + (m - 1)) + val;
+  const ny = Math.floor(totalMonths / 12);
+  const nm = totalMonths % 12;
+  const lastDay = new Date(ny, nm + 1, 0).getDate();
+  const nd = Math.min(d, lastDay);
+  return `${ny}-${String(nm + 1).padStart(2, "0")}-${String(nd).padStart(2, "0")}`;
+}
+
+function diffIsoDays(fromIso, toIso) {
+  const a = cleanDateISO(fromIso, false);
+  const b = cleanDateISO(toIso, false);
+  if (!a || !b) return 0;
+  const da = new Date(`${a}T12:00:00`);
+  const dbDt = new Date(`${b}T12:00:00`);
+  if (isNaN(da.getTime()) || isNaN(dbDt.getTime())) return 0;
+  return Math.round((dbDt.getTime() - da.getTime()) / 86400000);
+}
+
+function formatLifecycleDurationLabel(val, unit = "meses") {
+  const n = Math.max(1, Math.round(Number(val) || 1));
+  const isDays = String(unit || "meses").toLowerCase().startsWith("d");
+  if (isDays) return `${n} día${n === 1 ? "" : "s"}`;
+  return `${n} mes${n === 1 ? "" : "es"}`;
+}
+
+function formatRemainingDaysHuman(daysLeft) {
+  const d = Math.round(Number(daysLeft) || 0);
+  if (d < 0) {
+    const abs = Math.abs(d);
+    return `Vencido hace ${abs} día${abs === 1 ? "" : "s"}`;
+  }
+  if (d === 0) return "Vence HOY";
+  if (d === 1) return "Vence mañana";
+  if (d < 45) return `Faltan ${d} días`;
+  const months = Math.floor(d / 30);
+  const remDays = d % 30;
+  return remDays >= 5
+    ? `Faltan ~${months}m ${remDays}d`
+    : `Faltan ~${months} mes${months === 1 ? "" : "es"}`;
+}
+
+function getMaterialLifecycleMeta(m, overrideMap = null) {
+  if (!m) {
+    return {
+      control_tiempo: false,
+      solo_tiempo: true,
+      tipo_ciclo: "cambio",
+      fecha_inicio_ciclo: "",
+      vida_util_valor: 6,
+      vida_util_unidad: "meses",
+      fecha_proximo_cambio: "",
+      alerta_previa_dias: 15
+    };
+  }
+  const map = overrideMap || (db && db.config && db.config.materiales_ciclo_meta) || {};
+  const saved = (m.id_material && map && map[m.id_material]) || null;
+  const hasDirectCtrl = m.control_tiempo !== undefined && m.control_tiempo !== null && m.control_tiempo !== "";
+  const ctrl = hasDirectCtrl ? parseBoolLoose(m.control_tiempo) : Boolean(saved && parseBoolLoose(saved.control_tiempo));
+  const hasDirectSolo = m.solo_tiempo !== undefined && m.solo_tiempo !== null && m.solo_tiempo !== "";
+  const soloTiempo = hasDirectSolo
+    ? parseBoolLoose(m.solo_tiempo)
+    : (saved && saved.solo_tiempo !== undefined ? parseBoolLoose(saved.solo_tiempo) : true);
+  const rawTipo = (m.tipo_ciclo && String(m.tipo_ciclo).trim()) || (saved && saved.tipo_ciclo) || "cambio";
+  const tipoCiclo = rawTipo === "mantenimiento" ? "mantenimiento" : "cambio";
+  const startIso = cleanDateISO(m.fecha_inicio_ciclo || (saved && saved.fecha_inicio_ciclo) || "", false);
+  const rawVal = Number(m.vida_util_valor || (saved && saved.vida_util_valor) || 0);
+  const durVal = rawVal > 0 ? Math.round(rawVal) : 6;
+  const rawUnit = (m.vida_util_unidad && String(m.vida_util_unidad).trim()) || (saved && saved.vida_util_unidad) || "meses";
+  const durUnit = String(rawUnit).toLowerCase().startsWith("d") ? "dias" : "meses";
+  let dueIso = cleanDateISO(m.fecha_proximo_cambio || (saved && saved.fecha_proximo_cambio) || "", false);
+  if (ctrl && !dueIso && startIso) {
+    dueIso = addLifecycleDurationToDate(startIso, durVal, durUnit);
+  }
+  const rawWarn = Number(m.alerta_previa_dias !== undefined && m.alerta_previa_dias !== "" ? m.alerta_previa_dias : (saved && saved.alerta_previa_dias));
+  const warnDays = Number.isFinite(rawWarn) && rawWarn > 0 ? Math.round(rawWarn) : 15;
+  return {
+    control_tiempo: ctrl,
+    solo_tiempo: soloTiempo,
+    tipo_ciclo: tipoCiclo,
+    fecha_inicio_ciclo: startIso,
+    vida_util_valor: durVal,
+    vida_util_unidad: durUnit,
+    fecha_proximo_cambio: dueIso,
+    alerta_previa_dias: warnDays
+  };
+}
+
+function applyLifecycleFieldsToMaterial(m, metaMap = null) {
+  if (!m) return;
+  const meta = getMaterialLifecycleMeta(m, metaMap);
+  m.control_tiempo = meta.control_tiempo;
+  m.solo_tiempo = meta.solo_tiempo;
+  m.tipo_ciclo = meta.tipo_ciclo;
+  m.fecha_inicio_ciclo = meta.fecha_inicio_ciclo;
+  m.vida_util_valor = meta.vida_util_valor;
+  m.vida_util_unidad = meta.vida_util_unidad;
+  m.fecha_proximo_cambio = meta.fecha_proximo_cambio;
+  m.alerta_previa_dias = meta.alerta_previa_dias;
+}
+
+function setMaterialLifecycleMeta(matId, m) {
+  if (!matId || !db || !db.config) return;
+  if (!db.config.materiales_ciclo_meta || typeof db.config.materiales_ciclo_meta !== "object") {
+    db.config.materiales_ciclo_meta = {};
+  }
+  if (m && parseBoolLoose(m.control_tiempo)) {
+    db.config.materiales_ciclo_meta[matId] = {
+      control_tiempo: true,
+      solo_tiempo: parseBoolLoose(m.solo_tiempo),
+      tipo_ciclo: m.tipo_ciclo === "mantenimiento" ? "mantenimiento" : "cambio",
+      fecha_inicio_ciclo: cleanDateISO(m.fecha_inicio_ciclo || "", false),
+      vida_util_valor: Math.max(1, Math.round(Number(m.vida_util_valor) || 6)),
+      vida_util_unidad: String(m.vida_util_unidad || "meses").toLowerCase().startsWith("d") ? "dias" : "meses",
+      fecha_proximo_cambio: cleanDateISO(m.fecha_proximo_cambio || "", false),
+      alerta_previa_dias: Math.max(1, Math.round(Number(m.alerta_previa_dias) || 15))
+    };
+  } else {
+    delete db.config.materiales_ciclo_meta[matId];
+  }
+}
+
+function getMaterialLifecycleStatus(m) {
+  const meta = getMaterialLifecycleMeta(m);
+  if (!m || !meta.control_tiempo || (!meta.fecha_proximo_cambio && !meta.fecha_inicio_ciclo)) {
+    return {
+      active: false,
+      soloTiempo: false,
+      tipoCiclo: "cambio",
+      startDate: "",
+      dueDate: "",
+      durationVal: 6,
+      durationUnit: "meses",
+      durationLabel: "",
+      warnDays: 15,
+      daysLeft: 0,
+      totalDays: 0,
+      elapsedDays: 0,
+      progressPct: 0,
+      status: "none",
+      label: "",
+      shortLabel: "",
+      remainingLabel: "",
+      badgeClass: "badge--muted",
+      color: "var(--text-muted)"
+    };
+  }
+  const today = getTodayISO();
+  const startDate = meta.fecha_inicio_ciclo || today;
+  const dueDate = meta.fecha_proximo_cambio || addLifecycleDurationToDate(startDate, meta.vida_util_valor, meta.vida_util_unidad);
+  const daysLeft = diffIsoDays(today, dueDate);
+  const totalDays = Math.max(1, diffIsoDays(startDate, dueDate));
+  const elapsedDays = Math.max(0, diffIsoDays(startDate, today));
+  const progressPct = daysLeft <= 0 ? 100 : Math.max(0, Math.min(100, Math.round((elapsedDays / totalDays) * 100)));
+  const effectiveWarnDays = Math.min(meta.alerta_previa_dias, Math.max(3, Math.floor(totalDays * 0.5)));
+  const isMaint = meta.tipo_ciclo === "mantenimiento";
+
+  let status = "vigente";
+  let label = "Vigente";
+  let shortLabel = "Vigente";
+  let badgeClass = "badge--ok";
+  let color = "#059669";
+
+  if (daysLeft <= 0) {
+    status = "vencido";
+    label = isMaint ? "Requiere mantenimiento" : "Requiere cambio";
+    shortLabel = isMaint ? "Mant. vencido" : "Cambio vencido";
+    badgeClass = "badge--danger";
+    color = "#dc2626";
+  } else if (daysLeft <= effectiveWarnDays) {
+    status = "por_vencer";
+    label = "Por cumplir ciclo";
+    shortLabel = "Por vencer";
+    badgeClass = "badge--warn";
+    color = "#d97706";
+  }
+
+  return {
+    active: true,
+    soloTiempo: meta.solo_tiempo,
+    tipoCiclo: meta.tipo_ciclo,
+    startDate,
+    dueDate,
+    durationVal: meta.vida_util_valor,
+    durationUnit: meta.vida_util_unidad,
+    durationLabel: formatLifecycleDurationLabel(meta.vida_util_valor, meta.vida_util_unidad),
+    warnDays: meta.alerta_previa_dias,
+    daysLeft,
+    totalDays,
+    elapsedDays,
+    progressPct,
+    status,
+    label,
+    shortLabel,
+    remainingLabel: formatRemainingDaysHuman(daysLeft),
+    badgeClass,
+    color
+  };
+}
+
+function getMaterialAlertInfo(m) {
+  if (!m || m.activo === false) {
+    return {
+      isAlert: false,
+      isStockLow: false,
+      isCycleExpired: false,
+      isCycleSoon: false,
+      lifecycle: getMaterialLifecycleStatus(null)
+    };
+  }
+  const lc = getMaterialLifecycleStatus(m);
+  const stockAct = Number(m.stock_actual) || 0;
+  const stockMin = Number(m.stock_minimo) || 0;
+  const isStockLow = lc.active && lc.soloTiempo ? false : (stockAct <= stockMin);
+  const isCycleExpired = lc.active && lc.status === "vencido";
+  const isCycleSoon = lc.active && lc.status === "por_vencer";
+  return {
+    isAlert: isStockLow || isCycleExpired,
+    isStockLow,
+    isCycleExpired,
+    isCycleSoon,
+    lifecycle: lc
+  };
+}
+
+function isMaterialAlerting(m) {
+  return getMaterialAlertInfo(m).isAlert;
 }
 
 function getConsumablesReserveStats() {
@@ -5292,12 +5709,57 @@ function openLightbox(url, caption = "", galleryUrls = null, startIndex = 0) {
   renderSwalGallery();
 }
 
-function openOrderDetailModal(orderId) {
+function openOrderDetailModal(orderId, opts = {}) {
   const o = getOrderById(orderId);
   if (!o) return;
   const st = getStateMeta(o.estado);
   const showMoney = isManager(currentUser);
   const marginPct = o.precio_venta > 0 ? Math.round((o.utilidad_estimada / o.precio_venta) * 100) : 0;
+  const highlightMatId = String((opts && opts.highlightMaterialId) || "");
+  const fromKardex = Boolean(opts && opts.fromKardex);
+  const matsUsed = Array.isArray(o.materiales_usados) ? o.materiales_usados : [];
+  const normOrderCode = normalizeOrderCodeCompare(o.codigo_orden);
+  const orderMovs = (db && Array.isArray(db.movimientos_materiales) ? db.movimientos_materiales : []).filter((mv) => {
+    if (!mv) return false;
+    if (mv.orden_id && String(mv.orden_id) === String(o.id_orden)) return true;
+    const mvCode = normalizeOrderCodeCompare(extractOrderCodeFromMovement(mv));
+    return Boolean(normOrderCode && mvCode && mvCode === normOrderCode);
+  });
+  const movsConsumedCount = orderMovs.filter((mv) => Number(mv.cantidad) < 0).length;
+  const movsReturnedCount = orderMovs.filter((mv) => Number(mv.cantidad) > 0).length;
+  const highlightMatBalanceHtml = (() => {
+    if (!highlightMatId) return "";
+    const hlMovs = orderMovs.filter((mv) => String(mv.material_id || "") === highlightMatId);
+    if (!hlMovs.length) return "";
+    const matRef = getMaterialById(highlightMatId);
+    const matName = (matRef && matRef.nombre) || hlMovs[0].material_nombre || "Material";
+    const unit = (matRef && matRef.unidad) || hlMovs[0].unidad || "";
+    let totalOut = 0;
+    let totalIn = 0;
+    hlMovs.forEach((mv) => {
+      const q = Number(mv.cantidad) || 0;
+      if (q < 0) totalOut = round2(totalOut + Math.abs(q));
+      else if (q > 0) totalIn = round2(totalIn + q);
+    });
+    const netUsed = round2(totalOut - totalIn);
+    return `
+      <div class="kardex-order-balance-banner">
+        <i class="fas fa-scale-balanced"></i>
+        <div>
+          <strong>Resumen en Orden #${escapeHtml(o.codigo_orden)} para ${escapeHtml(matName)}:</strong>
+          Consumo total <span class="mono" style="color:#dc2626; font-weight:800;">−${totalOut}</span> ·
+          Devoluciones <span class="mono" style="color:#059669; font-weight:800;">+${totalIn}</span> ·
+          <strong>Uso neto: <span class="mono">${netUsed} ${escapeHtml(unit)}</span></strong>
+          ${matRef ? ` · Stock actual en inventario: <strong class="mono">${matRef.stock_actual} ${escapeHtml(matRef.unidad)}</strong>` : ""}
+        </div>
+      </div>
+    `;
+  })();
+  const stockStatusBadge = o.estado === "anulado"
+    ? `<span class="badge badge--danger" style="font-size:10.5px;">Orden Anulada</span>`
+    : isOrderStockDeductibleState(o.estado)
+      ? `<span class="badge badge--ok" style="font-size:10.5px;"><i class="fas fa-check-circle"></i> Descontado del inventario</span>`
+      : `<span class="badge badge--warn" style="font-size:10.5px;"><i class="fas fa-clock"></i> Pendiente (se descuenta en Producción)</span>`;
 
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
@@ -5325,6 +5787,8 @@ function openOrderDetailModal(orderId) {
               <div><strong style="color:#dc2626;">🚫 PEDIDO ANULADO:</strong> ${escapeHtml(o.motivo_anulacion || "")} <small>(Por ${escapeHtml(o.anulado_por || "—")} · ${escapeHtml(o.fecha_anulacion || "")})</small></div>
             </div>
           ` : ""}
+
+          ${highlightMatBalanceHtml}
 
           <div class="card" style="background:var(--bg-subtle); padding:14px;">
             <div class="form-grid">
@@ -5357,16 +5821,89 @@ function openOrderDetailModal(orderId) {
           ${showMoney ? `
             <div class="kpi-grid kpi-grid--5" style="margin-bottom:0;">
               <div class="kpi-card" style="--kpi-accent:#542b5e; padding:11px;"><div><div class="kpi-label">Venta Total</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.precio_venta)}</div><div class="kpi-sub">${fmtBs(o.precio_venta)}</div></div></div>
-              <div class="kpi-card" style="--kpi-accent:#d97706; padding:11px;"><div><div class="kpi-label">Mat. Directos</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.costo_materiales)}</div><div class="kpi-sub">${(o.materiales_usados || []).length} ítems</div></div></div>
+              <div class="kpi-card" style="--kpi-accent:#d97706; padding:11px;"><div><div class="kpi-label">Mat. Directos</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.costo_materiales)}</div><div class="kpi-sub">${matsUsed.length} ítems</div></div></div>
               <div class="kpi-card" style="--kpi-accent:#0284c7; padding:11px;"><div><div class="kpi-label">Insumos y Desgaste (${o.consumibles_modo === "monto" ? "Fijo" : `${getOrderConsumablesPct(o)}%`})</div><div class="kpi-value" style="font-size:1.05rem; color:#0284c7;">−${fmtUsd(o.fondo_consumibles || 0)}</div><div class="kpi-sub">${o.consumibles_modo === "monto" ? "Monto fijo" : "s/ Mat. Directos"}</div></div></div>
               <div class="kpi-card" style="--kpi-accent:#059669; padding:11px;"><div><div class="kpi-label">Utilidad Neta (${marginPct}%)</div><div class="kpi-value" style="font-size:1.05rem; color:#10b981;">${fmtUsd(o.utilidad_estimada)}</div><div class="kpi-sub">Venta − Mat − Fondo</div></div></div>
               <div class="kpi-card" style="--kpi-accent:${o.saldo_pendiente > 0 ? "#dc2626" : "#059669"}; padding:11px;"><div><div class="kpi-label">Saldo Pendiente</div><div class="kpi-value" style="font-size:1.05rem;">${fmtUsd(o.saldo_pendiente)}</div><div class="kpi-sub">Abonado: ${fmtUsd(o.monto_abonado)}</div></div></div>
             </div>
           ` : ""}
+
+          <!-- MATERIALES USADOS EN LA ORDEN -->
+          <div class="order-detail-mat-section">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <strong style="font-size:13px; color:var(--text-brand);"><i class="fas fa-boxes-stacked"></i> Materiales Directos de la Orden (${matsUsed.length})</strong>
+                ${stockStatusBadge}
+              </div>
+              ${o.estado !== "anulado" ? `<button type="button" class="btn btn--outline btn--xs" onclick="openOrderMaterialsQuickModal('${o.id_orden}')"><i class="fas fa-pen"></i> Editar Materiales</button>` : ""}
+            </div>
+            ${matsUsed.length === 0
+              ? `<div style="font-size:12px; color:var(--text-muted); padding:8px 10px; border-radius:9px; background:var(--bg-subtle);">Esta orden no tiene materiales directos registrados actualmente.</div>`
+              : `<div class="table-wrap"><table class="bc-table">
+                  <thead><tr><th>Material</th><th>Cant.</th><th>Merma</th><th>Total</th><th>Descontado</th>${showMoney ? `<th>C. Unit</th><th>Subtotal</th>` : ""}</tr></thead>
+                  <tbody>
+                    ${matsUsed.map((m) => {
+                      const invMat = getMaterialById(m.material_id);
+                      const qty = Number(m.cantidad) || 0;
+                      const merma = Number(m.merma) || 0;
+                      const totalU = round2(qty + merma);
+                      const descU = m.descontado_qty !== undefined && m.descontado_qty !== null ? Number(m.descontado_qty) : (isOrderStockDeductibleState(o.estado) ? totalU : 0);
+                      const unit = m.unidad || (invMat && invMat.unidad) || "";
+                      const isHl = highlightMatId && String(m.material_id || "") === highlightMatId;
+                      return `
+                        <tr class="${isHl ? "kardex-row-highlight" : ""}">
+                          <td><strong>${escapeHtml(m.nombre || (invMat && invMat.nombre) || "Material")}</strong>${invMat && invMat.codigo ? ` <span class="mono" style="font-size:10.5px; color:var(--text-muted);">[${escapeHtml(invMat.codigo)}]</span>` : ""}</td>
+                          <td class="mono">${qty} ${escapeHtml(unit)}</td>
+                          <td class="mono" style="color:${merma > 0 ? "#d97706" : "var(--text-muted)"};">${merma > 0 ? `+${merma}` : "0"}</td>
+                          <td class="mono" style="font-weight:700;">${totalU} ${escapeHtml(unit)}</td>
+                          <td class="mono" style="font-weight:700; color:${descU > 0 ? "#dc2626" : "var(--text-muted)"};">${descU > 0 ? `−${descU}` : "0"}</td>
+                          ${showMoney ? `<td class="mono">${fmtUsd(m.costo_unitario || 0)}</td><td class="mono" style="font-weight:700;">${fmtUsd(m.subtotal !== undefined ? m.subtotal : round2(totalU * (Number(m.costo_unitario) || 0)))}</td>` : ""}
+                        </tr>
+                      `;
+                    }).join("")}
+                  </tbody>
+                </table></div>`}
+          </div>
+
+          <!-- HISTORIAL KARDEX DE ESTA ORDEN -->
+          <details class="order-kardex-details" ${fromKardex || orderMovs.length > 0 ? "open" : ""}>
+            <summary>
+              <span><i class="fas fa-clock-rotate-left" style="color:var(--bc-berry);"></i> Movimientos de Inventario (Kardex) de esta Orden (${orderMovs.length})</span>
+              <span style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:11px;">
+                ${movsConsumedCount > 0 ? `<span class="badge badge--berry" style="font-size:10px;">${movsConsumedCount} consumo${movsConsumedCount === 1 ? "" : "s"}</span>` : ""}
+                ${movsReturnedCount > 0 ? `<span class="badge badge--ok" style="font-size:10px;">${movsReturnedCount} devoluci${movsReturnedCount === 1 ? "ón" : "ones"}</span>` : ""}
+              </span>
+            </summary>
+            <div style="padding:10px 12px;">
+              ${orderMovs.length === 0
+                ? `<div style="font-size:12px; color:var(--text-muted); text-align:center; padding:8px;">Sin movimientos en el Kardex vinculados a la Orden #${escapeHtml(o.codigo_orden)}.</div>`
+                : `<div class="table-wrap"><table class="bc-table">
+                    <thead><tr><th>Fecha</th><th>Material</th><th>Tipo</th><th>Cantidad</th>${showMoney ? `<th>Costo</th>` : ""}<th>Motivo / Usuario</th><th>Stock Final</th></tr></thead>
+                    <tbody>
+                      ${orderMovs.map((mv) => {
+                        const isHl = highlightMatId && String(mv.material_id || "") === highlightMatId;
+                        return `
+                          <tr class="${isHl ? "kardex-row-highlight" : ""}">
+                            <td class="mono" style="font-size:11px; white-space:nowrap;">${escapeHtml(mv.fecha_hora)}</td>
+                            <td><strong>${escapeHtml(mv.material_nombre)}</strong></td>
+                            <td><span class="badge ${mv.cantidad >= 0 ? "badge--ok" : "badge--berry"}" style="font-size:10.5px;">${mv.tipo === "devolucion_orden" ? "Devolución" : mv.tipo === "consumo_orden" ? "Uso Orden" : escapeHtml(mv.tipo || "Mov.")}</span></td>
+                            <td class="mono" style="font-weight:800; color:${mv.cantidad >= 0 ? "#10b981" : "#dc2626"}; white-space:nowrap;">${mv.cantidad > 0 ? "+" : ""}${mv.cantidad} ${escapeHtml(mv.unidad)}</td>
+                            ${showMoney ? `<td class="mono">${fmtUsd(mv.costo_total)}</td>` : ""}
+                            <td style="font-size:11.5px;">${escapeHtml(mv.motivo || "")}${mv.usuario_nombre ? ` <span style="color:var(--text-muted);">· ${escapeHtml(mv.usuario_nombre)}</span>` : ""}</td>
+                            <td class="mono" style="white-space:nowrap;">${mv.stock_resultante} ${escapeHtml(mv.unidad)}</td>
+                          </tr>
+                        `;
+                      }).join("")}
+                    </tbody>
+                  </table></div>`}
+            </div>
+          </details>
         </div>
 
         <div class="modal-footer" style="justify-content:space-between;">
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            ${activeTab !== "ordenes" && showMoney ? `<button type="button" class="btn btn--outline btn--sm" onclick="goToOrderInOrdersTab('${o.id_orden}')" title="Ir a la pestaña Órdenes Taller y ubicar esta orden"><i class="fas fa-arrow-up-right-from-square" style="color:var(--bc-plum);"></i> Ver en Órdenes</button>` : ""}
+            ${showMoney && o.estado !== "anulado" ? `<button type="button" class="btn btn--outline btn--sm" onclick="openOrderModal('${o.id_orden}')"><i class="fas fa-pen"></i> Editar</button>` : ""}
             <button type="button" class="btn btn--outline btn--sm" onclick="openOrderPhotosModal('${o.id_orden}')"><i class="fas fa-photo-film"></i> Fotos/Videos</button>
             <button type="button" class="btn btn--outline btn--sm" onclick="openBitacoraModal('${o.id_orden}')"><i class="fas fa-comments"></i> Bitácora</button>
             ${showMoney ? `
@@ -5641,8 +6178,23 @@ function getFilteredSortedMaterials() {
     if (consumablesCatFilter !== "todas") {
       list = list.filter((m) => getConsumableSubcategory(m) === consumablesCatFilter);
     }
+    if (consumablesLifecycleFilter === "con_ciclo") {
+      list = list.filter((m) => getMaterialLifecycleStatus(m).active);
+    } else if (["vigente", "por_vencer", "vencido"].includes(consumablesLifecycleFilter)) {
+      list = list.filter((m) => getMaterialLifecycleStatus(m).status === consumablesLifecycleFilter);
+    }
   } else if (effectiveTab === "alertas") {
-    list = getActiveMaterialsSorted("all").filter((m) => Number(m.stock_actual) <= Number(m.stock_minimo));
+    list = getActiveMaterialsSorted("all")
+      .filter((m) => isMaterialAlerting(m))
+      .sort((a, b) => {
+        const ai = getMaterialAlertInfo(a);
+        const bi = getMaterialAlertInfo(b);
+        const aScore = ai.isCycleExpired ? 0 : 1;
+        const bScore = bi.isCycleExpired ? 0 : 1;
+        if (aScore !== bScore) return aScore - bScore;
+        if (ai.isCycleExpired && bi.isCycleExpired) return ai.lifecycle.daysLeft - bi.lifecycle.daysLeft;
+        return String(a.nombre || "").localeCompare(String(b.nombre || ""), "es", { sensitivity: "base" });
+      });
   } else {
     list = getActiveMaterialsSorted("all");
   }
@@ -5651,6 +6203,35 @@ function getFilteredSortedMaterials() {
     list = filterMaterialsByCodeOrName(list, combinedQuery);
   }
   return list;
+}
+
+function renderMaterialLifecycleBlockHtml(m) {
+  const lc = getMaterialLifecycleStatus(m);
+  if (!lc.active) return "";
+  const ico = lc.status === "vencido"
+    ? (lc.tipoCiclo === "mantenimiento" ? "fa-screwdriver-wrench" : "fa-triangle-exclamation")
+    : lc.status === "por_vencer"
+      ? "fa-hourglass-half"
+      : "fa-circle-check";
+  const barColor = lc.status === "vencido" ? "#dc2626" : lc.status === "por_vencer" ? "#f59e0b" : "#10b981";
+  const kindTag = lc.tipoCiclo === "mantenimiento" ? "Mant. preventivo" : "Ciclo desgaste";
+  return `
+    <div class="mat-lifecycle-box mat-lifecycle-box--${lc.status}">
+      <div class="mat-lifecycle-top">
+        <span class="badge ${lc.badgeClass} ${lc.status === "vencido" ? "badge--blink" : ""}" style="font-size:10px; padding:2px 7px;">
+          <i class="fas ${ico}"></i> ${escapeHtml(lc.label)}
+        </span>
+        <span class="mono mat-lifecycle-rem" style="color:${lc.color};">${escapeHtml(lc.remainingLabel)}</span>
+      </div>
+      <div class="mat-lifecycle-dates">
+        <span><i class="far fa-calendar"></i> Desde <strong>${formatShortDate(lc.startDate)}</strong> → Hasta <strong>${formatShortDate(lc.dueDate)}</strong></span>
+        <span>· ${escapeHtml(kindTag)} (${escapeHtml(lc.durationLabel)})</span>
+      </div>
+      <div class="mat-lifecycle-bar" title="Avance del ciclo: ${lc.progressPct}%">
+        <div class="mat-lifecycle-bar-fill" style="width:${lc.progressPct}%; background:${barColor};"></div>
+      </div>
+    </div>
+  `;
 }
 
 function renderMaterialsTableRowsHtml(filteredMats) {
@@ -5664,14 +6245,18 @@ function renderMaterialsTableRowsHtml(filteredMats) {
     const emptyMsg = qTxt
       ? `No se encontraron productos para "<strong>${escapeHtml(qTxt)}</strong>".`
       : isConsumableView
-        ? `Aún no has cargado Insumos y Consumibles (silicón, tintas, pega, pinturas). Pulsa <strong>"+ Nuevo Insumo"</strong> para empezar.`
+        ? (consumablesLifecycleFilter !== "todos"
+            ? `No hay herramientas o equipos en el estado seleccionado. <button type="button" class="btn btn--outline btn--xs" style="margin-left:6px;" onclick="consumablesLifecycleFilter='todos'; renderApp();">Ver todos</button>`
+            : `Aún no has cargado Insumos y Consumibles (silicón, tintas, cuchillas, tapetes o mantenimiento de equipos). Pulsa <strong>"+ Nuevo Insumo"</strong> para empezar.`)
         : isAlertsView
-          ? `¡Excelente! No tienes productos por debajo del stock mínimo.`
+          ? `¡Excelente! No tienes productos por debajo del stock mínimo ni ciclos vencidos.`
           : `Tu inventario de Materiales Directos está vacío. Pulsa <strong>"+ Nuevo Material"</strong> para agregar tus materiales.`;
     return `<tr><td colspan="${colSpan}" style="text-align:center; padding:28px; color:var(--text-muted);">${emptyMsg}</td></tr>`;
   }
   return filteredMats.map((m) => {
-    const isLow = Number(m.stock_actual) <= Number(m.stock_minimo);
+    const alertInfo = getMaterialAlertInfo(m);
+    const lc = alertInfo.lifecycle;
+    const isLow = alertInfo.isStockLow;
     const invType = getMaterialInventoryType(m);
     const subCat = invType === "consumible" ? getConsumableSubcategory(m) : "";
     const isToolWear = subCat === "Desgaste de herramientas/Equipos";
@@ -5680,22 +6265,33 @@ function renderMaterialsTableRowsHtml(filteredMats) {
       : isConsumableView
         ? `<span class="badge ${isToolWear ? "badge--warn" : "badge--info"}" style="margin-left:6px; font-size:10px;"><i class="fas ${isToolWear ? "fa-screwdriver-wrench" : "fa-bottle-droplet"}"></i> ${escapeHtml(subCat)}</span>`
         : "";
+    const lifecycleHtml = renderMaterialLifecycleBlockHtml(m);
+    const stockCellHtml = (lc.active && lc.soloTiempo)
+      ? `<div class="mono" style="font-weight:800; color:${lc.color}; font-size:12px;"><i class="fas fa-clock"></i> ${escapeHtml(lc.shortLabel)}</div><div style="font-size:10.5px; color:var(--text-muted);">${formatShortDate(lc.dueDate)}</div>`
+      : `<div class="mono" style="font-weight:800; color:${isLow ? "#dc2626" : "#10b981"};">${m.stock_actual} ${escapeHtml(m.unidad)}</div>${lc.active ? `<div style="font-size:10.5px; font-weight:700; color:${lc.color}; margin-top:2px;"><i class="fas fa-clock"></i> ${escapeHtml(lc.shortLabel)}</div>` : ""}`;
+    const minCellHtml = (lc.active && lc.soloTiempo)
+      ? `<span class="mono" style="color:var(--text-muted); font-size:11.5px;">${escapeHtml(lc.durationLabel)}</span>`
+      : `<span class="mono" style="color:var(--text-muted);">${m.stock_minimo}</span>${lc.active ? `<div style="font-size:10.5px; color:var(--text-muted);">${escapeHtml(lc.durationLabel)}</div>` : ""}`;
+    const valueAmount = (lc.active && lc.soloTiempo) ? round2(Number(m.costo_unitario) || 0) : round2((Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0));
+    const renewBtnClass = lc.status === "vencido" ? "btn--berry" : lc.status === "por_vencer" ? "btn--warning" : "btn--plum";
     return `
-      <tr>
+      <tr class="${lc.active && lc.status === "vencido" ? "row-lifecycle-expired" : ""}">
         <td>
           <strong>${escapeHtml(m.nombre)}</strong>${typePill}
           <div style="font-size:11px; color:var(--text-muted);">${m.codigo ? `<span class="mono" style="font-weight:700; color:var(--text-brand);">${escapeHtml(m.codigo)}</span>` : ""} ${m.presentacion_compra ? `${m.codigo ? "· " : ""}${escapeHtml(m.presentacion_compra)}` : ""}${isConsumableView && Number(m.costo_unitario) > 0 ? ` · Ref: ${fmtUsd(m.costo_unitario)}` : ""}</div>
+          ${lifecycleHtml}
         </td>
-        <td class="mono" style="font-weight:800; color:${isLow ? "#dc2626" : "#10b981"};">${m.stock_actual} ${escapeHtml(m.unidad)}</td>
-        <td class="mono" style="color:var(--text-muted);">${m.stock_minimo}</td>
-        ${showMoneyCols ? `<td class="mono">${fmtUsd(m.costo_unitario)}</td><td class="mono">${fmtUsd(round2(m.stock_actual * m.costo_unitario))}</td>` : ""}
+        <td>${stockCellHtml}</td>
+        <td>${minCellHtml}</td>
+        ${showMoneyCols ? `<td class="mono">${fmtUsd(m.costo_unitario)}</td><td class="mono">${fmtUsd(valueAmount)}</td>` : ""}
         <td style="font-size:12px;">${escapeHtml(m.ubicacion || "—")}</td>
         <td>
           <div style="display:flex; gap:5px; flex-wrap:nowrap;">
-            <button type="button" class="btn btn--berry btn--xs" onclick="openMaterialExitModal('${m.id_material}')" title="Salida Manual / Descontar sin orden"><i class="fas fa-minus"></i></button>
+            ${lc.active ? `<button type="button" class="btn ${renewBtnClass} btn--xs" onclick="openMaterialRenewCycleModal('${m.id_material}')" title="${lc.tipoCiclo === "mantenimiento" ? "Registrar mantenimiento y reiniciar ciclo" : "Marcar cambiado y reiniciar ciclo"}"><i class="fas fa-rotate"></i></button>` : ""}
+            ${!(lc.active && lc.soloTiempo) ? `<button type="button" class="btn btn--berry btn--xs" onclick="openMaterialExitModal('${m.id_material}')" title="Salida Manual / Descontar sin orden"><i class="fas fa-minus"></i></button>` : ""}
             <button type="button" class="btn btn--warning btn--xs" onclick="addMaterialToShoppingList('${m.id_material}')" title="Agregar a Lista de Compras"><i class="fas fa-cart-plus"></i></button>
             ${isManager(currentUser) ? `
-              <button type="button" class="btn btn--success btn--xs" onclick="openMaterialRestockModal('${m.id_material}')" title="Entrada / Compra"><i class="fas fa-plus"></i></button>
+              ${!(lc.active && lc.soloTiempo) ? `<button type="button" class="btn btn--success btn--xs" onclick="openMaterialRestockModal('${m.id_material}')" title="Entrada / Compra"><i class="fas fa-plus"></i></button>` : ""}
               <button type="button" class="btn btn--outline btn--xs" onclick="openMaterialModal('${m.id_material}')" title="Editar"><i class="fas fa-pen"></i></button>
             ` : ""}
           </div>
@@ -5775,32 +6371,40 @@ function saveConsumablesReservePercentModal(e) {
 
 function renderMaterialsScreen() {
   if (materialsSubTab === "catalogo") materialsSubTab = "contable";
+  const allActiveMats = getActiveMaterialsSorted("all");
   const contableMats = getActiveMaterialsSorted("contable");
   const consumableMats = getActiveMaterialsSorted("consumible");
-  const lowList = getActiveMaterialsSorted("all").filter((m) => Number(m.stock_actual) <= Number(m.stock_minimo));
+  const lowList = allActiveMats.filter((m) => isMaterialAlerting(m));
+  const lowCycleCount = lowList.filter((m) => getMaterialAlertInfo(m).isCycleExpired).length;
+  const lowStockOnlyCount = lowList.length - lowCycleCount;
+  const dueSoonList = allActiveMats.filter((m) => {
+    const a = getMaterialAlertInfo(m);
+    return a.isCycleSoon && !a.isAlert;
+  });
   const shopPending = (db.lista_compras || []).filter((c) => !c.comprado);
   const contableCapitalUsd = round2(contableMats.reduce((s, m) => s + (Number(m.stock_actual) || 0) * (Number(m.costo_unitario) || 0), 0));
   const consStats = getConsumablesReserveStats();
   const filteredMats = getFilteredSortedMaterials();
   const isConsumableView = materialsSubTab === "consumibles";
+  const isAlertsView = materialsSubTab === "alertas";
   const showMoneyCols = isManager(currentUser) && !isConsumableView;
 
   return `
     <div class="page-header">
-      <div><h1 class="page-title"><i class="fas fa-boxes-stacked"></i> Control de Inventario (A–Z)</h1><p class="page-subtitle">1. Materiales Directos (por pedido) + 2. Insumos y Consumibles (stock mínimo) · Salida manual sin orden y Kardex</p></div>
+      <div><h1 class="page-title"><i class="fas fa-boxes-stacked"></i> Control de Inventario (A–Z)</h1><p class="page-subtitle">1. Materiales Directos (por pedido) + 2. Insumos, Desgaste y Mantenimiento Preventivo (por unidades o por tiempo) · Kardex</p></div>
       <div class="page-actions">
         <button type="button" class="btn btn--outline btn--sm" onclick="openMaterialExitModal()"><i class="fas fa-minus-circle" style="color:#92365e;"></i> Salida Manual</button>
         ${isManager(currentUser) ? `
           <button type="button" class="btn btn--plum btn--sm" onclick="openMaterialRestockModal()"><i class="fas fa-cart-plus"></i> Comprar / Reponer</button>
-          <button type="button" class="btn btn--berry btn--sm" onclick="openMaterialModal(null, '${isConsumableView ? "consumible" : "contable"}')"><i class="fas fa-plus-circle"></i> ${isConsumableView ? "Nuevo Insumo" : "Nuevo Material"}</button>
+          <button type="button" class="btn btn--berry btn--sm" onclick="openMaterialModal(null, '${isConsumableView ? "consumible" : "contable"}')"><i class="fas fa-plus-circle"></i> ${isConsumableView ? "Nuevo Insumo / Equipo" : "Nuevo Material"}</button>
         ` : ""}
       </div>
     </div>
 
     <div class="kpi-grid">
       <div class="kpi-card" style="--kpi-accent:#542b5e; cursor:pointer;" onclick="materialsSubTab='contable'; renderApp();"><div class="kpi-icon"><i class="fas fa-boxes-stacked"></i></div><div><div class="kpi-label">Materiales Directos (${contableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(contableCapitalUsd) : `${contableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `Capital en materiales · ${fmtBs(contableCapitalUsd)}` : "Descuento por pedido"}</div></div></div>
-      <div class="kpi-card" style="--kpi-accent:#0284c7; cursor:pointer;" onclick="materialsSubTab='consumibles'; renderApp();"><div class="kpi-icon"><i class="fas fa-bottle-droplet"></i></div><div><div class="kpi-label">Insumos y Consumibles (${consumableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(consStats.available) : `${consumableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `% Insumos y Desgaste ${consStats.pct}% (${fmtUsd(consStats.accrued)} − ${fmtUsd(consStats.spent)})` : "Control por stock mínimo"}</div></div></div>
-      <div class="kpi-card" style="--kpi-accent:#d97706; cursor:pointer;" onclick="materialsSubTab='alertas'; renderApp();"><div class="kpi-icon"><i class="fas fa-triangle-exclamation"></i></div><div><div class="kpi-label">Stock Bajo</div><div class="kpi-value">${lowList.length}</div><div class="kpi-sub">Alertas de reposición</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#0284c7; cursor:pointer;" onclick="materialsSubTab='consumibles'; renderApp();"><div class="kpi-icon"><i class="fas fa-bottle-droplet"></i></div><div><div class="kpi-label">Insumos y Equipos (${consumableMats.length})</div><div class="kpi-value">${isManager(currentUser) ? fmtUsd(consStats.available) : `${consumableMats.length} ítems`}</div><div class="kpi-sub">${isManager(currentUser) ? `% Insumos y Desgaste ${consStats.pct}% (${fmtUsd(consStats.accrued)} − ${fmtUsd(consStats.spent)})` : "Stock mínimo y ciclos"}</div></div></div>
+      <div class="kpi-card" style="--kpi-accent:#d97706; cursor:pointer;" onclick="materialsSubTab='alertas'; renderApp();"><div class="kpi-icon"><i class="fas fa-triangle-exclamation"></i></div><div><div class="kpi-label">Stock Bajo / Vencidos</div><div class="kpi-value">${lowList.length}</div><div class="kpi-sub">${lowCycleCount > 0 ? `${lowStockOnlyCount} stock · ${lowCycleCount} ciclo vencido` : (dueSoonList.length > 0 ? `Alertas · ${dueSoonList.length} por vencer` : "Alertas de reposición")}</div></div></div>
       <div class="kpi-card" style="--kpi-accent:#f59e0b; cursor:pointer;" onclick="materialsSubTab='compras'; renderApp();"><div class="kpi-icon"><i class="fas fa-cart-shopping"></i></div><div><div class="kpi-label">Lista de Compras</div><div class="kpi-value">${shopPending.length}</div><div class="kpi-sub">Pendientes por comprar</div></div></div>
     </div>
 
@@ -5833,38 +6437,90 @@ function renderMaterialsScreen() {
     ${isConsumableView ? (() => {
       const countCons = consumableMats.filter((m) => getConsumableSubcategory(m) === "Insumos consumibles").length;
       const countWear = consumableMats.filter((m) => getConsumableSubcategory(m) === "Desgaste de herramientas/Equipos").length;
+      const catPool = consumablesCatFilter === "todas"
+        ? consumableMats
+        : consumableMats.filter((m) => getConsumableSubcategory(m) === consumablesCatFilter);
+      const cyclePool = catPool.filter((m) => getMaterialLifecycleStatus(m).active);
+      const cntVigente = cyclePool.filter((m) => getMaterialLifecycleStatus(m).status === "vigente").length;
+      const cntPorVencer = cyclePool.filter((m) => getMaterialLifecycleStatus(m).status === "por_vencer").length;
+      const cntVencido = cyclePool.filter((m) => getMaterialLifecycleStatus(m).status === "vencido").length;
       return `
       <div class="alert-banner alert-banner--info" style="margin-bottom:10px;">
         <div style="font-size:12.5px; line-height:1.45;">
-          <strong><i class="fas fa-bottle-droplet" style="color:#0284c7;"></i> Insumos y Consumibles (Control por Stock Mínimo):</strong>
-          Agrupado en <strong>Insumos consumibles</strong> (silicón, tintas, pega, pinturas) y <strong>Desgaste de herramientas/Equipos</strong> (cuchillas, tapetes, brocas, repuestos). Usa el botón <strong>➖</strong> cuando se agote o desgaste una unidad.
+          <strong><i class="fas fa-screwdriver-wrench" style="color:#0284c7;"></i> Insumos, Desgaste y Mantenimiento Preventivo:</strong>
+          Controla <strong>Insumos consumibles</strong> (por stock mínimo) y <strong>Desgaste de herramientas / Equipos</strong> (cuchillas, tapetes/mats, mantenimiento de plotters Cameo y computadoras) <strong>por período de tiempo (Desde / Vida útil / Hasta)</strong>. Al cumplirse la fecha pasa a <strong>Stock Bajo</strong> y <strong>Lista de Compras</strong>; usa <strong><i class="fas fa-rotate"></i></strong> para renovar el ciclo.
           ${isManager(currentUser) ? `<div style="margin-top:4px;"><strong>Fondo % Insumos y Desgaste (${consStats.pct}% por defecto sobre Mat. Directos · editable en cada orden):</strong> Base Mat. Dir. <span class="mono">${fmtUsd(consStats.totalDirectMaterials)}</span> · Apartado <span class="mono">${fmtUsd(consStats.accrued)}</span> · Gastado <span class="mono">${fmtUsd(consStats.spent)}</span> · Disponible <strong class="mono" style="color:${consStats.available >= 0 ? "#059669" : "#dc2626"};">${fmtUsd(consStats.available)}</strong></div>` : ""}
         </div>
         ${isManager(currentUser) ? `<button type="button" class="btn btn--outline btn--sm" onclick="openConsumablesReservePercentModal()"><i class="fas fa-percent"></i> Ajustar ${consStats.pct}%</button>` : ""}
       </div>
-      <div class="filter-bar" style="margin-bottom:12px;">
+      <div class="filter-bar" style="margin-bottom:8px;">
         <button type="button" class="pill-tab ${consumablesCatFilter === "todas" ? "active" : ""}" onclick="consumablesCatFilter='todas'; renderApp();">Todos los Insumos (${consumableMats.length})</button>
         <button type="button" class="pill-tab ${consumablesCatFilter === "Insumos consumibles" ? "active" : ""}" onclick="consumablesCatFilter='Insumos consumibles'; renderApp();"><i class="fas fa-bottle-droplet"></i> Insumos consumibles (${countCons})</button>
         <button type="button" class="pill-tab ${consumablesCatFilter === "Desgaste de herramientas/Equipos" ? "active" : ""}" onclick="consumablesCatFilter='Desgaste de herramientas/Equipos'; renderApp();"><i class="fas fa-screwdriver-wrench"></i> Desgaste de herramientas/Equipos (${countWear})</button>
       </div>
+      ${(cyclePool.length > 0 || consumablesCatFilter === "Desgaste de herramientas/Equipos") ? `
+        <div class="lifecycle-status-strip">
+          <span style="font-size:11.5px; font-weight:700; color:var(--text-muted); margin-right:4px;"><i class="fas fa-clock"></i> Estado de ciclos:</span>
+          <button type="button" class="lifecycle-filter-chip ${consumablesLifecycleFilter === "todos" ? "active" : ""}" onclick="consumablesLifecycleFilter='todos'; renderApp();">Todos (${catPool.length})</button>
+          <button type="button" class="lifecycle-filter-chip lifecycle-filter-chip--ok ${consumablesLifecycleFilter === "vigente" ? "active" : ""}" onclick="consumablesLifecycleFilter='vigente'; renderApp();"><i class="fas fa-circle-check"></i> Vigentes (${cntVigente})</button>
+          <button type="button" class="lifecycle-filter-chip lifecycle-filter-chip--warn ${consumablesLifecycleFilter === "por_vencer" ? "active" : ""}" onclick="consumablesLifecycleFilter='por_vencer'; renderApp();"><i class="fas fa-hourglass-half"></i> Por cumplir ciclo (${cntPorVencer})</button>
+          <button type="button" class="lifecycle-filter-chip lifecycle-filter-chip--danger ${consumablesLifecycleFilter === "vencido" ? "active" : ""}" onclick="consumablesLifecycleFilter='vencido'; renderApp();"><i class="fas fa-triangle-exclamation"></i> Requieren cambio / mant. (${cntVencido})</button>
+        </div>
+      ` : ""}
     `; })() : ""}
 
     ${materialsSubTab === "kardex" ? renderMaterialsKardexTable() : materialsSubTab === "compras" ? renderShoppingListTab() : `
       <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
-        <thead><tr><th>${isConsumableView ? "Insumo / Consumible (A–Z)" : "Material Directo (A–Z)"}</th><th>Stock</th><th>Mínimo</th>${showMoneyCols ? `<th>Costo Unit.</th><th>Valor</th>` : ""}<th>Ubicación</th><th>Acciones</th></tr></thead>
+        <thead><tr><th>${isConsumableView ? "Insumo / Herramienta / Equipo (A–Z)" : isAlertsView ? "Material / Equipo en Alerta" : "Material Directo (A–Z)"}</th><th>${isConsumableView || isAlertsView ? "Stock / Estado" : "Stock"}</th><th>${isConsumableView || isAlertsView ? "Mínimo / Ciclo" : "Mínimo"}</th>${showMoneyCols ? `<th>Costo Unit.</th><th>Valor</th>` : ""}<th>Ubicación</th><th>Acciones</th></tr></thead>
         <tbody id="materials-table-tbody">
           ${renderMaterialsTableRowsHtml(filteredMats)}
         </tbody>
       </table></div></div>
+      ${isAlertsView && dueSoonList.length > 0 ? `
+        <div class="card" style="margin-top:14px; border-color:rgba(245,158,11,0.45);">
+          <div class="card-header" style="margin-bottom:10px;">
+            <div>
+              <h2 class="card-title"><i class="fas fa-hourglass-half" style="color:#d97706;"></i> Próximos a cumplir su ciclo (${dueSoonList.length})</h2>
+              <div style="font-size:12px; color:var(--text-muted);">Herramientas o equipos vigentes que están por vencer pronto (puedes presupuestarlos en Lista de Compras o renovar su ciclo).</div>
+            </div>
+          </div>
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:10px;">
+            ${dueSoonList.map((m) => {
+              const lc = getMaterialLifecycleStatus(m);
+              return `
+                <div style="padding:11px 13px; border-radius:12px; background:var(--bg-subtle); border:1.5px solid rgba(245,158,11,0.35); display:flex; flex-direction:column; gap:7px;">
+                  <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+                    <div>
+                      <strong style="font-size:13px;">${escapeHtml(m.nombre)}</strong>
+                      <div style="font-size:11px; color:var(--text-muted);">${lc.tipoCiclo === "mantenimiento" ? "🔧 Mantenimiento preventivo" : "🔄 Cambio / reposición"}${Number(m.costo_unitario) > 0 ? ` · Ref: ${fmtUsd(m.costo_unitario)}` : ""}</div>
+                    </div>
+                    <span class="badge badge--warn" style="font-size:10px; flex-shrink:0;">${escapeHtml(lc.remainingLabel)}</span>
+                  </div>
+                  ${renderMaterialLifecycleBlockHtml(m)}
+                  <div style="display:flex; gap:6px; justify-content:flex-end;">
+                    <button type="button" class="btn btn--warning btn--xs" onclick="addMaterialToShoppingList('${m.id_material}')"><i class="fas fa-cart-plus"></i> Presupuestar</button>
+                    <button type="button" class="btn btn--plum btn--xs" onclick="openMaterialRenewCycleModal('${m.id_material}')"><i class="fas fa-rotate"></i> Renovar ciclo</button>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      ` : ""}
     `}
   `;
 }
 
 function calcMaterialReplenishQty(material) {
   if (!material) return 0;
+  const lc = getMaterialLifecycleStatus(material);
   const stockMin = Math.max(0, Number(material.stock_minimo) || 0);
   const stockAct = Math.max(0, Number(material.stock_actual) || 0);
-  return Math.max(0, round2(stockMin - stockAct));
+  const stockDeficit = lc.active && lc.soloTiempo ? 0 : Math.max(0, round2(stockMin - stockAct));
+  if (lc.active && lc.status === "vencido") {
+    return Math.max(1, stockDeficit);
+  }
+  return stockDeficit;
 }
 
 function isManualShoppingQty(item) {
@@ -5889,11 +6545,17 @@ function getShoppingItemResolvedValues(item) {
       totalCost: total,
       stockMin: 0,
       stockAct: 0,
-      deficit: 0
+      deficit: 0,
+      stockDeficit: 0,
+      lifecycle: getMaterialLifecycleStatus(null),
+      isCycleItem: false,
+      isCycleDue: false
     };
   }
+  const lc = getMaterialLifecycleStatus(mat);
   const stockMin = Math.max(0, Number(mat.stock_minimo) || 0);
   const stockAct = Math.max(0, Number(mat.stock_actual) || 0);
+  const stockDeficit = lc.active && lc.soloTiempo ? 0 : Math.max(0, round2(stockMin - stockAct));
   const deficit = calcMaterialReplenishQty(mat);
   const isManual = isManualShoppingQty(item);
   const qty = isManual ? storedQty : deficit;
@@ -5908,7 +6570,11 @@ function getShoppingItemResolvedValues(item) {
     totalCost,
     stockMin,
     stockAct,
-    deficit
+    deficit,
+    stockDeficit,
+    lifecycle: lc,
+    isCycleItem: lc.active,
+    isCycleDue: lc.active && lc.status === "vencido"
   };
 }
 
@@ -5920,6 +6586,7 @@ function syncPendingShoppingListFromInventory() {
     if (isManualShoppingQty(item)) return;
     const mat = getMaterialById(item.material_id);
     if (!mat) return;
+    const lc = getMaterialLifecycleStatus(mat);
     const stockMin = Math.max(0, Number(mat.stock_minimo) || 0);
     const stockAct = Math.max(0, Number(mat.stock_actual) || 0);
     const deficit = calcMaterialReplenishQty(mat);
@@ -5929,10 +6596,17 @@ function syncPendingShoppingListFromInventory() {
     const nextName = mat.nombre || item.nombre;
     const nextProv = mat.proveedor || item.proveedor || "";
     const nextPrio = deficit > 0 ? "alta" : "normal";
-    const nextNotes = deficit > 0
-      ? `Mín: ${stockMin} − Actual: ${stockAct}`
-      : `Stock en mínimo (${stockAct}/${stockMin})`;
-    const isAutoNote = !item.notas || /^Stock actual:|^Mín:|^Stock en mínimo/i.test(String(item.notas).trim());
+    let nextNotes = "";
+    if (lc.active && lc.status === "vencido") {
+      nextNotes = `Ciclo vencido (${formatShortDate(lc.dueDate)}) · ${lc.durationLabel}`;
+    } else if (lc.active && lc.soloTiempo) {
+      nextNotes = `Ciclo vigente (Hasta ${formatShortDate(lc.dueDate)})`;
+    } else if (deficit > 0) {
+      nextNotes = `Mín: ${stockMin} − Actual: ${stockAct}`;
+    } else {
+      nextNotes = `Stock en mínimo (${stockAct}/${stockMin})`;
+    }
+    const isAutoNote = !item.notas || /^Stock actual:|^Mín:|^Stock en mínimo|^Ciclo vencido|^Ciclo vigente/i.test(String(item.notas).trim());
 
     if (
       Number(item.cantidad) !== deficit ||
@@ -5969,15 +6643,30 @@ function renderShoppingListTab() {
     const info = resolvedMap.get(x.id_compra);
     return info && info.isAuto && info.mat && info.qty <= 0;
   }).length;
+  const expiredCyclesNotInShop = getActiveMaterialsSorted("all").filter((m) => {
+    const lc = getMaterialLifecycleStatus(m);
+    if (!lc.active || lc.status !== "vencido") return false;
+    return !pending.some((c) => c.material_id === m.id_material);
+  });
   return `
+    ${expiredCyclesNotInShop.length > 0 ? `
+      <div class="alert-banner alert-banner--warn" style="margin-bottom:12px; border-color:rgba(220,38,38,0.42);">
+        <div style="font-size:12.5px; line-height:1.45;">
+          <strong style="color:#dc2626;"><i class="fas fa-screwdriver-wrench"></i> ${expiredCyclesNotInShop.length} herramienta(s)/equipo(s) cumplieron su ciclo:</strong>
+          ${expiredCyclesNotInShop.slice(0, 4).map((m) => `<strong>${escapeHtml(m.nombre)}</strong>`).join(", ")}${expiredCyclesNotInShop.length > 4 ? ` y ${expiredCyclesNotInShop.length - 4} más` : ""}.
+          Agrégalos a la Lista de Compras para priorizar su reposición o presupuesto de mantenimiento.
+        </div>
+        <button type="button" class="btn btn--berry btn--sm" onclick="autoPopulateShoppingListFromLowStock()"><i class="fas fa-bolt"></i> Traer a Lista</button>
+      </div>
+    ` : ""}
     <div class="card">
       <div class="card-header">
         <div>
           <h2 class="card-title"><i class="fas fa-cart-shopping" style="color:#d97706;"></i> Lista de Compras (${pending.length} pendientes)</h2>
-          <div style="font-size:12px; color:var(--text-muted);">Estimado: <strong class="mono" style="color:var(--text-brand);">${fmtUsd(estTotal)}</strong> (${fmtBs(estTotal)}) · Cantidad automática: <strong>Stock Mínimo − Stock Actual</strong></div>
+          <div style="font-size:12px; color:var(--text-muted);">Estimado: <strong class="mono" style="color:var(--text-brand);">${fmtUsd(estTotal)}</strong> (${fmtBs(estTotal)}) · Incluye <strong>Stock Bajo</strong> y <strong>Ciclos / Mantenimientos vencidos</strong></div>
         </div>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          ${coveredPendingCount > 0 ? `<button type="button" class="btn btn--outline btn--sm" onclick="clearCoveredShoppingItems()" title="Eliminar ítems cuyo stock actual ya alcanzó el mínimo"><i class="fas fa-broom"></i> Quitar cubiertos (${coveredPendingCount})</button>` : ""}
+          ${coveredPendingCount > 0 ? `<button type="button" class="btn btn--outline btn--sm" onclick="clearCoveredShoppingItems()" title="Eliminar ítems cuyo stock o ciclo ya está cubierto"><i class="fas fa-broom"></i> Quitar cubiertos (${coveredPendingCount})</button>` : ""}
           <button type="button" class="btn btn--warning btn--sm" onclick="autoPopulateShoppingListFromLowStock()"><i class="fas fa-bolt"></i> Traer Stock Bajo</button>
           <button type="button" class="btn btn--plum btn--sm" onclick="openAddCustomShoppingItemModal()"><i class="fas fa-plus"></i> Agregar Ítem</button>
           <button type="button" class="btn btn--success btn--sm" onclick="shareShoppingListWhatsApp()"><i class="fab fa-whatsapp"></i> Enviar / Copiar Lista</button>
@@ -5989,28 +6678,40 @@ function renderShoppingListTab() {
           <tbody>
             ${[...pending, ...bought].map((c) => {
               const info = resolvedMap.get(c.id_compra) || getShoppingItemResolvedValues(c);
+              const lc = info.lifecycle;
               const displayName = (!c.comprado && info.mat && info.mat.nombre) || c.nombre;
               const displayProv = (!c.comprado && info.mat && info.mat.proveedor) || c.proveedor || "—";
               const isCoveredAuto = !c.comprado && info.isAuto && info.mat && info.qty <= 0;
+              const isMaint = info.isCycleItem && lc.tipoCiclo === "mantenimiento";
+              const cyclePill = (!c.comprado && info.isCycleItem)
+                ? `<span class="badge ${lc.badgeClass}" style="margin-left:6px; font-size:10px;"><i class="fas ${isMaint ? "fa-screwdriver-wrench" : "fa-clock"}"></i> ${escapeHtml(lc.label)}</span>`
+                : "";
               const itemSubNote = (!c.comprado && info.mat)
-                ? `Stock actual: ${info.stockAct} · Mínimo: ${info.stockMin}${!info.isAuto ? " · Cantidad manual" : ""}`
+                ? (info.isCycleItem
+                    ? `${isMaint ? "Mantenimiento preventivo" : "Reposición por desgaste"} · Hasta ${formatShortDate(lc.dueDate)} (${lc.durationLabel})${!lc.soloTiempo ? ` · Stock ${info.stockAct}/${info.stockMin}` : ""}${!info.isAuto ? " · Cantidad manual" : ""}`
+                    : `Stock actual: ${info.stockAct} · Mínimo: ${info.stockMin}${!info.isAuto ? " · Cantidad manual" : ""}`)
                 : (c.notas || "");
               const qtySubHtml = (!c.comprado && info.mat)
                 ? (info.isAuto
                     ? (info.qty > 0
-                        ? `<div style="font-size:10.5px; color:var(--text-muted);">Mín ${info.stockMin} − Act ${info.stockAct}</div>`
-                        : `<div style="font-size:10.5px; color:#059669; font-weight:700;">✓ Al mínimo</div>`)
-                    : `<div style="font-size:10.5px; color:var(--text-muted);">Manual (faltan ${info.deficit})</div>`)
+                        ? (info.isCycleDue
+                            ? `<div style="font-size:10.5px; color:#dc2626; font-weight:700;">⏰ ${escapeHtml(lc.remainingLabel)}</div>`
+                            : `<div style="font-size:10.5px; color:var(--text-muted);">Mín ${info.stockMin} − Act ${info.stockAct}</div>`)
+                        : `<div style="font-size:10.5px; color:#059669; font-weight:700;">${info.isCycleItem && lc.soloTiempo ? "✓ Ciclo vigente" : "✓ Al mínimo"}</div>`)
+                    : `<div style="font-size:10.5px; color:var(--text-muted);">${info.isCycleItem ? `Ciclo ${escapeHtml(lc.durationLabel)}` : `Manual (faltan ${info.deficit})`}</div>`)
                 : "";
+              const actionBtnLabel = info.isCycleItem
+                ? (isMaint ? "Realizado" : "Comprado / Renovar")
+                : "Comprado";
               return `
               <tr style="${c.comprado ? "opacity:0.55;" : ""}">
-                <td><strong style="${c.comprado ? "text-decoration:line-through;" : ""}">${escapeHtml(displayName)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(itemSubNote)}</div></td>
+                <td><strong style="${c.comprado ? "text-decoration:line-through;" : ""}">${escapeHtml(displayName)}</strong>${cyclePill}<div style="font-size:11px; color:var(--text-muted);">${escapeHtml(itemSubNote)}</div></td>
                 <td class="mono"><strong style="color:${isCoveredAuto ? "#059669" : "inherit"};">${info.qty} ${escapeHtml(info.unidad)}</strong>${qtySubHtml}</td>
                 <td class="mono" style="font-weight:700; color:var(--text-brand);">${fmtUsd(info.totalCost)}</td>
                 <td style="font-size:12px;">${escapeHtml(displayProv)}</td>
-                <td><span class="badge ${c.comprado || isCoveredAuto ? "badge--ok" : (c.prioridad === "alta" ? "badge--danger" : "badge--warn")}">${c.comprado ? "Comprado" : isCoveredAuto ? "Cubierto" : "Pendiente"}</span></td>
+                <td><span class="badge ${c.comprado || isCoveredAuto ? "badge--ok" : (c.prioridad === "alta" ? "badge--danger" : "badge--warn")}">${c.comprado ? (c.notas && /renovado|realizado/i.test(c.notas) ? "Realizado" : "Comprado") : isCoveredAuto ? "Cubierto" : "Pendiente"}</span></td>
                 <td><div style="display:flex; gap:5px;">
-                  ${!c.comprado && info.qty > 0 ? `<button type="button" class="btn btn--success btn--xs" onclick="markShoppingItemPurchasedAndRestock('${escapeHtml(c.id_compra)}')"><i class="fas fa-check"></i> Comprado</button>` : ""}
+                  ${!c.comprado && info.qty > 0 ? `<button type="button" class="btn btn--success btn--xs" onclick="markShoppingItemPurchasedAndRestock('${escapeHtml(c.id_compra)}')"><i class="fas ${info.isCycleItem ? "fa-rotate" : "fa-check"}"></i> ${actionBtnLabel}</button>` : ""}
                   <button type="button" class="btn btn--danger btn--xs" onclick="deleteShoppingItem('${escapeHtml(c.id_compra)}')"><i class="fas fa-trash"></i></button>
                 </div></td>
               </tr>
@@ -6038,15 +6739,25 @@ function addMaterialToShoppingList(matId) {
     showToast(`"${m.nombre}" ya está en la Lista de Compras (${info.qty} ${info.unidad}).`, "warn");
     return;
   }
+  const lc = getMaterialLifecycleStatus(m);
   const stockMin = Math.max(0, Number(m.stock_minimo) || 0);
   const stockAct = Math.max(0, Number(m.stock_actual) || 0);
   const qty = calcMaterialReplenishQty(m);
   if (qty <= 0) {
     openAddCustomShoppingItemModal(m.id_material);
-    showToast(`"${m.nombre}" ya cumple su mínimo (${stockAct}/${stockMin}). Indica la cantidad adicional si deseas comprarlo.`, "info");
+    if (lc.active && lc.status === "por_vencer") {
+      showToast(`"${m.nombre}" está por cumplir su ciclo (${lc.remainingLabel}). Confirma para presupuestarlo en Compras.`, "info");
+    } else if (lc.active && lc.soloTiempo) {
+      showToast(`"${m.nombre}" está vigente hasta ${formatShortDate(lc.dueDate)}. Confirma si deseas agregarlo anticipadamente.`, "info");
+    } else {
+      showToast(`"${m.nombre}" ya cumple su mínimo (${stockAct}/${stockMin}). Indica la cantidad adicional si deseas comprarlo.`, "info");
+    }
     return;
   }
   const unitCost = Number(m.costo_unitario) || 0;
+  const notesStr = (lc.active && lc.status === "vencido")
+    ? `Ciclo vencido (${formatShortDate(lc.dueDate)}) · ${lc.durationLabel}`
+    : `Mín: ${stockMin} − Actual: ${stockAct}`;
   db.lista_compras.unshift({
     id_compra: "CMP-" + Date.now(),
     material_id: m.id_material,
@@ -6059,12 +6770,12 @@ function addMaterialToShoppingList(matId) {
     proveedor: m.proveedor || "",
     prioridad: "alta",
     comprado: false,
-    notas: `Mín: ${stockMin} − Actual: ${stockAct}`,
+    notas: notesStr,
     fecha_agregado: getTodayISO()
   });
   saveDatabase(true, `Lista compras +${m.nombre}`);
   renderApp();
-  showToast(`🛒 "${m.nombre}" enviado a Lista de Compras (${qty} ${m.unidad} para completar mínimo).`, "ok");
+  showToast(`🛒 "${m.nombre}" enviado a Lista de Compras (${qty} ${m.unidad}${lc.active && lc.status === "vencido" ? " · ciclo vencido" : " para completar mínimo"}).`, "ok");
 }
 
 function autoPopulateShoppingListFromLowStock() {
@@ -6076,10 +6787,14 @@ function autoPopulateShoppingListFromLowStock() {
     .filter((m) => m.activo !== false && calcMaterialReplenishQty(m) > 0)
     .forEach((m) => {
       if (db.lista_compras.some((c) => c.material_id === m.id_material && !c.comprado)) return;
+      const lc = getMaterialLifecycleStatus(m);
       const stockMin = Math.max(0, Number(m.stock_minimo) || 0);
       const stockAct = Math.max(0, Number(m.stock_actual) || 0);
       const qty = calcMaterialReplenishQty(m);
       const unitCost = Number(m.costo_unitario) || 0;
+      const notesStr = (lc.active && lc.status === "vencido")
+        ? `Ciclo vencido (${formatShortDate(lc.dueDate)}) · ${lc.durationLabel}`
+        : `Mín: ${stockMin} − Actual: ${stockAct}`;
       db.lista_compras.unshift({
         id_compra: `CMP-${baseTs}-${added}`,
         material_id: m.id_material,
@@ -6092,23 +6807,23 @@ function autoPopulateShoppingListFromLowStock() {
         proveedor: m.proveedor || "",
         prioridad: "alta",
         comprado: false,
-        notas: `Mín: ${stockMin} − Actual: ${stockAct}`,
+        notas: notesStr,
         fecha_agregado: getTodayISO()
       });
       added++;
     });
   if (added > 0 || updated > 0) {
-    saveDatabase(true, "Traer stock bajo a lista de compras");
+    saveDatabase(true, "Traer stock bajo y ciclos vencidos a lista de compras");
   }
   renderApp();
   if (added > 0 && updated > 0) {
-    showToast(`⚡ ${added} material(es) agregados y ${updated} cantidad(es) recalculadas al stock mínimo.`, "ok");
+    showToast(`⚡ ${added} registro(s) agregados y ${updated} cantidad(es) recalculadas.`, "ok");
   } else if (added > 0) {
-    showToast(`⚡ ${added} material(es) agregados con la diferencia exacta al stock mínimo.`, "ok");
+    showToast(`⚡ ${added} material(es) / mantenimiento(s) agregados a la Lista de Compras.`, "ok");
   } else if (updated > 0) {
-    showToast(`⚡ ${updated} cantidad(es) recalculadas según Stock Mínimo − Stock Actual.`, "ok");
+    showToast(`⚡ ${updated} cantidad(es) recalculadas según inventario y ciclos.`, "ok");
   } else {
-    showToast("Todo el stock por debajo del mínimo ya está en la lista y actualizado.", "ok");
+    showToast("Todo el stock bajo y los ciclos vencidos ya están en la lista y actualizados.", "ok");
   }
 }
 
@@ -6138,16 +6853,20 @@ function openAddCustomShoppingItemModal(preselectMatId = "") {
       <div class="modal-box modal-box--sm">
         <div class="modal-header"><h3><i class="fas fa-cart-plus"></i> Agregar a Lista de Compras</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="shop-item-form" class="modal-body" onsubmit="saveCustomShoppingItem(event)">
-          <div class="form-field"><label>Material de inventario (opcional)</label><select id="sh-mat-pick" class="form-select" onchange="prefillShoppingModalFromMat(this.value)"><option value="">— Ítem libre —</option>${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === preselectMatId ? "selected" : ""}>${escapeHtml(formatMaterialPickerLabel(m))} (Stock: ${m.stock_actual} / Mín: ${m.stock_minimo})</option>`).join("")}</select></div>
+          <div class="form-field"><label>Material / Equipo de inventario (opcional)</label><select id="sh-mat-pick" class="form-select" onchange="prefillShoppingModalFromMat(this.value)"><option value="">— Ítem libre —</option>${mats.map((m) => {
+            const lc = getMaterialLifecycleStatus(m);
+            const suffix = lc.active && lc.soloTiempo ? `Ciclo: ${lc.shortLabel} · ${formatShortDate(lc.dueDate)}` : `Stock: ${m.stock_actual} / Mín: ${m.stock_minimo}`;
+            return `<option value="${m.id_material}" ${m.id_material === preselectMatId ? "selected" : ""}>${escapeHtml(formatMaterialPickerLabel(m))} (${suffix})</option>`;
+          }).join("")}</select></div>
           <div id="sh-mat-calc-hint" class="hidden" style="padding:8px 11px; border-radius:9px; background:var(--bg-subtle); border:1px solid var(--border-subtle); font-size:12px; color:var(--text-secondary);"></div>
-          <div class="form-field"><label>Nombre *</label><input id="sh-nombre" class="form-input" required placeholder="Ej: Silicón en barra" /></div>
+          <div class="form-field"><label>Nombre *</label><input id="sh-nombre" class="form-input" required placeholder="Ej: Silicón en barra / Mantenimiento Plotter Cameo" /></div>
           <div class="form-grid">
             <div class="form-field"><label>Cantidad *</label><input id="sh-qty" type="number" min="0.05" step="0.05" required class="form-input mono" value="1" /></div>
             <div class="form-field"><label>Unidad</label><select id="sh-unit" class="form-select">${getMaterialUnits().map((u) => `<option value="${escapeHtml(u)}">${escapeHtml(u)}</option>`).join("")}</select></div>
             <div class="form-field"><label>Costo Est. Unit. ($)</label><input id="sh-cost" type="number" min="0" step="0.01" class="form-input mono" value="0" /></div>
             <div class="form-field"><label>Prioridad</label><select id="sh-prio" class="form-select"><option value="normal">Normal</option><option value="alta">🔥 Urgente</option></select></div>
           </div>
-          <div class="form-field"><label>Proveedor</label><input id="sh-prov" class="form-input" /></div>
+          <div class="form-field"><label>Proveedor / Técnico</label><input id="sh-prov" class="form-input" /></div>
         </form>
         <div class="modal-footer"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="shop-item-form" class="btn btn--berry">Agregar</button></div>
       </div>
@@ -6163,6 +6882,7 @@ function prefillShoppingModalFromMat(matId) {
     if (hint) { hint.innerHTML = ""; hint.classList.add("hidden"); }
     return;
   }
+  const lc = getMaterialLifecycleStatus(m);
   const stockMin = Math.max(0, Number(m.stock_minimo) || 0);
   const stockAct = Math.max(0, Number(m.stock_actual) || 0);
   const deficit = calcMaterialReplenishQty(m);
@@ -6171,10 +6891,16 @@ function prefillShoppingModalFromMat(matId) {
   document.getElementById("sh-cost").value = m.costo_unitario || 0;
   document.getElementById("sh-prov").value = m.proveedor || "";
   document.getElementById("sh-qty").value = deficit > 0 ? deficit : 1;
-  document.getElementById("sh-prio").value = deficit > 0 ? "alta" : "normal";
+  document.getElementById("sh-prio").value = (deficit > 0 || (lc.active && lc.status !== "vigente")) ? "alta" : "normal";
   if (hint) {
-    if (deficit > 0) {
+    if (lc.active && lc.status === "vencido") {
+      hint.innerHTML = `<i class="fas fa-screwdriver-wrench" style="color:#dc2626;"></i> <strong>${escapeHtml(lc.label)}</strong> · ${escapeHtml(lc.remainingLabel)} (Hasta ${formatShortDate(lc.dueDate)} · ciclo ${escapeHtml(lc.durationLabel)}).`;
+    } else if (lc.active && lc.status === "por_vencer") {
+      hint.innerHTML = `<i class="fas fa-hourglass-half" style="color:#d97706;"></i> <strong>Por cumplir ciclo:</strong> ${escapeHtml(lc.remainingLabel)} (Vence ${formatShortDate(lc.dueDate)} · ciclo ${escapeHtml(lc.durationLabel)}). Puedes presupuestarlo desde ahora.`;
+    } else if (deficit > 0) {
       hint.innerHTML = `<i class="fas fa-calculator" style="color:var(--text-brand);"></i> Sugerido para completar mínimo: <strong>${deficit} ${escapeHtml(m.unidad)}</strong> <span class="mono" style="color:var(--text-muted);">(Mín. ${stockMin} − Actual ${stockAct})</span>`;
+    } else if (lc.active && lc.soloTiempo) {
+      hint.innerHTML = `<i class="fas fa-circle-check" style="color:#059669;"></i> Ciclo vigente hasta <strong>${formatShortDate(lc.dueDate)}</strong> (${escapeHtml(lc.remainingLabel)}).`;
     } else {
       hint.innerHTML = `<i class="fas fa-check-circle" style="color:#059669;"></i> Stock actual (<strong class="mono">${stockAct}</strong>) ya cubre el mínimo (<strong class="mono">${stockMin}</strong>). Indica la cantidad adicional que deseas comprar.`;
     }
@@ -6193,12 +6919,17 @@ function saveCustomShoppingItem(e) {
   if (matId) {
     const m = getMaterialById(matId);
     if (m) {
+      const lc = getMaterialLifecycleStatus(m);
       const stockMin = Math.max(0, Number(m.stock_minimo) || 0);
       const stockAct = Math.max(0, Number(m.stock_actual) || 0);
       const deficit = calcMaterialReplenishQty(m);
-      notas = (deficit > 0 && Math.abs(qty - deficit) < 0.0001)
-        ? `Mín: ${stockMin} − Actual: ${stockAct}`
-        : "Cantidad manual";
+      if (lc.active && lc.status === "vencido" && Math.abs(qty - deficit) < 0.0001) {
+        notas = `Ciclo vencido (${formatShortDate(lc.dueDate)}) · ${lc.durationLabel}`;
+      } else if (deficit > 0 && Math.abs(qty - deficit) < 0.0001) {
+        notas = `Mín: ${stockMin} − Actual: ${stockAct}`;
+      } else {
+        notas = "Cantidad manual";
+      }
     }
   }
   db.lista_compras.unshift({
@@ -6221,31 +6952,78 @@ function saveCustomShoppingItem(e) {
   renderApp();
 }
 
+function recalcSwalBuyRenewDue() {
+  const sEl = document.getElementById("sw-buy-start");
+  const vEl = document.getElementById("sw-buy-dur-val");
+  const uEl = document.getElementById("sw-buy-dur-unit");
+  const dEl = document.getElementById("sw-buy-due");
+  if (!sEl || !vEl || !uEl || !dEl) return;
+  const due = addLifecycleDurationToDate(sEl.value || getTodayISO(), Math.max(1, Math.round(Number(vEl.value) || 1)), uEl.value || "meses");
+  if (due) dEl.value = due;
+}
+
 function markShoppingItemPurchasedAndRestock(compraId) {
   const item = (db.lista_compras || []).find((c) => c.id_compra === compraId);
   if (!item) return;
   const info = getShoppingItemResolvedValues(item);
+  const lc = info.lifecycle;
+  const hasCycle = Boolean(info.mat && lc.active);
+  const isMaint = hasCycle && lc.tipoCiclo === "mantenimiento";
+  const isSoloTime = hasCycle && lc.soloTiempo;
   const displayName = (info.mat && info.mat.nombre) || item.nombre;
   const initQty = info.qty > 0 ? info.qty : 1;
   const initTotal = info.qty > 0 ? info.totalCost : round2(initQty * info.unitCost);
   const unitCostRef = info.unitCost || 0;
+  const todayIso = getTodayISO();
+  const nextDueInit = hasCycle ? addLifecycleDurationToDate(todayIso, lc.durationVal, lc.durationUnit) : "";
+
   Swal.fire({
-    title: `Confirmar compra: ${displayName}`,
+    title: isMaint ? `Confirmar mantenimiento: ${displayName}` : `Confirmar compra: ${displayName}`,
     html: `
       <div style="text-align:left; font-size:13px;">
-        ${info.mat ? `<div style="margin-bottom:8px; padding:7px 10px; border-radius:8px; background:#f8fafc; border:1px solid #e2e8f0; font-size:12px; color:#475569;">Stock actual: <strong>${info.stockAct}</strong> · Mínimo: <strong>${info.stockMin}</strong> · Faltante: <strong>${info.deficit} ${escapeHtml(info.unidad)}</strong></div>` : ""}
-        <label style="font-weight:700;">Cantidad comprada (${escapeHtml(info.unidad)}):</label>
-        <input id="sw-buy-qty" type="number" min="0.05" step="0.05" value="${initQty}" class="swal2-input" style="margin:6px 0 10px; width:100%;" oninput="${unitCostRef > 0 ? `const q=Number(this.value)||0; const tEl=document.getElementById('sw-buy-tot'); if(tEl) tEl.value=(Math.round(q*${unitCostRef}*100)/100).toFixed(2);` : ""}" />
+        ${info.mat && !isSoloTime ? `<div style="margin-bottom:8px; padding:7px 10px; border-radius:8px; background:#f8fafc; border:1px solid #e2e8f0; font-size:12px; color:#475569;">Stock actual: <strong>${info.stockAct}</strong> · Mínimo: <strong>${info.stockMin}</strong> · Faltante: <strong>${info.deficit} ${escapeHtml(info.unidad)}</strong></div>` : ""}
+        ${hasCycle ? `
+          <div style="margin-bottom:10px; padding:9px 11px; border-radius:10px; background:#fdf2f8; border:1px solid #f5d0fe; font-size:12px; color:#542b5e;">
+            <label style="display:flex; align-items:center; gap:7px; font-weight:800; cursor:pointer; margin-bottom:7px;">
+              <input type="checkbox" id="sw-buy-renew" checked style="width:16px; height:16px;" onchange="const bx=document.getElementById('sw-buy-renew-fields'); if(bx) bx.style.display=this.checked?'block':'none';" />
+              <span>🔄 Reiniciar ciclo (Desde / Hasta) · ${escapeHtml(lc.durationLabel)}</span>
+            </label>
+            <div id="sw-buy-renew-fields">
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-bottom:6px;">
+                <div>
+                  <label style="font-size:11px; font-weight:700; display:block; margin-bottom:2px;">Desde:</label>
+                  <input id="sw-buy-start" type="date" value="${todayIso}" onchange="recalcSwalBuyRenewDue()" style="width:100%; padding:5px 7px; border:1px solid #d8b4fe; border-radius:7px; font-size:12px;" />
+                </div>
+                <div>
+                  <label style="font-size:11px; font-weight:700; display:block; margin-bottom:2px;">Hasta (Próximo):</label>
+                  <input id="sw-buy-due" type="date" value="${nextDueInit}" style="width:100%; padding:5px 7px; border:1px solid #d8b4fe; border-radius:7px; font-size:12px;" />
+                </div>
+              </div>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <span style="font-size:11px; font-weight:700;">Vida útil:</span>
+                <input id="sw-buy-dur-val" type="number" min="1" max="1200" step="1" value="${lc.durationVal}" oninput="recalcSwalBuyRenewDue()" style="width:66px; padding:4px 7px; border:1px solid #d8b4fe; border-radius:7px; font-size:12px;" />
+                <select id="sw-buy-dur-unit" onchange="recalcSwalBuyRenewDue()" style="padding:4px 7px; border:1px solid #d8b4fe; border-radius:7px; font-size:12px;">
+                  <option value="meses" ${lc.durationUnit === "meses" ? "selected" : ""}>meses</option>
+                  <option value="dias" ${lc.durationUnit === "dias" ? "selected" : ""}>días</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        ` : ""}
+        ${isSoloTime ? `<input id="sw-buy-qty" type="hidden" value="${initQty}" />` : `
+          <label style="font-weight:700;">Cantidad comprada (${escapeHtml(info.unidad)}):</label>
+          <input id="sw-buy-qty" type="number" min="0.05" step="0.05" value="${initQty}" class="swal2-input" style="margin:6px 0 10px; width:100%;" oninput="${unitCostRef > 0 ? `const q=Number(this.value)||0; const tEl=document.getElementById('sw-buy-tot'); if(tEl) tEl.value=(Math.round(q*${unitCostRef}*100)/100).toFixed(2);` : ""}" />
+        `}
         <label style="font-weight:700;">Monto real pagado ($ USD):</label>
         <input id="sw-buy-tot" type="number" min="0" step="0.01" value="${initTotal}" class="swal2-input" style="margin:6px 0 10px; width:100%;" />
         <label style="display:flex; gap:7px; font-weight:700;"><input type="checkbox" id="sw-buy-fin" checked style="width:16px; height:16px;" /> Registrar egreso en Finanzas</label>
       </div>
     `,
     showCancelButton: true,
-    confirmButtonText: "✅ Sumar Stock",
+    confirmButtonText: hasCycle ? (isMaint ? "✅ Realizado y Renovar Ciclo" : "✅ Confirmar y Renovar Ciclo") : "✅ Sumar Stock",
     confirmButtonColor: "#059669",
     preConfirm: () => {
-      const boughtQty = round2(Number(document.getElementById("sw-buy-qty")?.value) || 0);
+      const boughtQty = isSoloTime ? Math.max(1, initQty) : round2(Number(document.getElementById("sw-buy-qty")?.value) || 0);
       if (boughtQty <= 0) {
         Swal.showValidationMessage("Indica una cantidad comprada mayor a 0.");
         return false;
@@ -6253,36 +7031,100 @@ function markShoppingItemPurchasedAndRestock(compraId) {
       const totRaw = document.getElementById("sw-buy-tot")?.value;
       const paid = round2(totRaw !== "" && totRaw !== undefined ? Number(totRaw) : initTotal);
       const registerFin = Boolean(document.getElementById("sw-buy-fin")?.checked);
-      return { boughtQty, paid: Math.max(0, paid), registerFin };
+      const renewCycle = hasCycle && Boolean(document.getElementById("sw-buy-renew")?.checked);
+      const renewStart = renewCycle ? cleanDateISO(document.getElementById("sw-buy-start")?.value || todayIso, false) : "";
+      const renewVal = renewCycle ? Math.max(1, Math.round(Number(document.getElementById("sw-buy-dur-val")?.value) || lc.durationVal || 6)) : 0;
+      const renewUnit = renewCycle && document.getElementById("sw-buy-dur-unit")?.value === "dias" ? "dias" : "meses";
+      const renewDue = renewCycle
+        ? (cleanDateISO(document.getElementById("sw-buy-due")?.value || "", false) || addLifecycleDurationToDate(renewStart, renewVal, renewUnit))
+        : "";
+      return { boughtQty, paid: Math.max(0, paid), registerFin, renewCycle, renewStart, renewVal, renewUnit, renewDue };
     }
   }).then((res) => {
     if (!res.isConfirmed || !res.value) return;
-    const { boughtQty, paid, registerFin } = res.value;
+    const { boughtQty, paid, registerFin, renewCycle, renewStart, renewVal, renewUnit, renewDue } = res.value;
     item.comprado = true;
     item.cantidad = boughtQty;
     item.unidad = info.unidad;
     item.costo_estimado_total = paid;
     if (boughtQty > 0 && paid > 0) item.costo_estimado_unit = Math.round((paid / boughtQty) * 1000) / 1000;
+    if (renewCycle) {
+      item.notas = `${isMaint ? "Realizado" : "Renovado"} ${formatShortDate(renewStart)} → ${formatShortDate(renewDue)}`;
+    }
     if (item.material_id) {
       const m = getMaterialById(item.material_id);
       if (m) {
-        m.stock_actual = round2((Number(m.stock_actual) || 0) + boughtQty);
+        if (!isSoloTime) {
+          m.stock_actual = round2((Number(m.stock_actual) || 0) + boughtQty);
+        }
         m.ultima_actualizacion = getTodayISO();
         if (paid > 0 && boughtQty > 0) m.costo_unitario = Math.round((paid / boughtQty) * 1000) / 1000;
-        db.movimientos_materiales.unshift({ id_mov_mat: "MM-" + Date.now(), fecha_hora: getLocalDateTimeISO(), material_id: m.id_material, material_nombre: m.nombre, tipo: "compra", cantidad: boughtQty, unidad: m.unidad, costo_unitario: m.costo_unitario, costo_total: paid, orden_id: "", codigo_orden: "", motivo: "Lista de Compras", usuario_nombre: currentUser.nombre, stock_resultante: m.stock_actual });
+        if (renewCycle) {
+          m.control_tiempo = true;
+          m.fecha_inicio_ciclo = renewStart;
+          m.vida_util_valor = renewVal;
+          m.vida_util_unidad = renewUnit;
+          m.fecha_proximo_cambio = renewDue;
+          setMaterialLifecycleMeta(m.id_material, m);
+        }
+        const movType = isSoloTime ? (isMaint ? "mantenimiento" : "renovacion_ciclo") : "compra";
+        const movReason = renewCycle
+          ? `Lista de Compras · Nuevo ciclo ${formatShortDate(renewStart)} → ${formatShortDate(renewDue)}`
+          : "Lista de Compras";
+        db.movimientos_materiales.unshift({
+          id_mov_mat: "MM-" + Date.now(),
+          fecha_hora: getLocalDateTimeISO(),
+          material_id: m.id_material,
+          material_nombre: m.nombre,
+          tipo: movType,
+          cantidad: isSoloTime ? 0 : boughtQty,
+          unidad: m.unidad,
+          costo_unitario: m.costo_unitario,
+          costo_total: paid,
+          orden_id: "",
+          codigo_orden: "",
+          motivo: movReason,
+          usuario_nombre: currentUser.nombre,
+          stock_resultante: m.stock_actual
+        });
       }
     }
     if (registerFin && paid > 0 && isManager(currentUser)) {
       const acc = getBankAccounts()[0];
       const boughtMat = item.material_id ? getMaterialById(item.material_id) : null;
-      const finCat = boughtMat && getMaterialInventoryType(boughtMat) === "consumible" ? "Reposición Insumos y Consumibles" : "Compra de Materiales";
+      const finCat = isMaint
+        ? "Mantenimiento Máquinas"
+        : (boughtMat && getMaterialInventoryType(boughtMat) === "consumible" ? "Reposición Insumos y Consumibles" : "Compra de Materiales");
       const rateNow = getActiveWorkshopRate();
-      db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra: ${boughtQty} ${info.unidad} ${displayName}`, orden_id: "", codigo_orden: "", monto_usd: paid, monto_bs: round2(paid * rateNow), tasa_bcv: rateNow, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: item.proveedor || "Lista Compras", comprobante_foto: "", registrado_por: currentUser.nombre });
+      db.finanzas.unshift({
+        id_movimiento: "FIN-" + Date.now(),
+        fecha_hora: getLocalDateTimeISO(),
+        tipo: "egreso",
+        categoria: finCat,
+        concepto: isMaint ? `Mantenimiento: ${displayName}` : `Compra: ${boughtQty} ${info.unidad} ${displayName}`,
+        orden_id: "",
+        codigo_orden: "",
+        monto_usd: paid,
+        monto_bs: round2(paid * rateNow),
+        tasa_bcv: rateNow,
+        metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd",
+        cuenta_id: acc.id,
+        cuenta_nombre: acc.nombre,
+        referencia: item.proveedor || "Lista Compras",
+        comprobante_foto: "",
+        registrado_por: currentUser.nombre
+      });
     }
     syncPendingShoppingListFromInventory();
-    saveDatabase(true, `Compra ${displayName}`);
+    saveDatabase(true, `${isMaint ? "Mantenimiento" : "Compra"} ${displayName}`);
     renderApp();
-    showToast(`✅ +${boughtQty} ${info.unidad} de "${displayName}" sumados al inventario.`, "ok");
+    if (renewCycle && isSoloTime) {
+      showToast(`🔄 "${displayName}" renovado: ${formatShortDate(renewStart)} → ${formatShortDate(renewDue)}.`, "ok");
+    } else if (renewCycle) {
+      showToast(`✅ +${boughtQty} ${info.unidad} sumados y ciclo renovado hasta ${formatShortDate(renewDue)}.`, "ok");
+    } else {
+      showToast(`✅ +${boughtQty} ${info.unidad} de "${displayName}" sumados al inventario.`, "ok");
+    }
   });
 }
 
@@ -6306,7 +7148,10 @@ function shareShoppingListWhatsApp() {
     ``,
     ...pending.map(({ item: c, info }, i) => {
       const name = (info.mat && info.mat.nombre) || c.nombre;
-      return `${i + 1}. ${c.prioridad === "alta" ? "🔴 " : "• "}*${name}* — ${info.qty} ${info.unidad}${info.totalCost > 0 ? ` (~${fmtUsd(info.totalCost)})` : ""}`;
+      const isMaint = info.isCycleItem && info.lifecycle.tipoCiclo === "mantenimiento";
+      const ico = isMaint ? "🔧 " : (c.prioridad === "alta" ? "🔴 " : "• ");
+      const qtyTxt = isMaint && info.lifecycle.soloTiempo ? "Mantenimiento preventivo" : `${info.qty} ${info.unidad}`;
+      return `${i + 1}. ${ico}*${name}* — ${qtyTxt}${info.totalCost > 0 ? ` (~${fmtUsd(info.totalCost)})` : ""}`;
     }),
     ``,
     `💵 *Estimado:* ${fmtUsd(total)} (${fmtBs(total)})`
@@ -6318,22 +7163,57 @@ function shareShoppingListWhatsApp() {
 function renderMaterialsKardexTable() {
   const rows = db.movimientos_materiales.filter((mv) => matchesGlobalDateRange(mv.fecha_hora)).slice(0, 120);
   return `
-    <div class="card" style="padding:0; overflow:hidden;"><div class="table-wrap" style="border:none;"><table class="bc-table">
-      <thead><tr><th>Fecha</th><th>Material</th><th>Tipo</th><th>Cantidad</th><th>Costo</th><th>Motivo / Orden</th><th>Stock Final</th></tr></thead>
-      <tbody>
-        ${!rows.length ? `<tr><td colspan="7" style="text-align:center; padding:26px; color:var(--text-muted);">Sin movimientos en este rango.</td></tr>` : rows.map((mv) => `
-          <tr>
-            <td class="mono" style="font-size:11.5px;">${escapeHtml(mv.fecha_hora)}</td>
-            <td><strong>${escapeHtml(mv.material_nombre)}</strong></td>
-            <td><span class="badge ${mv.cantidad >= 0 ? "badge--ok" : mv.tipo === "salida_manual" ? "badge--warn" : "badge--berry"}">${mv.tipo === "compra" ? "Compra" : mv.tipo === "devolucion_orden" ? "Devolución" : mv.tipo === "consumo_orden" ? "Uso Orden" : mv.tipo === "salida_manual" ? "Salida Manual" : mv.tipo === "ajuste" ? "Ajuste" : "Merma"}</span></td>
-            <td class="mono" style="font-weight:800; color:${mv.cantidad >= 0 ? "#10b981" : "#dc2626"};">${mv.cantidad > 0 ? "+" : ""}${mv.cantidad} ${escapeHtml(mv.unidad)}</td>
-            <td class="mono">${fmtUsd(mv.costo_total)}</td>
-            <td style="font-size:12px;">${mv.codigo_orden ? `<span class="order-code-tag">#${escapeHtml(mv.codigo_orden)}</span> ` : ""}${escapeHtml(mv.motivo)}</td>
-            <td class="mono">${mv.stock_resultante} ${escapeHtml(mv.unidad)}</td>
-          </tr>
-        `).join("")}
-      </tbody>
-    </table></div></div>
+    <div class="card" style="padding:0; overflow:hidden;">
+      <div style="padding:10px 14px; border-bottom:1px solid var(--border-subtle); font-size:12px; color:var(--text-muted); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+        <span><i class="fas fa-hand-pointer" style="color:var(--bc-berry);"></i> Haz clic sobre cualquier código de orden (ej. <span class="order-code-tag" style="padding:1px 6px; font-size:10.5px;">#694</span>) para abrir directamente la orden y verificar sus materiales y movimientos.</span>
+        <span class="mono">Mostrando ${rows.length} de ${db.movimientos_materiales.length}</span>
+      </div>
+      <div class="table-wrap" style="border:none;"><table class="bc-table">
+        <thead><tr><th>Fecha</th><th>Material</th><th>Tipo</th><th>Cantidad</th><th>Costo</th><th>Motivo / Orden</th><th>Stock Final</th></tr></thead>
+        <tbody>
+          ${!rows.length ? `<tr><td colspan="7" style="text-align:center; padding:26px; color:var(--text-muted);">Sin movimientos en este rango.</td></tr>` : rows.map((mv) => {
+            const ordCode = extractOrderCodeFromMovement(mv);
+            const isCycleMov = mv.tipo === "renovacion_ciclo" || mv.tipo === "mantenimiento";
+            const badgeClass = isCycleMov
+              ? "badge--info"
+              : mv.cantidad >= 0
+                ? "badge--ok"
+                : mv.tipo === "salida_manual"
+                  ? "badge--warn"
+                  : "badge--berry";
+            const typeLabel = mv.tipo === "compra"
+              ? "Compra"
+              : mv.tipo === "devolucion_orden"
+                ? "Devolución"
+                : mv.tipo === "consumo_orden"
+                  ? "Uso Orden"
+                  : mv.tipo === "salida_manual"
+                    ? "Salida Manual"
+                    : mv.tipo === "ajuste"
+                      ? "Ajuste"
+                      : mv.tipo === "mantenimiento"
+                        ? "Mantenimiento"
+                        : mv.tipo === "renovacion_ciclo"
+                          ? "Ciclo Renovado"
+                          : "Merma";
+            const qtyDisplay = isCycleMov && Number(mv.cantidad) === 0
+              ? `<span style="color:#0284c7;">🔄 Ciclo</span>`
+              : `${mv.cantidad > 0 ? "+" : ""}${mv.cantidad} ${escapeHtml(mv.unidad)}`;
+            return `
+              <tr>
+                <td class="mono" style="font-size:11.5px;">${escapeHtml(mv.fecha_hora)}</td>
+                <td><strong>${escapeHtml(mv.material_nombre)}</strong></td>
+                <td><span class="badge ${badgeClass}">${typeLabel}</span></td>
+                <td class="mono" style="font-weight:800; color:${isCycleMov && Number(mv.cantidad) === 0 ? "#0284c7" : (mv.cantidad >= 0 ? "#10b981" : "#dc2626")};">${qtyDisplay}</td>
+                <td class="mono">${fmtUsd(mv.costo_total)}</td>
+                <td style="font-size:12px;">${ordCode ? `${renderOrderCodeLinkHtml(mv.orden_id, ordCode, { materialId: mv.material_id, fromKardex: true })} ` : ""}${escapeHtml(mv.motivo)}</td>
+                <td class="mono">${isCycleMov && Number(mv.cantidad) === 0 ? "—" : `${mv.stock_resultante} ${escapeHtml(mv.unidad)}`}</td>
+              </tr>
+            `;
+          }).join("")}
+        </tbody>
+      </table></div>
+    </div>
   `;
 }
 
@@ -6341,62 +7221,227 @@ function openMaterialModal(matId = null, defaultInvType = null) {
   const m = matId ? getMaterialById(matId) : null;
   const invType = m ? getMaterialInventoryType(m) : (defaultInvType === "consumible" ? "consumible" : "contable");
   const consSubCat = m ? getConsumableSubcategory(m) : (consumablesCatFilter !== "todas" && invType === "consumible" ? consumablesCatFilter : "Insumos consumibles");
+  const meta = getMaterialLifecycleMeta(m);
+  const initCtrlTime = m ? meta.control_tiempo : (invType === "consumible" && consSubCat === "Desgaste de herramientas/Equipos");
+  const initStart = meta.fecha_inicio_ciclo || getTodayISO();
+  const initDurVal = meta.vida_util_valor || 6;
+  const initDurUnit = meta.vida_util_unidad || "meses";
+  const initDue = meta.fecha_proximo_cambio || addLifecycleDurationToDate(initStart, initDurVal, initDurUnit);
+  const initSoloTiempo = m ? meta.solo_tiempo : true;
+  const initTipoCiclo = meta.tipo_ciclo || "cambio";
+  const initWarnDays = meta.alerta_previa_dias || 15;
+
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box">
-        <div class="modal-header"><h3><i class="fas ${invType === "consumible" ? "fa-bottle-droplet" : "fa-boxes-stacked"}"></i> ${m ? "Editar Producto" : (invType === "consumible" ? "Nuevo Insumo / Consumible" : "Nuevo Material Directo")}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-header"><h3><i class="fas ${invType === "consumible" ? "fa-bottle-droplet" : "fa-boxes-stacked"}"></i> ${m ? "Editar Producto / Equipo" : (invType === "consumible" ? "Nuevo Insumo / Herramienta / Equipo" : "Nuevo Material Directo")}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="mat-form" class="modal-body" onsubmit="saveMaterialFromModal(event, '${m ? m.id_material : ""}')">
           <div class="form-grid">
             <div class="form-field form-field--full">
               <label>Tipo de Inventario *</label>
               <select id="mat-inv-type" class="form-select" onchange="toggleMaterialTypeModalHint()">
                 <option value="contable" ${invType === "contable" ? "selected" : ""}>📦 1. Materiales Directos (Descuento por pedido / aparece en órdenes)</option>
-                <option value="consumible" ${invType === "consumible" ? "selected" : ""}>🧴 2. Insumos y Consumibles (Control por stock mínimo, no aparece en factura)</option>
+                <option value="consumible" ${invType === "consumible" ? "selected" : ""}>🧴 2. Insumos, Desgaste y Mantenimiento (Stock mínimo o por período de tiempo)</option>
               </select>
             </div>
             <div id="mat-cons-subcat-wrap" class="form-field form-field--full ${invType === "consumible" ? "" : "hidden"}">
               <label>Categoría de Insumos *</label>
-              <select id="mat-cons-subcat" class="form-select">
+              <select id="mat-cons-subcat" class="form-select" onchange="handleMaterialSubcatChange()">
                 <option value="Insumos consumibles" ${consSubCat === "Insumos consumibles" ? "selected" : ""}>🧴 Insumos consumibles (Silicón, tintas, pega, pinturas)</option>
-                <option value="Desgaste de herramientas/Equipos" ${consSubCat === "Desgaste de herramientas/Equipos" ? "selected" : ""}>🛠️ Desgaste de herramientas/Equipos (Cuchillas, tapetes, brocas, repuestos)</option>
+                <option value="Desgaste de herramientas/Equipos" ${consSubCat === "Desgaste de herramientas/Equipos" ? "selected" : ""}>🛠️ Desgaste de herramientas/Equipos (Cuchillas, tapetes, plotters Cameo, computadoras)</option>
               </select>
             </div>
-            <div class="form-field form-field--full"><label>Nombre del Producto *</label><input id="mat-nombre" class="form-input" required placeholder="Ej: Cartulina Opalina 200g / Silicón líquido / Cuchilla Cameo" value="${escapeHtml(m ? m.nombre : "")}" /></div>
-            <div class="form-field"><label>Código</label><input id="mat-codigo" class="form-input mono" placeholder="Ej: PF-200 / CONS-SIL" value="${escapeHtml(m ? m.codigo : "")}" /></div>
+            <div class="form-field form-field--full"><label>Nombre del Producto / Equipo *</label><input id="mat-nombre" class="form-input" required placeholder="Ej: Cartulina Opalina 200g / Cuchilla Cameo / Tapete 12x12 / Mantenimiento Plotter Cameo" value="${escapeHtml(m ? m.nombre : "")}" /></div>
+            <div class="form-field"><label>Código</label><input id="mat-codigo" class="form-input mono" placeholder="Ej: PF-200 / HER-CUCH / MANT-CAM" value="${escapeHtml(m ? m.codigo : "")}" /></div>
             <div class="form-field"><label>Unidad</label><select id="mat-unidad" class="form-select">${getMaterialUnits().map((u) => `<option value="${escapeHtml(u)}" ${(m && m.unidad === u) ? "selected" : ""}>${escapeHtml(u)}</option>`).join("")}</select></div>
-            <div class="form-field"><label>Stock Actual</label><input id="mat-stock" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_actual : 0}" /></div>
-            <div class="form-field"><label>Stock Mínimo (Alerta)</label><input id="mat-min" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_minimo : 5}" /></div>
           </div>
+
+          <!-- CONTROL DE DESGASTE Y MANTENIMIENTO PREVENTIVO POR TIEMPO -->
+          <div id="mat-lifecycle-section" class="mat-lifecycle-editor ${invType === "consumible" ? "" : "hidden"}">
+            <label class="mat-lifecycle-toggle-row">
+              <input type="checkbox" id="mat-ctrl-time" ${initCtrlTime ? "checked" : ""} onchange="toggleMaterialLifecycleFields()" style="width:17px; height:17px;" />
+              <div>
+                <strong><i class="fas fa-calendar-check" style="color:var(--bc-berry);"></i> Controlar desgaste / mantenimiento por período de tiempo</strong>
+                <div style="font-size:11.5px; color:var(--text-muted); font-weight:500;">Ideal para cuchillas, tapetes/mats de corte y mantenimiento preventivo de equipos (plotters Cameo, computadoras).</div>
+              </div>
+            </label>
+
+            <div id="mat-lifecycle-fields" class="${initCtrlTime ? "" : "hidden"}" style="display:flex; flex-direction:column; gap:10px; margin-top:10px;">
+              <div class="form-grid">
+                <div class="form-field">
+                  <label>Tipo de ciclo</label>
+                  <select id="mat-cycle-type" class="form-select" onchange="updateMaterialLifecycleModalPreview()">
+                    <option value="cambio" ${initTipoCiclo === "cambio" ? "selected" : ""}>🔄 Cambio / Reposición (Cuchilla, tapete, repuesto)</option>
+                    <option value="mantenimiento" ${initTipoCiclo === "mantenimiento" ? "selected" : ""}>🔧 Mantenimiento Preventivo (Plotter Cameo, PC)</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label>Modo de alerta</label>
+                  <select id="mat-time-only" class="form-select" onchange="toggleMaterialLifecycleFields()">
+                    <option value="true" ${initSoloTiempo ? "selected" : ""}>⏱️ Solo por Tiempo (al vencer pasa a Stock Bajo)</option>
+                    <option value="false" ${!initSoloTiempo ? "selected" : ""}>⏱️+📦 Mixto (Tiempo + Stock mínimo de repuestos)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-grid form-grid--3">
+                <div class="form-field">
+                  <label>Desde (Inicio / Activación) *</label>
+                  <input id="mat-cycle-start" type="date" class="form-input mono" value="${escapeHtml(initStart)}" oninput="recalcMaterialLifecycleDueDate()" />
+                </div>
+                <div class="form-field">
+                  <label>Duración / Vida útil *</label>
+                  <div style="display:flex; gap:6px;">
+                    <input id="mat-cycle-val" type="number" min="1" max="1200" step="1" class="form-input mono" style="width:80px;" value="${initDurVal}" oninput="recalcMaterialLifecycleDueDate()" />
+                    <select id="mat-cycle-unit" class="form-select" onchange="recalcMaterialLifecycleDueDate()">
+                      <option value="meses" ${initDurUnit === "meses" ? "selected" : ""}>meses</option>
+                      <option value="dias" ${initDurUnit === "dias" ? "selected" : ""}>días</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-field">
+                  <label>Hasta (Próximo cambio / mant.) *</label>
+                  <input id="mat-cycle-due" type="date" class="form-input mono" value="${escapeHtml(initDue)}" oninput="updateMaterialLifecycleModalPreview()" />
+                </div>
+              </div>
+
+              <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+                <div class="lifecycle-preset-row">
+                  <span style="font-size:11px; color:var(--text-muted); font-weight:700;">Presets:</span>
+                  <button type="button" class="btn btn--outline btn--xs" onclick="applyMaterialLifecyclePreset(3, 'meses')">3 meses</button>
+                  <button type="button" class="btn btn--outline btn--xs" onclick="applyMaterialLifecyclePreset(6, 'meses')">6 meses</button>
+                  <button type="button" class="btn btn--outline btn--xs" onclick="applyMaterialLifecyclePreset(12, 'meses')">12 meses</button>
+                  <button type="button" class="btn btn--outline btn--xs" onclick="applyMaterialLifecyclePreset(24, 'meses')">24 meses</button>
+                  <button type="button" class="btn btn--outline btn--xs" onclick="applyMaterialLifecyclePreset(30, 'dias')">30 días</button>
+                  <button type="button" class="btn btn--outline btn--xs" onclick="applyMaterialLifecyclePreset(90, 'dias')">90 días</button>
+                </div>
+                <label style="display:inline-flex; align-items:center; gap:6px; font-size:11.5px; color:var(--text-secondary); font-weight:700;">
+                  <span>Avisar antes:</span>
+                  <input id="mat-cycle-warn-days" type="number" min="1" max="180" step="1" class="form-input mono" style="width:62px; padding:4px 7px; font-size:12px;" value="${initWarnDays}" oninput="updateMaterialLifecycleModalPreview()" />
+                  <span>días</span>
+                </label>
+              </div>
+
+              <div id="mat-cycle-preview"></div>
+            </div>
+          </div>
+
+          <div id="mat-stock-fields-grid" class="form-grid">
+            <div class="form-field"><label id="mat-stock-lbl">Stock Actual</label><input id="mat-stock" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_actual : (initCtrlTime && initSoloTiempo ? 1 : 0)}" /></div>
+            <div class="form-field"><label id="mat-min-lbl">Stock Mínimo (Alerta)</label><input id="mat-min" type="number" min="0" step="0.05" class="form-input mono" value="${m ? m.stock_minimo : (initCtrlTime && initSoloTiempo ? 0 : 5)}" /></div>
+          </div>
+
           <div id="mat-cost-box" class="mat-bom-box">
-            <strong style="color:var(--text-brand); font-size:12.5px;"><i class="fas fa-calculator"></i> Calculadora de Costo Unitario <span id="mat-cost-opt-tag" style="font-weight:600; font-size:11px; color:var(--text-muted);">${invType === "consumible" ? "(Referencia opcional para consumibles)" : ""}</span></strong>
+            <strong style="color:var(--text-brand); font-size:12.5px;"><i class="fas fa-calculator"></i> Calculadora de Costo Unitario <span id="mat-cost-opt-tag" style="font-weight:600; font-size:11px; color:var(--text-muted);">${invType === "consumible" ? "(Referencia / presupuesto estimado)" : ""}</span></strong>
             <div class="form-grid form-grid--3">
               <div class="form-field"><label>Costo Paquete/Rollo ($)</label><input id="calc-pack-cost" type="number" min="0" step="0.01" class="form-input mono" oninput="calcUnitMaterialCost()" /></div>
               <div class="form-field"><label>Trae (hojas/m/und)</label><input id="calc-pack-qty" type="number" min="0.01" step="0.01" class="form-input mono" oninput="calcUnitMaterialCost()" /></div>
-              <div class="form-field"><label>Costo Unitario ($)</label><input id="mat-costo" type="number" min="0" step="0.001" class="form-input mono" value="${m ? m.costo_unitario : 0}" /></div>
+              <div class="form-field"><label id="mat-cost-unit-lbl">Costo Unitario ($)</label><input id="mat-costo" type="number" min="0" step="0.001" class="form-input mono" value="${m ? m.costo_unitario : 0}" /></div>
             </div>
           </div>
           <div class="form-grid">
-            <div class="form-field"><label>Presentación</label><input id="mat-pres" class="form-input" value="${escapeHtml(m ? m.presentacion_compra : "")}" /></div>
-            <div class="form-field"><label>Proveedor</label><input id="mat-prov" class="form-input" value="${escapeHtml(m ? m.proveedor : "")}" /></div>
+            <div class="form-field"><label>Presentación / Equipo</label><input id="mat-pres" class="form-input" placeholder="Ej: Plotter Cameo 4 / Paquete x3" value="${escapeHtml(m ? m.presentacion_compra : "")}" /></div>
+            <div class="form-field"><label>Proveedor / Técnico</label><input id="mat-prov" class="form-input" value="${escapeHtml(m ? m.proveedor : "")}" /></div>
             <div class="form-field"><label>Ubicación</label><input id="mat-ubic" class="form-input" value="${escapeHtml(m ? m.ubicacion : "")}" /></div>
             <div class="form-field"><label>Notas</label><input id="mat-notas" class="form-input" value="${escapeHtml(m ? m.notas : "")}" /></div>
           </div>
         </form>
         <div class="modal-footer" style="justify-content:space-between;">
-          <div>${m ? `<button type="button" class="btn btn--danger btn--sm" onclick="deleteMaterialWithRecycle('${m.id_material}')"><i class="fas fa-trash"></i></button>` : ""}</div>
+          <div style="display:flex; gap:6px;">
+            ${m ? `<button type="button" class="btn btn--danger btn--sm" onclick="deleteMaterialWithRecycle('${m.id_material}')"><i class="fas fa-trash"></i></button>` : ""}
+            ${m && getMaterialLifecycleStatus(m).active ? `<button type="button" class="btn btn--plum btn--sm" onclick="openMaterialRenewCycleModal('${m.id_material}')"><i class="fas fa-rotate"></i> Renovar ciclo</button>` : ""}
+          </div>
           <div style="display:flex; gap:8px;"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="mat-form" class="btn btn--berry">Guardar</button></div>
         </div>
       </div>
     </div>
   `);
+  toggleMaterialLifecycleFields();
+}
+
+function handleMaterialSubcatChange() {
+  const subCat = document.getElementById("mat-cons-subcat")?.value || "";
+  const ctrlEl = document.getElementById("mat-ctrl-time");
+  if (ctrlEl && subCat === "Desgaste de herramientas/Equipos" && !ctrlEl.checked) {
+    ctrlEl.checked = true;
+    toggleMaterialLifecycleFields();
+  }
 }
 
 function toggleMaterialTypeModalHint() {
   const t = document.getElementById("mat-inv-type")?.value || "contable";
   const tag = document.getElementById("mat-cost-opt-tag");
-  if (tag) tag.textContent = t === "consumible" ? "(Referencia opcional para consumibles)" : "";
+  if (tag) tag.textContent = t === "consumible" ? "(Referencia / presupuesto estimado)" : "";
   const subWrap = document.getElementById("mat-cons-subcat-wrap");
   if (subWrap) subWrap.classList.toggle("hidden", t !== "consumible");
+  const lcSec = document.getElementById("mat-lifecycle-section");
+  if (lcSec) lcSec.classList.toggle("hidden", t !== "consumible");
+  if (t !== "consumible") {
+    const ctrlEl = document.getElementById("mat-ctrl-time");
+    if (ctrlEl) ctrlEl.checked = false;
+  }
+  toggleMaterialLifecycleFields();
+}
+
+function toggleMaterialLifecycleFields() {
+  const invType = document.getElementById("mat-inv-type")?.value || "contable";
+  const isCons = invType === "consumible";
+  const ctrl = isCons && Boolean(document.getElementById("mat-ctrl-time")?.checked);
+  const fields = document.getElementById("mat-lifecycle-fields");
+  if (fields) fields.classList.toggle("hidden", !ctrl);
+  const soloTiempo = ctrl && (document.getElementById("mat-time-only")?.value === "true");
+  const stockGrid = document.getElementById("mat-stock-fields-grid");
+  const stockLbl = document.getElementById("mat-stock-lbl");
+  const minLbl = document.getElementById("mat-min-lbl");
+  if (stockGrid) stockGrid.style.opacity = soloTiempo ? "0.62" : "1";
+  if (stockLbl) stockLbl.textContent = soloTiempo ? "Stock Actual (Opcional en modo solo tiempo)" : "Stock Actual";
+  if (minLbl) minLbl.textContent = soloTiempo ? "Stock Mínimo (Inactivo en modo solo tiempo)" : "Stock Mínimo (Alerta)";
+  if (ctrl) {
+    const startEl = document.getElementById("mat-cycle-start");
+    const dueEl = document.getElementById("mat-cycle-due");
+    if (startEl && !startEl.value) startEl.value = getTodayISO();
+    if (dueEl && !dueEl.value) recalcMaterialLifecycleDueDate();
+    else updateMaterialLifecycleModalPreview();
+  }
+}
+
+function applyMaterialLifecyclePreset(val, unit) {
+  const vEl = document.getElementById("mat-cycle-val");
+  const uEl = document.getElementById("mat-cycle-unit");
+  if (vEl) vEl.value = val;
+  if (uEl) uEl.value = unit;
+  recalcMaterialLifecycleDueDate();
+}
+
+function recalcMaterialLifecycleDueDate() {
+  const start = document.getElementById("mat-cycle-start")?.value || getTodayISO();
+  const val = Math.max(1, Math.round(Number(document.getElementById("mat-cycle-val")?.value) || 1));
+  const unit = document.getElementById("mat-cycle-unit")?.value || "meses";
+  const due = addLifecycleDurationToDate(start, val, unit);
+  const dueEl = document.getElementById("mat-cycle-due");
+  if (dueEl && due) dueEl.value = due;
+  updateMaterialLifecycleModalPreview();
+}
+
+function updateMaterialLifecycleModalPreview() {
+  const box = document.getElementById("mat-cycle-preview");
+  if (!box) return;
+  const tipo = document.getElementById("mat-cycle-type")?.value === "mantenimiento" ? "mantenimiento" : "cambio";
+  const costLbl = document.getElementById("mat-cost-unit-lbl");
+  if (costLbl) {
+    costLbl.textContent = tipo === "mantenimiento" ? "Presupuesto Mant. ($)" : "Costo Unitario ($)";
+  }
+  const fakeMat = {
+    control_tiempo: true,
+    solo_tiempo: document.getElementById("mat-time-only")?.value === "true",
+    tipo_ciclo: tipo,
+    fecha_inicio_ciclo: document.getElementById("mat-cycle-start")?.value || getTodayISO(),
+    vida_util_valor: Math.max(1, Math.round(Number(document.getElementById("mat-cycle-val")?.value) || 1)),
+    vida_util_unidad: document.getElementById("mat-cycle-unit")?.value || "meses",
+    fecha_proximo_cambio: document.getElementById("mat-cycle-due")?.value || "",
+    alerta_previa_dias: Math.max(1, Math.round(Number(document.getElementById("mat-cycle-warn-days")?.value) || 15))
+  };
+  box.innerHTML = renderMaterialLifecycleBlockHtml(fakeMat);
 }
 
 function calcUnitMaterialCost() {
@@ -6413,6 +7458,16 @@ function saveMaterialFromModal(e, matId) {
   const resolvedCat = invType === "consumible"
     ? (CONSUMABLE_SUBCATEGORIES.includes(consSubCat) ? consSubCat : "Insumos consumibles")
     : "Materiales Directos";
+  const ctrlTime = invType === "consumible" && Boolean(document.getElementById("mat-ctrl-time")?.checked);
+  const soloTiempo = ctrlTime && (document.getElementById("mat-time-only")?.value === "true");
+  const tipoCiclo = document.getElementById("mat-cycle-type")?.value === "mantenimiento" ? "mantenimiento" : "cambio";
+  const startIso = ctrlTime ? cleanDateISO(document.getElementById("mat-cycle-start")?.value || getTodayISO(), false) : "";
+  const durVal = ctrlTime ? Math.max(1, Math.round(Number(document.getElementById("mat-cycle-val")?.value) || 6)) : 0;
+  const durUnit = ctrlTime && document.getElementById("mat-cycle-unit")?.value === "dias" ? "dias" : "meses";
+  const rawDue = ctrlTime ? cleanDateISO(document.getElementById("mat-cycle-due")?.value || "", false) : "";
+  const dueIso = ctrlTime ? (rawDue || addLifecycleDurationToDate(startIso, durVal, durUnit)) : "";
+  const warnDays = ctrlTime ? Math.max(1, Math.round(Number(document.getElementById("mat-cycle-warn-days")?.value) || 15)) : 15;
+
   const data = {
     nombre: document.getElementById("mat-nombre").value.trim(),
     codigo: document.getElementById("mat-codigo").value.trim().toUpperCase(),
@@ -6426,15 +7481,241 @@ function saveMaterialFromModal(e, matId) {
     proveedor: document.getElementById("mat-prov").value.trim(),
     ubicacion: document.getElementById("mat-ubic").value.trim(),
     notas: document.getElementById("mat-notas").value.trim(),
+    control_tiempo: ctrlTime,
+    solo_tiempo: soloTiempo,
+    tipo_ciclo: tipoCiclo,
+    fecha_inicio_ciclo: startIso,
+    vida_util_valor: durVal,
+    vida_util_unidad: durUnit,
+    fecha_proximo_cambio: dueIso,
+    alerta_previa_dias: warnDays,
     activo: true,
     ultima_actualizacion: getTodayISO()
   };
-  if (matId) Object.assign(existingMat || {}, data);
-  else db.materiales.unshift({ id_material: "MAT-" + Date.now(), ...data });
+  let savedMat = null;
+  if (matId && existingMat) {
+    Object.assign(existingMat, data);
+    savedMat = existingMat;
+  } else {
+    savedMat = { id_material: "MAT-" + Date.now(), ...data };
+    db.materiales.unshift(savedMat);
+  }
+  setMaterialLifecycleMeta(savedMat.id_material, savedMat);
   syncPendingShoppingListFromInventory();
   saveDatabase(true, `Material ${data.nombre}`);
   closeModal();
   renderApp();
+  if (ctrlTime) {
+    showToast(`⏱️ "${data.nombre}" guardado · Próximo ${tipoCiclo === "mantenimiento" ? "mantenimiento" : "cambio"}: ${formatShortDate(dueIso)}.`, "ok");
+  }
+}
+
+function openMaterialRenewCycleModal(matId) {
+  const m = getMaterialById(matId);
+  if (!m) return;
+  const lc = getMaterialLifecycleStatus(m);
+  const accs = getBankAccounts();
+  const isMaint = lc.tipoCiclo === "mantenimiento";
+  const today = getTodayISO();
+  const durVal = lc.durationVal || 6;
+  const durUnit = lc.durationUnit || "meses";
+  const nextDue = addLifecycleDurationToDate(today, durVal, durUnit);
+  const pendingShopItem = (db.lista_compras || []).find((c) => !c.comprado && c.material_id === m.id_material);
+  const initCost = Number(m.costo_unitario) || 0;
+
+  openModalHtml(`
+    <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+      <div class="modal-box modal-box--sm">
+        <div class="modal-header">
+          <h3><i class="fas fa-rotate"></i> ${isMaint ? "Registrar Mantenimiento y Renovar Ciclo" : "Renovar Ciclo de Desgaste"}</h3>
+          <button type="button" class="modal-close-btn" onclick="closeModal()">×</button>
+        </div>
+        <form id="renew-cycle-form" class="modal-body" onsubmit="confirmMaterialRenewCycle(event, '${m.id_material}')">
+          <div style="padding:10px 12px; border-radius:11px; background:var(--bg-subtle); border:1px solid var(--border-subtle);">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+              <strong style="font-size:13.5px;">${escapeHtml(m.nombre)}</strong>
+              ${lc.active ? `<span class="badge ${lc.badgeClass}" style="font-size:10px;">${escapeHtml(lc.label)}</span>` : ""}
+            </div>
+            ${lc.active ? `<div style="font-size:11.5px; color:var(--text-muted); margin-top:3px;">Ciclo anterior: Desde ${formatShortDate(lc.startDate)} → Hasta ${formatShortDate(lc.dueDate)} (${escapeHtml(lc.durationLabel)})</div>` : ""}
+          </div>
+
+          <div class="form-grid">
+            <div class="form-field">
+              <label>Nuevo Desde (Activación / Realizado) *</label>
+              <input id="rnw-start" type="date" required class="form-input mono" value="${today}" oninput="recalcRenewCycleDueDate()" />
+            </div>
+            <div class="form-field">
+              <label>Nuevo Hasta (Próximo vencimiento) *</label>
+              <input id="rnw-due" type="date" required class="form-input mono" value="${nextDue}" />
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label>Vida útil para el nuevo período *</label>
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <input id="rnw-val" type="number" min="1" max="1200" step="1" required class="form-input mono" style="width:78px;" value="${durVal}" oninput="recalcRenewCycleDueDate()" />
+              <select id="rnw-unit" class="form-select" style="width:auto;" onchange="recalcRenewCycleDueDate()">
+                <option value="meses" ${durUnit === "meses" ? "selected" : ""}>meses</option>
+                <option value="dias" ${durUnit === "dias" ? "selected" : ""}>días</option>
+              </select>
+              <button type="button" class="btn btn--outline btn--xs" onclick="applyRenewCyclePreset(3,'meses')">3m</button>
+              <button type="button" class="btn btn--outline btn--xs" onclick="applyRenewCyclePreset(6,'meses')">6m</button>
+              <button type="button" class="btn btn--outline btn--xs" onclick="applyRenewCyclePreset(12,'meses')">12m</button>
+              <button type="button" class="btn btn--outline btn--xs" onclick="applyRenewCyclePreset(24,'meses')">24m</button>
+            </div>
+          </div>
+
+          ${!lc.soloTiempo ? `
+            <div class="form-field">
+              <label>Ajuste en inventario de repuestos (Stock actual: ${m.stock_actual} ${escapeHtml(m.unidad)})</label>
+              <select id="rnw-stock-mode" class="form-select">
+                <option value="none">Mantener stock igual (se compró e instaló directo)</option>
+                <option value="consume1">Descontar 1 ${escapeHtml(m.unidad)} del stock (se usó repuesto guardado)</option>
+              </select>
+            </div>
+          ` : ""}
+
+          ${isManager(currentUser) ? `
+            <div class="form-grid">
+              <div class="form-field">
+                <label>Costo pagado ($ USD)</label>
+                <input id="rnw-cost" type="number" min="0" step="0.01" class="form-input mono" value="${initCost}" />
+              </div>
+              <div class="form-field">
+                <label>Cuenta (si registra gasto)</label>
+                <select id="rnw-account" class="form-select">${accs.map((a) => `<option value="${a.id}">${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select>
+              </div>
+            </div>
+            <label style="display:flex; gap:7px; font-size:12.5px; font-weight:700; cursor:pointer;">
+              <input type="checkbox" id="rnw-to-finance" ${initCost > 0 ? "checked" : ""} style="width:16px; height:16px;" />
+              Registrar egreso en Finanzas (${isMaint ? "Mantenimiento Máquinas" : "Reposición Insumos y Consumibles"})
+            </label>
+          ` : ""}
+
+          ${pendingShopItem ? `
+            <label style="display:flex; gap:7px; font-size:12.5px; font-weight:700; cursor:pointer; padding:8px 10px; border-radius:9px; background:rgba(16,185,129,0.09); border:1px solid rgba(16,185,129,0.28);">
+              <input type="checkbox" id="rnw-close-shop" checked style="width:16px; height:16px;" />
+              Marcar también como completado en Lista de Compras
+            </label>
+          ` : ""}
+
+          <div class="form-field">
+            <label>Observación / Detalle</label>
+            <input id="rnw-note" class="form-input" placeholder="${isMaint ? "Ej: Limpieza, lubricación y calibración preventiva" : "Ej: Cambio de cuchilla / tapete nuevo instalado"}" />
+          </div>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button>
+          <button type="submit" form="renew-cycle-form" class="btn btn--success"><i class="fas fa-check"></i> Confirmar y Reiniciar Ciclo</button>
+        </div>
+      </div>
+    </div>
+  `);
+}
+
+function applyRenewCyclePreset(val, unit) {
+  const vEl = document.getElementById("rnw-val");
+  const uEl = document.getElementById("rnw-unit");
+  if (vEl) vEl.value = val;
+  if (uEl) uEl.value = unit;
+  recalcRenewCycleDueDate();
+}
+
+function recalcRenewCycleDueDate() {
+  const start = document.getElementById("rnw-start")?.value || getTodayISO();
+  const val = Math.max(1, Math.round(Number(document.getElementById("rnw-val")?.value) || 1));
+  const unit = document.getElementById("rnw-unit")?.value || "meses";
+  const due = addLifecycleDurationToDate(start, val, unit);
+  const dueEl = document.getElementById("rnw-due");
+  if (dueEl && due) dueEl.value = due;
+}
+
+function confirmMaterialRenewCycle(e, matId) {
+  e.preventDefault();
+  const m = getMaterialById(matId);
+  if (!m) return;
+  const startIso = cleanDateISO(document.getElementById("rnw-start")?.value || getTodayISO(), false);
+  const durVal = Math.max(1, Math.round(Number(document.getElementById("rnw-val")?.value) || 6));
+  const durUnit = document.getElementById("rnw-unit")?.value === "dias" ? "dias" : "meses";
+  const dueIso = cleanDateISO(document.getElementById("rnw-due")?.value || "", false) || addLifecycleDurationToDate(startIso, durVal, durUnit);
+  const paid = isManager(currentUser) ? Math.max(0, round2(Number(document.getElementById("rnw-cost")?.value) || 0)) : 0;
+  const regFin = isManager(currentUser) && Boolean(document.getElementById("rnw-to-finance")?.checked) && paid > 0;
+  const stockMode = document.getElementById("rnw-stock-mode")?.value || "none";
+  const note = (document.getElementById("rnw-note")?.value || "").trim();
+  const isMaint = m.tipo_ciclo === "mantenimiento";
+
+  m.control_tiempo = true;
+  m.fecha_inicio_ciclo = startIso;
+  m.vida_util_valor = durVal;
+  m.vida_util_unidad = durUnit;
+  m.fecha_proximo_cambio = dueIso;
+  m.ultima_actualizacion = getTodayISO();
+  if (paid > 0) m.costo_unitario = paid;
+
+  let stockDelta = 0;
+  if (!m.solo_tiempo && stockMode === "consume1" && Number(m.stock_actual) > 0) {
+    m.stock_actual = Math.max(0, round2((Number(m.stock_actual) || 0) - 1));
+    stockDelta = -1;
+  }
+
+  setMaterialLifecycleMeta(m.id_material, m);
+
+  const cycleSummary = `${isMaint ? "Mantenimiento realizado" : "Ciclo renovado"} (${formatShortDate(startIso)} → ${formatShortDate(dueIso)} · ${formatLifecycleDurationLabel(durVal, durUnit)})${note ? ` · ${note}` : ""}`;
+  db.movimientos_materiales.unshift({
+    id_mov_mat: "MM-" + Date.now(),
+    fecha_hora: getLocalDateTimeISO(),
+    material_id: m.id_material,
+    material_nombre: m.nombre,
+    tipo: isMaint ? "mantenimiento" : "renovacion_ciclo",
+    cantidad: stockDelta,
+    unidad: m.unidad,
+    costo_unitario: paid || Number(m.costo_unitario) || 0,
+    costo_total: paid,
+    orden_id: "",
+    codigo_orden: "",
+    motivo: cycleSummary,
+    usuario_nombre: currentUser ? currentUser.nombre : "Sistema",
+    stock_resultante: m.stock_actual
+  });
+
+  if (regFin) {
+    const acc = getBankAccounts().find((a) => a.id === document.getElementById("rnw-account")?.value) || getBankAccounts()[0];
+    const finCat = isMaint ? "Mantenimiento Máquinas" : "Reposición Insumos y Consumibles";
+    const rateNow = getActiveWorkshopRate();
+    db.finanzas.unshift({
+      id_movimiento: "FIN-" + Date.now(),
+      fecha_hora: getLocalDateTimeISO(),
+      tipo: "egreso",
+      categoria: finCat,
+      concepto: `${isMaint ? "Mantenimiento" : "Reposición"}: ${m.nombre}${note ? ` (${note})` : ""}`,
+      orden_id: "",
+      codigo_orden: "",
+      monto_usd: paid,
+      monto_bs: round2(paid * rateNow),
+      tasa_bcv: rateNow,
+      metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd",
+      cuenta_id: acc.id,
+      cuenta_nombre: acc.nombre,
+      referencia: m.proveedor || "Ciclo Preventivo",
+      comprobante_foto: "",
+      registrado_por: currentUser.nombre
+    });
+  }
+
+  if (document.getElementById("rnw-close-shop")?.checked) {
+    const shopIt = (db.lista_compras || []).find((c) => !c.comprado && c.material_id === m.id_material);
+    if (shopIt) {
+      shopIt.comprado = true;
+      if (paid > 0) shopIt.costo_estimado_total = paid;
+      shopIt.notas = `Renovado ${formatShortDate(startIso)} → ${formatShortDate(dueIso)}`;
+    }
+  }
+
+  syncPendingShoppingListFromInventory();
+  saveDatabase(true, `Renovar ciclo ${m.nombre}`);
+  closeModal();
+  renderApp();
+  showToast(`🔄 Ciclo de "${m.nombre}" reiniciado: ${formatShortDate(startIso)} → ${formatShortDate(dueIso)}.`, "ok");
 }
 
 function deleteMaterialWithRecycle(matId) {
@@ -6443,6 +7724,7 @@ function deleteMaterialWithRecycle(matId) {
   archiveToRecycleBin("material", m.id_material, m.nombre, m);
   recordExplicitDelete("materiales", m.id_material);
   db.materiales = db.materiales.filter((x) => x.id_material !== matId);
+  if (db.config && db.config.materiales_ciclo_meta) delete db.config.materiales_ciclo_meta[matId];
   saveDatabase(true, `Eliminar material ${m.nombre}`);
   closeModal();
   renderApp();
@@ -6461,11 +7743,12 @@ function openMaterialRestockModal(preselectId = "") {
       <div class="modal-box modal-box--sm">
         <div class="modal-header"><h3><i class="fas fa-cart-plus"></i> Comprar / Reponer Material</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="restock-form" class="modal-body" onsubmit="confirmMaterialRestock(event)">
-          <div class="form-field"><label>Material (A–Z) *</label><select id="res-mat" class="form-select">${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === preselectId ? "selected" : ""}>${escapeHtml(formatMaterialPickerLabel(m))} (${m.stock_actual} ${m.unidad})</option>`).join("")}</select></div>
+          <div class="form-field"><label>Material (A–Z) *</label><select id="res-mat" class="form-select" onchange="updateRestockCycleHint()">${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === preselectId ? "selected" : ""}>${escapeHtml(formatMaterialPickerLabel(m))} (${m.stock_actual} ${m.unidad})</option>`).join("")}</select></div>
           <div class="form-grid">
-            <div class="form-field"><label>Cantidad *</label><input id="res-qty" type="number" min="0.05" step="0.05" required class="form-input mono" /></div>
+            <div class="form-field"><label>Cantidad *</label><input id="res-qty" type="number" min="0.05" step="0.05" required class="form-input mono" value="1" /></div>
             <div class="form-field"><label>Total Pagado ($) *</label><input id="res-total" type="number" min="0" step="0.01" required class="form-input mono" /></div>
           </div>
+          <div id="res-cycle-renew-wrap" class="hidden"></div>
           <label style="display:flex; gap:7px; font-size:12.5px; font-weight:700;"><input type="checkbox" id="res-to-finance" checked style="width:16px; height:16px;" /> Registrar gasto en Finanzas</label>
           <div class="form-field"><label>Cuenta</label><select id="res-account" class="form-select">${accs.map((a) => `<option value="${a.id}">${escapeHtml(a.nombre)} (${a.moneda})</option>`).join("")}</select></div>
           <div class="form-field"><label>Nota / Proveedor</label><input id="res-note" class="form-input" /></div>
@@ -6474,6 +7757,32 @@ function openMaterialRestockModal(preselectId = "") {
       </div>
     </div>
   `);
+  updateRestockCycleHint();
+}
+
+function updateRestockCycleHint() {
+  const wrap = document.getElementById("res-cycle-renew-wrap");
+  if (!wrap) return;
+  const mat = getMaterialById(document.getElementById("res-mat")?.value);
+  const lc = getMaterialLifecycleStatus(mat);
+  if (!mat || !lc.active) {
+    wrap.innerHTML = "";
+    wrap.classList.add("hidden");
+    return;
+  }
+  const today = getTodayISO();
+  const nextDue = addLifecycleDurationToDate(today, lc.durationVal, lc.durationUnit);
+  const shouldDefaultRenew = lc.status !== "vigente";
+  wrap.innerHTML = `
+    <label style="display:flex; align-items:flex-start; gap:8px; padding:9px 11px; border-radius:10px; background:var(--bc-lilac-bg); border:1px solid var(--bc-lilac-border); font-size:12px; cursor:pointer;">
+      <input type="checkbox" id="res-renew-cycle" ${shouldDefaultRenew ? "checked" : ""} style="width:16px; height:16px; margin-top:2px;" />
+      <span>
+        <strong>🔄 Reiniciar ciclo de vida / mantenimiento desde hoy</strong><br/>
+        <small style="color:var(--text-muted);">Nuevo período: ${formatShortDate(today)} → <strong>${formatShortDate(nextDue)}</strong> (${escapeHtml(lc.durationLabel)})</small>
+      </span>
+    </label>
+  `;
+  wrap.classList.remove("hidden");
 }
 
 function confirmMaterialRestock(e) {
@@ -6482,21 +7791,53 @@ function confirmMaterialRestock(e) {
   const qty = Number(document.getElementById("res-qty").value) || 0;
   const tot = round2(document.getElementById("res-total").value);
   if (!mat || qty <= 0) return;
+  const lc = getMaterialLifecycleStatus(mat);
+  const renewCycle = lc.active && Boolean(document.getElementById("res-renew-cycle")?.checked);
   const uCost = tot > 0 ? Math.round((tot / qty) * 1000) / 1000 : mat.costo_unitario;
-  mat.stock_actual = round2((Number(mat.stock_actual) || 0) + qty);
+  if (!(lc.active && lc.soloTiempo)) {
+    mat.stock_actual = round2((Number(mat.stock_actual) || 0) + qty);
+  }
+  mat.ultima_actualizacion = getTodayISO();
   if (uCost > 0) mat.costo_unitario = uCost;
-  db.movimientos_materiales.unshift({ id_mov_mat: "MM-" + Date.now(), fecha_hora: getLocalDateTimeISO(), material_id: mat.id_material, material_nombre: mat.nombre, tipo: "compra", cantidad: qty, unidad: mat.unidad, costo_unitario: uCost, costo_total: tot, orden_id: "", codigo_orden: "", motivo: document.getElementById("res-note").value.trim() || "Reposición", usuario_nombre: currentUser.nombre, stock_resultante: mat.stock_actual });
+  let renewNote = "";
+  if (renewCycle) {
+    const startIso = getTodayISO();
+    const dueIso = addLifecycleDurationToDate(startIso, lc.durationVal, lc.durationUnit);
+    mat.fecha_inicio_ciclo = startIso;
+    mat.fecha_proximo_cambio = dueIso;
+    setMaterialLifecycleMeta(mat.id_material, mat);
+    renewNote = ` · Ciclo renovado ${formatShortDate(startIso)} → ${formatShortDate(dueIso)}`;
+  }
+  const baseNote = document.getElementById("res-note").value.trim() || "Reposición";
+  db.movimientos_materiales.unshift({
+    id_mov_mat: "MM-" + Date.now(),
+    fecha_hora: getLocalDateTimeISO(),
+    material_id: mat.id_material,
+    material_nombre: mat.nombre,
+    tipo: (lc.active && lc.soloTiempo) ? (lc.tipoCiclo === "mantenimiento" ? "mantenimiento" : "renovacion_ciclo") : "compra",
+    cantidad: (lc.active && lc.soloTiempo) ? 0 : qty,
+    unidad: mat.unidad,
+    costo_unitario: uCost,
+    costo_total: tot,
+    orden_id: "",
+    codigo_orden: "",
+    motivo: `${baseNote}${renewNote}`,
+    usuario_nombre: currentUser.nombre,
+    stock_resultante: mat.stock_actual
+  });
   if (document.getElementById("res-to-finance")?.checked && tot > 0) {
     const acc = getBankAccounts().find((a) => a.id === document.getElementById("res-account").value) || getBankAccounts()[0];
-    const finCat = getMaterialInventoryType(mat) === "consumible" ? "Reposición Insumos y Consumibles" : "Compra de Materiales";
+    const finCat = (lc.active && lc.tipoCiclo === "mantenimiento")
+      ? "Mantenimiento Máquinas"
+      : (getMaterialInventoryType(mat) === "consumible" ? "Reposición Insumos y Consumibles" : "Compra de Materiales");
     const rateNow = getActiveWorkshopRate();
-    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra ${qty} ${mat.unidad} ${mat.nombre}`, orden_id: "", codigo_orden: "", monto_usd: tot, monto_bs: round2(tot * rateNow), tasa_bcv: rateNow, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: document.getElementById("res-note").value.trim() || "Compra", comprobante_foto: "", registrado_por: currentUser.nombre });
+    db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra ${qty} ${mat.unidad} ${mat.nombre}`, orden_id: "", codigo_orden: "", monto_usd: tot, monto_bs: round2(tot * rateNow), tasa_bcv: rateNow, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: baseNote || "Compra", comprobante_foto: "", registrado_por: currentUser.nombre });
   }
   syncPendingShoppingListFromInventory();
   saveDatabase(true, `Compra ${mat.nombre}`);
   closeModal();
   renderApp();
-  showToast(`+${qty} ${mat.unidad} agregados a ${mat.nombre}.`, "ok");
+  showToast(renewCycle ? `✅ ${mat.nombre} actualizado y ciclo reiniciado (${formatShortDate(mat.fecha_proximo_cambio)}).` : `+${qty} ${mat.unidad} agregados a ${mat.nombre}.`, "ok");
 }
 
 function openMaterialExitModal(preselectId = "") {
