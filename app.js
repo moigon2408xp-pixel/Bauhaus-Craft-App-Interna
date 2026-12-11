@@ -26,7 +26,7 @@ const NOTIF_READS_KEY = "BAUHAUS_CRAFT_NOTIF_READS_V1";
 
 const DEFAULT_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
 let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
-const CURRENT_APP_VERSION = "2026.12.10.v4.5b";
+const CURRENT_APP_VERSION = "2026.12.10.v4.5c";
 const IDB_DB_NAME = "BauhausCraftStorage_V1";
 const IDB_STORE_NAME = "kv";
 
@@ -1504,7 +1504,7 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
       .filter((c) => c && (c.id_compra || c.nombre))
       .map((c) => ({
         ...c,
-        cantidad: Number(c.cantidad) || 1,
+        cantidad: (c.cantidad === "" || c.cantidad === null || c.cantidad === undefined) ? 0 : Math.max(0, Number(c.cantidad) || 0),
         costo_estimado_unit: Number(c.costo_estimado_unit) || 0,
         costo_estimado_total: Number(c.costo_estimado_total) || 0,
         fecha_agregado: cleanDateISO(c.fecha_agregado || "", false),
@@ -4518,6 +4518,9 @@ function syncOrderStockAutomatically(order, prevBom = []) {
       stock_resultante: mat.stock_actual
     });
   });
+  if (deductedCount > 0 || returnedCount > 0) {
+    syncPendingShoppingListFromInventory();
+  }
   return { deductedCount, returnedCount, shouldDeduct };
 }
 
@@ -5857,19 +5860,124 @@ function renderMaterialsScreen() {
   `;
 }
 
+function calcMaterialReplenishQty(material) {
+  if (!material) return 0;
+  const stockMin = Math.max(0, Number(material.stock_minimo) || 0);
+  const stockAct = Math.max(0, Number(material.stock_actual) || 0);
+  return Math.max(0, round2(stockMin - stockAct));
+}
+
+function isManualShoppingQty(item) {
+  if (!item) return false;
+  return Boolean(item.cantidad_manual) || /cantidad\s+manual/i.test(String(item.notas || ""));
+}
+
+function getShoppingItemResolvedValues(item) {
+  const mat = (!item || item.comprado || !item.material_id) ? null : getMaterialById(item.material_id);
+  const storedQty = Math.max(0, Number(item && item.cantidad) || 0);
+  const storedUnitCost = Number(item && item.costo_estimado_unit) || 0;
+  if (!mat) {
+    const total = Number.isFinite(Number(item && item.costo_estimado_total))
+      ? round2(Number(item.costo_estimado_total))
+      : round2(storedQty * storedUnitCost);
+    return {
+      mat: null,
+      isAuto: false,
+      qty: storedQty,
+      unidad: (item && item.unidad) || "und",
+      unitCost: storedUnitCost,
+      totalCost: total,
+      stockMin: 0,
+      stockAct: 0,
+      deficit: 0
+    };
+  }
+  const stockMin = Math.max(0, Number(mat.stock_minimo) || 0);
+  const stockAct = Math.max(0, Number(mat.stock_actual) || 0);
+  const deficit = calcMaterialReplenishQty(mat);
+  const isManual = isManualShoppingQty(item);
+  const qty = isManual ? storedQty : deficit;
+  const unitCost = Number(mat.costo_unitario) > 0 ? Number(mat.costo_unitario) : storedUnitCost;
+  const totalCost = round2(qty * unitCost);
+  return {
+    mat,
+    isAuto: !isManual,
+    qty,
+    unidad: mat.unidad || (item && item.unidad) || "und",
+    unitCost,
+    totalCost,
+    stockMin,
+    stockAct,
+    deficit
+  };
+}
+
+function syncPendingShoppingListFromInventory() {
+  if (!db || !Array.isArray(db.lista_compras)) return 0;
+  let updatedCount = 0;
+  db.lista_compras.forEach((item) => {
+    if (!item || item.comprado || !item.material_id) return;
+    if (isManualShoppingQty(item)) return;
+    const mat = getMaterialById(item.material_id);
+    if (!mat) return;
+    const stockMin = Math.max(0, Number(mat.stock_minimo) || 0);
+    const stockAct = Math.max(0, Number(mat.stock_actual) || 0);
+    const deficit = calcMaterialReplenishQty(mat);
+    const unitCost = Number(mat.costo_unitario) > 0 ? Number(mat.costo_unitario) : (Number(item.costo_estimado_unit) || 0);
+    const totalCost = round2(deficit * unitCost);
+    const nextUnit = mat.unidad || item.unidad || "und";
+    const nextName = mat.nombre || item.nombre;
+    const nextProv = mat.proveedor || item.proveedor || "";
+    const nextPrio = deficit > 0 ? "alta" : "normal";
+    const nextNotes = deficit > 0
+      ? `Mín: ${stockMin} − Actual: ${stockAct}`
+      : `Stock en mínimo (${stockAct}/${stockMin})`;
+    const isAutoNote = !item.notas || /^Stock actual:|^Mín:|^Stock en mínimo/i.test(String(item.notas).trim());
+
+    if (
+      Number(item.cantidad) !== deficit ||
+      Number(item.costo_estimado_unit) !== unitCost ||
+      Number(item.costo_estimado_total) !== totalCost ||
+      item.unidad !== nextUnit ||
+      item.nombre !== nextName ||
+      item.proveedor !== nextProv ||
+      item.prioridad !== nextPrio ||
+      (isAutoNote && item.notas !== nextNotes)
+    ) {
+      item.cantidad = deficit;
+      item.unidad = nextUnit;
+      item.nombre = nextName;
+      item.proveedor = nextProv;
+      item.costo_estimado_unit = unitCost;
+      item.costo_estimado_total = totalCost;
+      item.prioridad = nextPrio;
+      if (isAutoNote) item.notas = nextNotes;
+      updatedCount++;
+    }
+  });
+  return updatedCount;
+}
+
 function renderShoppingListTab() {
   const list = db.lista_compras || [];
   const pending = list.filter((x) => !x.comprado);
   const bought = list.filter((x) => x.comprado);
-  const estTotal = round2(pending.reduce((s, x) => s + (Number(x.costo_estimado_total) || 0), 0));
+  const resolvedMap = new Map();
+  list.forEach((x) => resolvedMap.set(x.id_compra, getShoppingItemResolvedValues(x)));
+  const estTotal = round2(pending.reduce((s, x) => s + (resolvedMap.get(x.id_compra)?.totalCost || 0), 0));
+  const coveredPendingCount = pending.filter((x) => {
+    const info = resolvedMap.get(x.id_compra);
+    return info && info.isAuto && info.mat && info.qty <= 0;
+  }).length;
   return `
     <div class="card">
       <div class="card-header">
         <div>
           <h2 class="card-title"><i class="fas fa-cart-shopping" style="color:#d97706;"></i> Lista de Compras (${pending.length} pendientes)</h2>
-          <div style="font-size:12px; color:var(--text-muted);">Estimado: <strong class="mono" style="color:var(--text-brand);">${fmtUsd(estTotal)}</strong> (${fmtBs(estTotal)})</div>
+          <div style="font-size:12px; color:var(--text-muted);">Estimado: <strong class="mono" style="color:var(--text-brand);">${fmtUsd(estTotal)}</strong> (${fmtBs(estTotal)}) · Cantidad automática: <strong>Stock Mínimo − Stock Actual</strong></div>
         </div>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          ${coveredPendingCount > 0 ? `<button type="button" class="btn btn--outline btn--sm" onclick="clearCoveredShoppingItems()" title="Eliminar ítems cuyo stock actual ya alcanzó el mínimo"><i class="fas fa-broom"></i> Quitar cubiertos (${coveredPendingCount})</button>` : ""}
           <button type="button" class="btn btn--warning btn--sm" onclick="autoPopulateShoppingListFromLowStock()"><i class="fas fa-bolt"></i> Traer Stock Bajo</button>
           <button type="button" class="btn btn--plum btn--sm" onclick="openAddCustomShoppingItemModal()"><i class="fas fa-plus"></i> Agregar Ítem</button>
           <button type="button" class="btn btn--success btn--sm" onclick="shareShoppingListWhatsApp()"><i class="fab fa-whatsapp"></i> Enviar / Copiar Lista</button>
@@ -5879,19 +5987,35 @@ function renderShoppingListTab() {
         <div class="table-wrap"><table class="bc-table">
           <thead><tr><th>Material / Ítem</th><th>Cantidad</th><th>Est. Total</th><th>Proveedor</th><th>Estado</th><th>Acciones</th></tr></thead>
           <tbody>
-            ${[...pending, ...bought].map((c) => `
+            ${[...pending, ...bought].map((c) => {
+              const info = resolvedMap.get(c.id_compra) || getShoppingItemResolvedValues(c);
+              const displayName = (!c.comprado && info.mat && info.mat.nombre) || c.nombre;
+              const displayProv = (!c.comprado && info.mat && info.mat.proveedor) || c.proveedor || "—";
+              const isCoveredAuto = !c.comprado && info.isAuto && info.mat && info.qty <= 0;
+              const itemSubNote = (!c.comprado && info.mat)
+                ? `Stock actual: ${info.stockAct} · Mínimo: ${info.stockMin}${!info.isAuto ? " · Cantidad manual" : ""}`
+                : (c.notas || "");
+              const qtySubHtml = (!c.comprado && info.mat)
+                ? (info.isAuto
+                    ? (info.qty > 0
+                        ? `<div style="font-size:10.5px; color:var(--text-muted);">Mín ${info.stockMin} − Act ${info.stockAct}</div>`
+                        : `<div style="font-size:10.5px; color:#059669; font-weight:700;">✓ Al mínimo</div>`)
+                    : `<div style="font-size:10.5px; color:var(--text-muted);">Manual (faltan ${info.deficit})</div>`)
+                : "";
+              return `
               <tr style="${c.comprado ? "opacity:0.55;" : ""}">
-                <td><strong style="${c.comprado ? "text-decoration:line-through;" : ""}">${escapeHtml(c.nombre)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(c.notas || "")}</div></td>
-                <td class="mono">${c.cantidad} ${escapeHtml(c.unidad || "und")}</td>
-                <td class="mono" style="font-weight:700; color:var(--text-brand);">${fmtUsd(c.costo_estimado_total)}</td>
-                <td style="font-size:12px;">${escapeHtml(c.proveedor || "—")}</td>
-                <td><span class="badge ${c.comprado ? "badge--ok" : (c.prioridad === "alta" ? "badge--danger" : "badge--warn")}">${c.comprado ? "Comprado" : "Pendiente"}</span></td>
+                <td><strong style="${c.comprado ? "text-decoration:line-through;" : ""}">${escapeHtml(displayName)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(itemSubNote)}</div></td>
+                <td class="mono"><strong style="color:${isCoveredAuto ? "#059669" : "inherit"};">${info.qty} ${escapeHtml(info.unidad)}</strong>${qtySubHtml}</td>
+                <td class="mono" style="font-weight:700; color:var(--text-brand);">${fmtUsd(info.totalCost)}</td>
+                <td style="font-size:12px;">${escapeHtml(displayProv)}</td>
+                <td><span class="badge ${c.comprado || isCoveredAuto ? "badge--ok" : (c.prioridad === "alta" ? "badge--danger" : "badge--warn")}">${c.comprado ? "Comprado" : isCoveredAuto ? "Cubierto" : "Pendiente"}</span></td>
                 <td><div style="display:flex; gap:5px;">
-                  ${!c.comprado ? `<button type="button" class="btn btn--success btn--xs" onclick="markShoppingItemPurchasedAndRestock('${c.id_compra}')"><i class="fas fa-check"></i> Comprado</button>` : ""}
-                  <button type="button" class="btn btn--danger btn--xs" onclick="deleteShoppingItem('${c.id_compra}')"><i class="fas fa-trash"></i></button>
+                  ${!c.comprado && info.qty > 0 ? `<button type="button" class="btn btn--success btn--xs" onclick="markShoppingItemPurchasedAndRestock('${escapeHtml(c.id_compra)}')"><i class="fas fa-check"></i> Comprado</button>` : ""}
+                  <button type="button" class="btn btn--danger btn--xs" onclick="deleteShoppingItem('${escapeHtml(c.id_compra)}')"><i class="fas fa-trash"></i></button>
                 </div></td>
               </tr>
-            `).join("")}
+              `;
+            }).join("")}
           </tbody>
         </table></div>
       `}
@@ -5903,39 +6027,122 @@ function addMaterialToShoppingList(matId) {
   const m = getMaterialById(matId);
   if (!m) return;
   if (!Array.isArray(db.lista_compras)) db.lista_compras = [];
-  if (db.lista_compras.some((c) => c.material_id === matId && !c.comprado)) { showToast(`"${m.nombre}" ya está en la Lista de Compras.`, "warn"); return; }
-  const qty = Math.max(1, round2((Number(m.stock_minimo) || 5) * 2 - (Number(m.stock_actual) || 0)));
-  db.lista_compras.unshift({ id_compra: "CMP-" + Date.now(), material_id: m.id_material, nombre: m.nombre, categoria: m.categoria, unidad: m.unidad, cantidad: qty, costo_estimado_unit: Number(m.costo_unitario) || 0, costo_estimado_total: round2(qty * (Number(m.costo_unitario) || 0)), proveedor: m.proveedor || "", prioridad: Number(m.stock_actual) <= Number(m.stock_minimo) ? "alta" : "normal", comprado: false, notas: "", fecha_agregado: getTodayISO() });
+  const existingPending = db.lista_compras.find((c) => c.material_id === matId && !c.comprado);
+  if (existingPending) {
+    const updated = syncPendingShoppingListFromInventory();
+    if (updated > 0) {
+      saveDatabase(true, `Actualizar lista compras ${m.nombre}`);
+      renderApp();
+    }
+    const info = getShoppingItemResolvedValues(existingPending);
+    showToast(`"${m.nombre}" ya está en la Lista de Compras (${info.qty} ${info.unidad}).`, "warn");
+    return;
+  }
+  const stockMin = Math.max(0, Number(m.stock_minimo) || 0);
+  const stockAct = Math.max(0, Number(m.stock_actual) || 0);
+  const qty = calcMaterialReplenishQty(m);
+  if (qty <= 0) {
+    openAddCustomShoppingItemModal(m.id_material);
+    showToast(`"${m.nombre}" ya cumple su mínimo (${stockAct}/${stockMin}). Indica la cantidad adicional si deseas comprarlo.`, "info");
+    return;
+  }
+  const unitCost = Number(m.costo_unitario) || 0;
+  db.lista_compras.unshift({
+    id_compra: "CMP-" + Date.now(),
+    material_id: m.id_material,
+    nombre: m.nombre,
+    categoria: m.categoria,
+    unidad: m.unidad,
+    cantidad: qty,
+    costo_estimado_unit: unitCost,
+    costo_estimado_total: round2(qty * unitCost),
+    proveedor: m.proveedor || "",
+    prioridad: "alta",
+    comprado: false,
+    notas: `Mín: ${stockMin} − Actual: ${stockAct}`,
+    fecha_agregado: getTodayISO()
+  });
   saveDatabase(true, `Lista compras +${m.nombre}`);
   renderApp();
-  showToast(`🛒 "${m.nombre}" enviado a Lista de Compras.`, "ok");
+  showToast(`🛒 "${m.nombre}" enviado a Lista de Compras (${qty} ${m.unidad} para completar mínimo).`, "ok");
 }
 
 function autoPopulateShoppingListFromLowStock() {
   if (!Array.isArray(db.lista_compras)) db.lista_compras = [];
+  const updated = syncPendingShoppingListFromInventory();
   let added = 0;
-  db.materiales.filter((m) => m.activo !== false && Number(m.stock_actual) <= Number(m.stock_minimo)).forEach((m) => {
-    if (db.lista_compras.some((c) => c.material_id === m.id_material && !c.comprado)) return;
-    const qty = Math.max(1, round2((Number(m.stock_minimo) || 5) * 2 - (Number(m.stock_actual) || 0)));
-    db.lista_compras.unshift({ id_compra: "CMP-" + Date.now() + added, material_id: m.id_material, nombre: m.nombre, categoria: m.categoria, unidad: m.unidad, cantidad: qty, costo_estimado_unit: Number(m.costo_unitario) || 0, costo_estimado_total: round2(qty * (Number(m.costo_unitario) || 0)), proveedor: m.proveedor || "", prioridad: "alta", comprado: false, notas: `Stock actual: ${m.stock_actual}`, fecha_agregado: getTodayISO() });
-    added++;
-  });
-  saveDatabase(true, "Traer stock bajo a lista de compras");
+  const baseTs = Date.now();
+  db.materiales
+    .filter((m) => m.activo !== false && calcMaterialReplenishQty(m) > 0)
+    .forEach((m) => {
+      if (db.lista_compras.some((c) => c.material_id === m.id_material && !c.comprado)) return;
+      const stockMin = Math.max(0, Number(m.stock_minimo) || 0);
+      const stockAct = Math.max(0, Number(m.stock_actual) || 0);
+      const qty = calcMaterialReplenishQty(m);
+      const unitCost = Number(m.costo_unitario) || 0;
+      db.lista_compras.unshift({
+        id_compra: `CMP-${baseTs}-${added}`,
+        material_id: m.id_material,
+        nombre: m.nombre,
+        categoria: m.categoria,
+        unidad: m.unidad,
+        cantidad: qty,
+        costo_estimado_unit: unitCost,
+        costo_estimado_total: round2(qty * unitCost),
+        proveedor: m.proveedor || "",
+        prioridad: "alta",
+        comprado: false,
+        notas: `Mín: ${stockMin} − Actual: ${stockAct}`,
+        fecha_agregado: getTodayISO()
+      });
+      added++;
+    });
+  if (added > 0 || updated > 0) {
+    saveDatabase(true, "Traer stock bajo a lista de compras");
+  }
   renderApp();
-  showToast(added ? `⚡ ${added} material(es) agregados.` : "Todo el stock bajo ya está en la lista.", "ok");
+  if (added > 0 && updated > 0) {
+    showToast(`⚡ ${added} material(es) agregados y ${updated} cantidad(es) recalculadas al stock mínimo.`, "ok");
+  } else if (added > 0) {
+    showToast(`⚡ ${added} material(es) agregados con la diferencia exacta al stock mínimo.`, "ok");
+  } else if (updated > 0) {
+    showToast(`⚡ ${updated} cantidad(es) recalculadas según Stock Mínimo − Stock Actual.`, "ok");
+  } else {
+    showToast("Todo el stock por debajo del mínimo ya está en la lista y actualizado.", "ok");
+  }
 }
 
-function openAddCustomShoppingItemModal() {
+function clearCoveredShoppingItems() {
+  if (!Array.isArray(db.lista_compras)) return;
+  const toRemove = db.lista_compras.filter((c) => {
+    if (!c || c.comprado) return false;
+    const info = getShoppingItemResolvedValues(c);
+    return info.isAuto && info.mat && info.qty <= 0;
+  });
+  if (!toRemove.length) {
+    showToast("No hay ítems ya cubiertos por limpiar.", "info");
+    return;
+  }
+  toRemove.forEach((c) => recordExplicitDelete("lista_compras", c.id_compra));
+  const removeIds = new Set(toRemove.map((c) => c.id_compra));
+  db.lista_compras = db.lista_compras.filter((c) => !removeIds.has(c.id_compra));
+  saveDatabase(true, "Limpiar compras cubiertas");
+  renderApp();
+  showToast(`🧹 ${toRemove.length} ítem(s) ya cubiertos removidos de la lista.`, "ok");
+}
+
+function openAddCustomShoppingItemModal(preselectMatId = "") {
   const mats = getActiveMaterialsSorted();
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box modal-box--sm">
         <div class="modal-header"><h3><i class="fas fa-cart-plus"></i> Agregar a Lista de Compras</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="shop-item-form" class="modal-body" onsubmit="saveCustomShoppingItem(event)">
-          <div class="form-field"><label>Material de inventario (opcional)</label><select id="sh-mat-pick" class="form-select" onchange="prefillShoppingModalFromMat(this.value)"><option value="">— Ítem libre —</option>${mats.map((m) => `<option value="${m.id_material}">${escapeHtml(m.nombre)}</option>`).join("")}</select></div>
+          <div class="form-field"><label>Material de inventario (opcional)</label><select id="sh-mat-pick" class="form-select" onchange="prefillShoppingModalFromMat(this.value)"><option value="">— Ítem libre —</option>${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === preselectMatId ? "selected" : ""}>${escapeHtml(formatMaterialPickerLabel(m))} (Stock: ${m.stock_actual} / Mín: ${m.stock_minimo})</option>`).join("")}</select></div>
+          <div id="sh-mat-calc-hint" class="hidden" style="padding:8px 11px; border-radius:9px; background:var(--bg-subtle); border:1px solid var(--border-subtle); font-size:12px; color:var(--text-secondary);"></div>
           <div class="form-field"><label>Nombre *</label><input id="sh-nombre" class="form-input" required placeholder="Ej: Silicón en barra" /></div>
           <div class="form-grid">
-            <div class="form-field"><label>Cantidad *</label><input id="sh-qty" type="number" min="0.1" step="0.1" required class="form-input mono" value="1" /></div>
+            <div class="form-field"><label>Cantidad *</label><input id="sh-qty" type="number" min="0.05" step="0.05" required class="form-input mono" value="1" /></div>
             <div class="form-field"><label>Unidad</label><select id="sh-unit" class="form-select">${getMaterialUnits().map((u) => `<option value="${escapeHtml(u)}">${escapeHtml(u)}</option>`).join("")}</select></div>
             <div class="form-field"><label>Costo Est. Unit. ($)</label><input id="sh-cost" type="number" min="0" step="0.01" class="form-input mono" value="0" /></div>
             <div class="form-field"><label>Prioridad</label><select id="sh-prio" class="form-select"><option value="normal">Normal</option><option value="alta">🔥 Urgente</option></select></div>
@@ -5946,24 +6153,69 @@ function openAddCustomShoppingItemModal() {
       </div>
     </div>
   `);
+  if (preselectMatId) prefillShoppingModalFromMat(preselectMatId);
 }
 
 function prefillShoppingModalFromMat(matId) {
+  const hint = document.getElementById("sh-mat-calc-hint");
   const m = getMaterialById(matId);
-  if (!m) return;
+  if (!m) {
+    if (hint) { hint.innerHTML = ""; hint.classList.add("hidden"); }
+    return;
+  }
+  const stockMin = Math.max(0, Number(m.stock_minimo) || 0);
+  const stockAct = Math.max(0, Number(m.stock_actual) || 0);
+  const deficit = calcMaterialReplenishQty(m);
   document.getElementById("sh-nombre").value = m.nombre;
   document.getElementById("sh-unit").value = m.unidad;
   document.getElementById("sh-cost").value = m.costo_unitario || 0;
   document.getElementById("sh-prov").value = m.proveedor || "";
+  document.getElementById("sh-qty").value = deficit > 0 ? deficit : 1;
+  document.getElementById("sh-prio").value = deficit > 0 ? "alta" : "normal";
+  if (hint) {
+    if (deficit > 0) {
+      hint.innerHTML = `<i class="fas fa-calculator" style="color:var(--text-brand);"></i> Sugerido para completar mínimo: <strong>${deficit} ${escapeHtml(m.unidad)}</strong> <span class="mono" style="color:var(--text-muted);">(Mín. ${stockMin} − Actual ${stockAct})</span>`;
+    } else {
+      hint.innerHTML = `<i class="fas fa-check-circle" style="color:#059669;"></i> Stock actual (<strong class="mono">${stockAct}</strong>) ya cubre el mínimo (<strong class="mono">${stockMin}</strong>). Indica la cantidad adicional que deseas comprar.`;
+    }
+    hint.classList.remove("hidden");
+  }
 }
 
 function saveCustomShoppingItem(e) {
   e.preventDefault();
   if (!Array.isArray(db.lista_compras)) db.lista_compras = [];
   const matId = document.getElementById("sh-mat-pick").value || "";
-  const qty = Number(document.getElementById("sh-qty").value) || 1;
+  const qty = round2(Number(document.getElementById("sh-qty").value) || 0);
+  if (qty <= 0) { showToast("Indica una cantidad mayor a 0.", "warn"); return; }
   const unitCost = round2(document.getElementById("sh-cost").value);
-  db.lista_compras.unshift({ id_compra: "CMP-" + Date.now(), material_id: matId, nombre: document.getElementById("sh-nombre").value.trim(), categoria: "Reposición", unidad: document.getElementById("sh-unit").value, cantidad: qty, costo_estimado_unit: unitCost, costo_estimado_total: round2(qty * unitCost), proveedor: document.getElementById("sh-prov").value.trim(), prioridad: document.getElementById("sh-prio").value, comprado: false, notas: "", fecha_agregado: getTodayISO() });
+  let notas = "";
+  if (matId) {
+    const m = getMaterialById(matId);
+    if (m) {
+      const stockMin = Math.max(0, Number(m.stock_minimo) || 0);
+      const stockAct = Math.max(0, Number(m.stock_actual) || 0);
+      const deficit = calcMaterialReplenishQty(m);
+      notas = (deficit > 0 && Math.abs(qty - deficit) < 0.0001)
+        ? `Mín: ${stockMin} − Actual: ${stockAct}`
+        : "Cantidad manual";
+    }
+  }
+  db.lista_compras.unshift({
+    id_compra: "CMP-" + Date.now(),
+    material_id: matId,
+    nombre: document.getElementById("sh-nombre").value.trim(),
+    categoria: "Reposición",
+    unidad: document.getElementById("sh-unit").value,
+    cantidad: qty,
+    costo_estimado_unit: unitCost,
+    costo_estimado_total: round2(qty * unitCost),
+    proveedor: document.getElementById("sh-prov").value.trim(),
+    prioridad: document.getElementById("sh-prio").value,
+    comprado: false,
+    notas,
+    fecha_agregado: getTodayISO()
+  });
   saveDatabase(true, "Nuevo ítem lista compras");
   closeModal();
   renderApp();
@@ -5972,32 +6224,65 @@ function saveCustomShoppingItem(e) {
 function markShoppingItemPurchasedAndRestock(compraId) {
   const item = (db.lista_compras || []).find((c) => c.id_compra === compraId);
   if (!item) return;
+  const info = getShoppingItemResolvedValues(item);
+  const displayName = (info.mat && info.mat.nombre) || item.nombre;
+  const initQty = info.qty > 0 ? info.qty : 1;
+  const initTotal = info.qty > 0 ? info.totalCost : round2(initQty * info.unitCost);
+  const unitCostRef = info.unitCost || 0;
   Swal.fire({
-    title: `Confirmar compra: ${item.nombre}`,
-    html: `<div style="text-align:left; font-size:13px;"><label style="font-weight:700;">Monto real pagado ($ USD):</label><input id="sw-buy-tot" type="number" min="0" step="0.01" value="${item.costo_estimado_total || 0}" class="swal2-input" style="margin:6px 0 10px; width:100%;" /><label style="display:flex; gap:7px; font-weight:700;"><input type="checkbox" id="sw-buy-fin" checked style="width:16px; height:16px;" /> Registrar egreso en Finanzas</label></div>`,
-    showCancelButton: true, confirmButtonText: "✅ Sumar Stock", confirmButtonColor: "#059669"
+    title: `Confirmar compra: ${displayName}`,
+    html: `
+      <div style="text-align:left; font-size:13px;">
+        ${info.mat ? `<div style="margin-bottom:8px; padding:7px 10px; border-radius:8px; background:#f8fafc; border:1px solid #e2e8f0; font-size:12px; color:#475569;">Stock actual: <strong>${info.stockAct}</strong> · Mínimo: <strong>${info.stockMin}</strong> · Faltante: <strong>${info.deficit} ${escapeHtml(info.unidad)}</strong></div>` : ""}
+        <label style="font-weight:700;">Cantidad comprada (${escapeHtml(info.unidad)}):</label>
+        <input id="sw-buy-qty" type="number" min="0.05" step="0.05" value="${initQty}" class="swal2-input" style="margin:6px 0 10px; width:100%;" oninput="${unitCostRef > 0 ? `const q=Number(this.value)||0; const tEl=document.getElementById('sw-buy-tot'); if(tEl) tEl.value=(Math.round(q*${unitCostRef}*100)/100).toFixed(2);` : ""}" />
+        <label style="font-weight:700;">Monto real pagado ($ USD):</label>
+        <input id="sw-buy-tot" type="number" min="0" step="0.01" value="${initTotal}" class="swal2-input" style="margin:6px 0 10px; width:100%;" />
+        <label style="display:flex; gap:7px; font-weight:700;"><input type="checkbox" id="sw-buy-fin" checked style="width:16px; height:16px;" /> Registrar egreso en Finanzas</label>
+      </div>
+    `,
+    showCancelButton: true,
+    confirmButtonText: "✅ Sumar Stock",
+    confirmButtonColor: "#059669",
+    preConfirm: () => {
+      const boughtQty = round2(Number(document.getElementById("sw-buy-qty")?.value) || 0);
+      if (boughtQty <= 0) {
+        Swal.showValidationMessage("Indica una cantidad comprada mayor a 0.");
+        return false;
+      }
+      const totRaw = document.getElementById("sw-buy-tot")?.value;
+      const paid = round2(totRaw !== "" && totRaw !== undefined ? Number(totRaw) : initTotal);
+      const registerFin = Boolean(document.getElementById("sw-buy-fin")?.checked);
+      return { boughtQty, paid: Math.max(0, paid), registerFin };
+    }
   }).then((res) => {
-    if (!res.isConfirmed) return;
-    const paid = round2(document.getElementById("sw-buy-tot")?.value || item.costo_estimado_total || 0);
-    item.comprado = true; item.costo_estimado_total = paid;
+    if (!res.isConfirmed || !res.value) return;
+    const { boughtQty, paid, registerFin } = res.value;
+    item.comprado = true;
+    item.cantidad = boughtQty;
+    item.unidad = info.unidad;
+    item.costo_estimado_total = paid;
+    if (boughtQty > 0 && paid > 0) item.costo_estimado_unit = Math.round((paid / boughtQty) * 1000) / 1000;
     if (item.material_id) {
       const m = getMaterialById(item.material_id);
       if (m) {
-        m.stock_actual = round2((Number(m.stock_actual) || 0) + (Number(item.cantidad) || 0));
-        if (paid > 0 && item.cantidad > 0) m.costo_unitario = Math.round((paid / item.cantidad) * 1000) / 1000;
-        db.movimientos_materiales.unshift({ id_mov_mat: "MM-" + Date.now(), fecha_hora: getLocalDateTimeISO(), material_id: m.id_material, material_nombre: m.nombre, tipo: "compra", cantidad: Number(item.cantidad) || 0, unidad: m.unidad, costo_unitario: m.costo_unitario, costo_total: paid, orden_id: "", codigo_orden: "", motivo: "Lista de Compras", usuario_nombre: currentUser.nombre, stock_resultante: m.stock_actual });
+        m.stock_actual = round2((Number(m.stock_actual) || 0) + boughtQty);
+        m.ultima_actualizacion = getTodayISO();
+        if (paid > 0 && boughtQty > 0) m.costo_unitario = Math.round((paid / boughtQty) * 1000) / 1000;
+        db.movimientos_materiales.unshift({ id_mov_mat: "MM-" + Date.now(), fecha_hora: getLocalDateTimeISO(), material_id: m.id_material, material_nombre: m.nombre, tipo: "compra", cantidad: boughtQty, unidad: m.unidad, costo_unitario: m.costo_unitario, costo_total: paid, orden_id: "", codigo_orden: "", motivo: "Lista de Compras", usuario_nombre: currentUser.nombre, stock_resultante: m.stock_actual });
       }
     }
-    if (document.getElementById("sw-buy-fin")?.checked && paid > 0 && isManager(currentUser)) {
+    if (registerFin && paid > 0 && isManager(currentUser)) {
       const acc = getBankAccounts()[0];
       const boughtMat = item.material_id ? getMaterialById(item.material_id) : null;
       const finCat = boughtMat && getMaterialInventoryType(boughtMat) === "consumible" ? "Reposición Insumos y Consumibles" : "Compra de Materiales";
       const rateNow = getActiveWorkshopRate();
-      db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra: ${item.cantidad} ${item.unidad} ${item.nombre}`, orden_id: "", codigo_orden: "", monto_usd: paid, monto_bs: round2(paid * rateNow), tasa_bcv: rateNow, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: item.proveedor || "Lista Compras", comprobante_foto: "", registrado_por: currentUser.nombre });
+      db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra: ${boughtQty} ${info.unidad} ${displayName}`, orden_id: "", codigo_orden: "", monto_usd: paid, monto_bs: round2(paid * rateNow), tasa_bcv: rateNow, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: item.proveedor || "Lista Compras", comprobante_foto: "", registrado_por: currentUser.nombre });
     }
-    saveDatabase(true, `Compra ${item.nombre}`);
+    syncPendingShoppingListFromInventory();
+    saveDatabase(true, `Compra ${displayName}`);
     renderApp();
-    showToast(`✅ "${item.nombre}" sumado al inventario.`, "ok");
+    showToast(`✅ +${boughtQty} ${info.unidad} de "${displayName}" sumados al inventario.`, "ok");
   });
 }
 
@@ -6009,10 +6294,23 @@ function deleteShoppingItem(id) {
 }
 
 function shareShoppingListWhatsApp() {
-  const pending = (db.lista_compras || []).filter((c) => !c.comprado);
-  if (!pending.length) { showToast("No hay ítems pendientes.", "warn"); return; }
-  const total = round2(pending.reduce((s, c) => s + (Number(c.costo_estimado_total) || 0), 0));
-  const txt = [`🛒 *LISTA DE COMPRAS — BAUHAUS CRAFT* 💜`, `Fecha: ${formatShortDate(getTodayISO())}`, ``, ...pending.map((c, i) => `${i + 1}. ${c.prioridad === "alta" ? "🔴 " : "• "}*${c.nombre}* — ${c.cantidad} ${c.unidad}${c.costo_estimado_total > 0 ? ` (~${fmtUsd(c.costo_estimado_total)})` : ""}`), ``, `💵 *Estimado:* ${fmtUsd(total)} (${fmtBs(total)})`].join("\n");
+  const pending = (db.lista_compras || [])
+    .filter((c) => !c.comprado)
+    .map((c) => ({ item: c, info: getShoppingItemResolvedValues(c) }))
+    .filter(({ info }) => info.qty > 0);
+  if (!pending.length) { showToast("No hay ítems pendientes por comprar.", "warn"); return; }
+  const total = round2(pending.reduce((s, { info }) => s + (info.totalCost || 0), 0));
+  const txt = [
+    `🛒 *LISTA DE COMPRAS — BAUHAUS CRAFT* 💜`,
+    `Fecha: ${formatShortDate(getTodayISO())}`,
+    ``,
+    ...pending.map(({ item: c, info }, i) => {
+      const name = (info.mat && info.mat.nombre) || c.nombre;
+      return `${i + 1}. ${c.prioridad === "alta" ? "🔴 " : "• "}*${name}* — ${info.qty} ${info.unidad}${info.totalCost > 0 ? ` (~${fmtUsd(info.totalCost)})` : ""}`;
+    }),
+    ``,
+    `💵 *Estimado:* ${fmtUsd(total)} (${fmtBs(total)})`
+  ].join("\n");
   copyTextToClipboard(txt);
   window.open(`https://wa.me/?text=${encodeURIComponent(txt)}`, "_blank");
 }
@@ -6133,6 +6431,7 @@ function saveMaterialFromModal(e, matId) {
   };
   if (matId) Object.assign(existingMat || {}, data);
   else db.materiales.unshift({ id_material: "MAT-" + Date.now(), ...data });
+  syncPendingShoppingListFromInventory();
   saveDatabase(true, `Material ${data.nombre}`);
   closeModal();
   renderApp();
@@ -6193,6 +6492,7 @@ function confirmMaterialRestock(e) {
     const rateNow = getActiveWorkshopRate();
     db.finanzas.unshift({ id_movimiento: "FIN-" + Date.now(), fecha_hora: getLocalDateTimeISO(), tipo: "egreso", categoria: finCat, concepto: `Compra ${qty} ${mat.unidad} ${mat.nombre}`, orden_id: "", codigo_orden: "", monto_usd: tot, monto_bs: round2(tot * rateNow), tasa_bcv: rateNow, metodo_pago: acc.moneda === "VES" ? "pago_movil" : "efectivo_usd", cuenta_id: acc.id, cuenta_nombre: acc.nombre, referencia: document.getElementById("res-note").value.trim() || "Compra", comprobante_foto: "", registrado_por: currentUser.nombre });
   }
+  syncPendingShoppingListFromInventory();
   saveDatabase(true, `Compra ${mat.nombre}`);
   closeModal();
   renderApp();
@@ -6303,6 +6603,7 @@ function confirmMaterialExitModal(e) {
     stock_resultante: mat.stock_actual
   });
 
+  syncPendingShoppingListFromInventory();
   saveDatabase(true, `${type === "ajuste" ? "Ajuste" : "Salida"} ${mat.nombre}`);
   closeModal();
   renderApp();
