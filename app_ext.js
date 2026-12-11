@@ -345,7 +345,7 @@ function buildLedgerDesktopRowsHtml(rows) {
           <div style="font-weight:700; font-size:13px;">${escapeHtml(m.concepto || "")}</div>
           <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">
             <span style="font-weight:700; color:var(--text-secondary);">${escapeHtml(m.categoria || "General")}</span>
-            ${m.codigo_orden ? ` · <span class="order-code-tag" style="padding:1px 6px; font-size:10px;">#${escapeHtml(m.codigo_orden)}</span>` : ""}
+            ${m.codigo_orden ? ` · ${renderOrderCodeLinkHtml(m.orden_id, m.codigo_orden, { style: "padding:1px 6px; font-size:10px;" })}` : ""}
             ${cleanRef ? ` · Ref: ${escapeHtml(cleanRef)}` : ""}
             ${m.registrado_por ? ` · ${escapeHtml(m.registrado_por)}` : ""}
           </div>
@@ -1898,7 +1898,7 @@ function renderCuentasPorCobrarTab() {
         <tbody>
           ${!pendingOrders.length ? `<tr><td colspan="7" style="text-align:center; padding:24px; color:#10b981; font-weight:700;">¡Cero saldos pendientes en órdenes!</td></tr>` : pendingOrders.map((o) => `
             <tr>
-              <td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td>
+              <td>${renderOrderCodeLinkHtml(o.id_orden, o.codigo_orden)}</td>
               <td><strong>${escapeHtml(o.nombre_cliente)}</strong><div style="font-size:11px; color:var(--text-muted);">${escapeHtml(o.telefono_cliente || "")}</div></td>
               <td>${escapeHtml(o.titulo_trabajo)}</td>
               <td class="mono">${fmtUsd(o.precio_venta)}</td>
@@ -2650,7 +2650,7 @@ function renderProfitabilityReport() {
             const oPct = getOrderConsumablesPct(o);
             const oFund = Number(o.fondo_consumibles || 0);
             const oTag = o.consumibles_modo === "monto" ? "Fijo" : `${oPct}%`;
-            return `<tr><td><span class="order-code-tag">#${escapeHtml(o.codigo_orden)}</span></td><td><strong>${escapeHtml(o.titulo_trabajo)}</strong></td><td class="mono">${formatTimerClock(o)}</td><td class="mono">${fmtUsd(o.precio_venta)}</td><td class="mono" style="color:#d97706;">${fmtUsd(o.costo_materiales)}</td><td class="mono" style="color:#0284c7;">−${fmtUsd(oFund)} <small style="color:var(--text-muted);">(${oTag})</small></td><td class="mono" style="color:#059669; font-weight:800;">${fmtUsd(o.utilidad_estimada)}</td><td><span class="badge ${m >= 50 ? "badge--ok" : "badge--warn"}">${m}%</span></td></tr>`;
+            return `<tr><td>${renderOrderCodeLinkHtml(o.id_orden, o.codigo_orden)}</td><td><strong>${escapeHtml(o.titulo_trabajo)}</strong></td><td class="mono">${formatTimerClock(o)}</td><td class="mono">${fmtUsd(o.precio_venta)}</td><td class="mono" style="color:#d97706;">${fmtUsd(o.costo_materiales)}</td><td class="mono" style="color:#0284c7;">−${fmtUsd(oFund)} <small style="color:var(--text-muted);">(${oTag})</small></td><td class="mono" style="color:#059669; font-weight:800;">${fmtUsd(o.utilidad_estimada)}</td><td><span class="badge ${m >= 50 ? "badge--ok" : "badge--warn"}">${m}%</span></td></tr>`;
           }).join("")}
         </tbody>
       </table></div>
@@ -3678,7 +3678,10 @@ function restoreFromRecycleBin(delId) {
   if (idx === -1) return;
   const entry = db.papelera_respaldo[idx];
   const d = entry.datos || {};
-  if (entry.tipo_entidad === "material") db.materiales.unshift(d);
+  if (entry.tipo_entidad === "material") {
+    db.materiales.unshift(d);
+    if (d && d.id_material && typeof setMaterialLifecycleMeta === "function") setMaterialLifecycleMeta(d.id_material, d);
+  }
   else if (entry.tipo_entidad === "trabajo_catalogo") db.plantillas_productos.unshift(d);
   else if (entry.tipo_entidad === "finanza") {
     db.finanzas.unshift(d);
@@ -3767,6 +3770,7 @@ function confirmFullFactoryReset() {
     db.config.cuentas_por_cobrar_manuales = [];
     db.config.ordenes_pct_consumibles = {};
     db.config.ordenes_cotizacion_meta = {};
+    db.config.materiales_ciclo_meta = {};
     db.config.correlativoOrden = 1;
     db.config.bancos_cuentas.forEach((a) => { a.saldo_inicial = 0; });
     showToast("Aplicando Reset Total en Google Sheets...", "ok");
