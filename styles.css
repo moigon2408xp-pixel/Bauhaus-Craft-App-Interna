@@ -3703,3 +3703,118 @@ body {
   flex-wrap: wrap;
   gap: 5px;
 }
+
+/* ============================================================================
+   v4.7 — DOBLE CICLO INDEPENDIENTE + MATERIALES NUEVOS SIN INVENTARIO EN ÓRDENES
+   ============================================================================ */
+.mat-lifecycle-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.mat-lifecycle-stack .mat-lifecycle-box {
+  margin-top: 0;
+}
+
+.dual-cycle-editor-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+@media (max-width: 780px) {
+  .dual-cycle-editor-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.dual-cycle-card {
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1.5px solid var(--border-color);
+}
+
+.dual-cycle-card--mant {
+  border-color: rgba(2, 132, 199, 0.34);
+}
+
+.dual-cycle-card--reemp {
+  border-color: rgba(146, 54, 94, 0.34);
+}
+
+.dual-renew-switcher {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.dual-renew-tab {
+  border: 1.5px solid var(--border-color);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border-radius: 11px;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  transition: all 0.15s ease;
+}
+
+.dual-renew-tab small {
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.78;
+}
+
+.dual-renew-tab.active {
+  background: var(--bc-plum);
+  border-color: var(--bc-plum);
+  color: #ffffff;
+}
+
+/* Fila de material nuevo (sin inventario) en la calculadora de órdenes */
+.mat-bom-row--temp {
+  border: 1.5px dashed rgba(217, 119, 6, 0.55);
+  background: rgba(245, 158, 11, 0.055);
+}
+
+[data-theme="dark"] .mat-bom-row--temp {
+  background: rgba(245, 158, 11, 0.11);
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+.mat-bom-temp-meta {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding-top: 7px;
+  margin-top: 2px;
+  border-top: 1px dashed rgba(217, 119, 6, 0.32);
+}
+
+.mat-bom-temp-price-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--text-brand);
+}
+
+.client-picker-item--temp-new {
+  background: rgba(245, 158, 11, 0.09);
+  border-top: 1px dashed rgba(217, 119, 6, 0.35);
+}
+
+.client-picker-item--temp-new:hover {
+  background: rgba(245, 158, 11, 0.18);
+}
