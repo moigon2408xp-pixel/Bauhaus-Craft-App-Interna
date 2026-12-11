@@ -3442,3 +3442,264 @@ body {
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* ============================================================================
+   v4.6 — KARDEX CLICKABLE ORDER LINKS + DESGASTE Y MANTENIMIENTO POR TIEMPO
+   ============================================================================ */
+.order-code-tag--link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, color 0.14s ease;
+  vertical-align: middle;
+}
+
+.order-code-tag--link:hover {
+  background: var(--bc-plum);
+  color: #ffffff;
+  border-color: var(--bc-plum);
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(84, 43, 94, 0.22);
+}
+
+.order-code-tag--link:active {
+  transform: translateY(0);
+}
+
+.order-code-link-ico {
+  font-size: 9px;
+  opacity: 0.72;
+}
+
+.order-code-tag--link:hover .order-code-link-ico {
+  opacity: 1;
+}
+
+[data-theme="dark"] .order-code-tag--link:hover {
+  background: var(--bc-berry);
+  border-color: var(--bc-berry);
+  color: #ffffff;
+}
+
+@keyframes bcOrderFlashPulse {
+  0% { box-shadow: 0 0 0 0 rgba(146, 54, 94, 0.55); border-color: var(--bc-berry); }
+  50% { box-shadow: 0 0 0 10px rgba(146, 54, 94, 0.08); border-color: var(--bc-berry); }
+  100% { box-shadow: 0 0 0 0 rgba(146, 54, 94, 0); }
+}
+
+.order-card--flash-highlight {
+  animation: bcOrderFlashPulse 0.9s ease-in-out 3;
+}
+
+.kardex-order-balance-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(146, 54, 94, 0.09), rgba(84, 43, 94, 0.07));
+  border: 1.5px solid rgba(146, 54, 94, 0.34);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-main);
+}
+
+.kardex-order-balance-banner > i {
+  color: var(--bc-berry);
+  margin-top: 2px;
+  font-size: 15px;
+}
+
+.kardex-row-highlight {
+  background: rgba(146, 54, 94, 0.11) !important;
+}
+
+[data-theme="dark"] .kardex-row-highlight {
+  background: rgba(178, 68, 116, 0.22) !important;
+}
+
+.order-detail-mat-section {
+  padding: 12px 13px;
+  border-radius: 13px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.order-kardex-details {
+  border-radius: 13px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  overflow: hidden;
+}
+
+.order-kardex-details > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 10px 13px;
+  background: var(--bg-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--text-brand);
+}
+
+.order-kardex-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* Bloques de ciclo de vida / desgaste y mantenimiento preventivo */
+.mat-lifecycle-box {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 440px;
+}
+
+.mat-lifecycle-box--vigente {
+  border-color: rgba(16, 185, 129, 0.3);
+  background: rgba(16, 185, 129, 0.05);
+}
+
+.mat-lifecycle-box--por_vencer {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.mat-lifecycle-box--vencido {
+  border-color: rgba(220, 38, 38, 0.42);
+  background: rgba(220, 38, 38, 0.08);
+}
+
+.mat-lifecycle-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mat-lifecycle-rem {
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.mat-lifecycle-dates {
+  font-size: 11px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  line-height: 1.35;
+}
+
+.mat-lifecycle-bar {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.26);
+  overflow: hidden;
+  margin-top: 1px;
+}
+
+.mat-lifecycle-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.row-lifecycle-expired {
+  background: rgba(220, 38, 38, 0.045);
+}
+
+[data-theme="dark"] .row-lifecycle-expired {
+  background: rgba(220, 38, 38, 0.12);
+}
+
+.lifecycle-status-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 8px 11px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.lifecycle-filter-chip {
+  border: 1px solid var(--border-color);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: all 0.15s ease;
+}
+
+.lifecycle-filter-chip:hover {
+  border-color: var(--bc-plum);
+  color: var(--text-brand);
+}
+
+.lifecycle-filter-chip.active {
+  background: var(--bc-plum);
+  border-color: var(--bc-plum);
+  color: #ffffff;
+}
+
+.lifecycle-filter-chip--ok.active {
+  background: #059669;
+  border-color: #059669;
+  color: #ffffff;
+}
+
+.lifecycle-filter-chip--warn.active {
+  background: #d97706;
+  border-color: #d97706;
+  color: #ffffff;
+}
+
+.lifecycle-filter-chip--danger.active {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #ffffff;
+}
+
+.mat-lifecycle-editor {
+  padding: 12px 13px;
+  border-radius: 13px;
+  background: linear-gradient(135deg, rgba(84, 43, 94, 0.05), rgba(2, 132, 199, 0.05));
+  border: 1.5px solid var(--bc-lilac-border);
+}
+
+.mat-lifecycle-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.lifecycle-preset-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
