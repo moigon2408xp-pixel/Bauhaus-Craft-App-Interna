@@ -24,9 +24,18 @@ const LAYOUT_KEY = "BAUHAUS_CRAFT_LAYOUT_V1";
 const NOTIF_SOUND_KEY = "BAUHAUS_CRAFT_NOTIF_SOUND_V1";
 const NOTIF_READS_KEY = "BAUHAUS_CRAFT_NOTIF_READS_V1";
 
-const DEFAULT_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
-let GAS_API_URL = (localStorage.getItem(GAS_URL_KEY) || DEFAULT_GAS_API_URL || "").trim();
-const CURRENT_APP_VERSION = "2026.12.11.v4.7";
+const LEGACY_GAS_API_URL = "https://script.google.com/macros/s/AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf-l01y7vtwUGwb_lv43XCkmcwnbSQFrxy/exec";
+const DEFAULT_GAS_API_URL = "https://bauhaus-api.bauhauscraft1.workers.dev";
+let GAS_API_URL = (() => {
+  const stored = (localStorage.getItem(GAS_URL_KEY) || "").trim();
+  if (!stored || stored === LEGACY_GAS_API_URL || stored.includes("AKfycbxH-H18mdZ-Z2ESRX16imO_gZ6tYTDkMIIf")) {
+    try { localStorage.setItem(GAS_URL_KEY, DEFAULT_GAS_API_URL); } catch (e) {}
+    return DEFAULT_GAS_API_URL;
+  }
+  return stored;
+})();
+const CURRENT_APP_VERSION = "2026.12.20.v5.0";
+let pendingAutoAppRefreshVersion = "";
 const IDB_DB_NAME = "BauhausCraftStorage_V1";
 const IDB_STORE_NAME = "kv";
 
@@ -776,7 +785,14 @@ function isAnyModalOpen() {
   const root = document.getElementById("modal-root");
   return Boolean(root && root.children.length > 0);
 }
-function closeModal() { const root = document.getElementById("modal-root"); if (root) root.innerHTML = ""; }
+function closeModal() {
+  const root = document.getElementById("modal-root");
+  if (root) root.innerHTML = "";
+  if (pendingAutoAppRefreshVersion) {
+    pendingAutoAppRefreshVersion = "";
+    setTimeout(() => { if (!isAnyModalOpen()) forceAppRefresh(true, { fromDeferredRemote: true }); }, 900);
+  }
+}
 function openModalHtml(html) { const root = document.getElementById("modal-root"); if (root) root.innerHTML = html; }
 
 function getUserInitials(name) {
@@ -832,20 +848,29 @@ function readVideoFileAsDataUrl(file) {
   });
 }
 
-async function uploadMediaSmart(base64DataUrl, subfolder = "referencia", prefix = "media", ext = "jpg") {
-  if (!GAS_API_URL) return { url: base64DataUrl, storedInDrive: false };
+async function uploadMediaSmart(base64OrFile, subfolder = "referencia", prefix = "media", ext = "jpg", extraMeta = null) {
+  if (!GAS_API_URL) return { url: typeof base64OrFile === "string" ? base64OrFile : "", storedInDrive: false };
+  if (typeof File !== "undefined" && (base64OrFile instanceof File || base64OrFile instanceof Blob)) {
+    if (typeof uploadMediaBinaryToCloudflare === "function" && GAS_API_URL.includes("workers.dev")) {
+      const binRes = await uploadMediaBinaryToCloudflare(base64OrFile, { subfolder, prefix, ext, ...(extraMeta || {}) });
+      if (binRes && binRes.url) return binRes;
+    }
+    const b64 = await readVideoFileAsDataUrl(base64OrFile);
+    return uploadMediaSmart(b64, subfolder, prefix, ext, extraMeta);
+  }
   try {
     const res = await callGasApi({
       action: "upload_media",
-      base64: base64DataUrl,
+      base64: base64OrFile,
       subfolder: subfolder,
-      fileName: `${prefix}_${Date.now()}.${ext}`
+      fileName: `${prefix}_${Date.now()}.${ext}`,
+      ...(extraMeta || {})
     }, 35000);
     if (res && res.success && res.data && res.data.url) {
       return { url: res.data.url, storedInDrive: true, isVideo: Boolean(res.data.isVideo) };
     }
   } catch (e) {}
-  return { url: base64DataUrl, storedInDrive: false };
+  return { url: base64OrFile, storedInDrive: false };
 }
 
 /* ============================================================================
@@ -1939,7 +1964,7 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
   clearTimeout(cloudRetryTimer);
   cloudRetryTimer = null;
   cloudPushInFlight = true;
-  updateCloudSyncBadge("syncing", "Guardando en Sheets...");
+  updateCloudSyncBadge("syncing", "Guardando en Nube...");
 
   let syncedOk = false;
   try {
@@ -1966,7 +1991,7 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
         explicitDeletedIds = {};
         forceFullCloudResetPending = false;
         saveSyncMeta();
-        updateCloudSyncBadge("online", `Sheets · ${lastCloudSyncTime}`);
+        updateCloudSyncBadge("online", `Nube · ${lastCloudSyncTime}`);
         syncedOk = true;
         break;
       }
@@ -1978,8 +2003,12 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
         changedTabs,
         baseRevision: lastKnownCloudRevision,
         force: effectiveForce,
+        explicitDeletedIds: explicitDeletedIds || {},
         reason: attempt > 0 ? `${reason} (fusionado)` : reason,
-        actor: currentUser ? currentUser.nombre : "Sistema"
+        actor: currentUser ? currentUser.nombre : "Sistema",
+        sessionUserId: currentUser ? currentUser.id_usuario : "",
+        appVersion: CURRENT_APP_VERSION,
+        deviceId: typeof getBauhausDeviceId === "function" ? getBauhausDeviceId() : ""
       }, 30000);
 
       if (!res || !res.success || !res.data) {
@@ -2021,7 +2050,7 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
 
       lastCloudSyncTime = new Date().toLocaleTimeString("es-VE", { hour: "2-digit", minute: "2-digit" });
       lastCloudSyncError = "";
-      updateCloudSyncBadge("online", `Sheets · ${lastCloudSyncTime}`);
+      updateCloudSyncBadge("online", `Nube · ${lastCloudSyncTime}`);
       syncedOk = true;
       break;
     }
@@ -2105,6 +2134,11 @@ function checkRemoteForcedUpdate(remoteData) {
     const localForcedVer = localStorage.getItem(FORCED_VERSION_KEY) || "";
     if (localForcedVer && remoteForcedVer !== localForcedVer) {
       safeStorageSet(FORCED_VERSION_KEY, remoteForcedVer);
+      if (isAnyModalOpen()) {
+        pendingAutoAppRefreshVersion = remoteForcedVer;
+        showToast("Actualización lista: se aplicará al cerrar esta ventana.", "ok");
+        return false;
+      }
       showToast("Actualización del sistema enviada desde Administración. Purgando caché...", "ok");
       setTimeout(() => forceAppRefresh(true), 600);
       return true;
@@ -2128,13 +2162,20 @@ async function pullFromCloud(silent = true, opts = {}) {
   const pullStartTs = Date.now();
   try {
     const reqSinceRev = (!opts.forceRead && lastKnownCloudRevision > 0) ? lastKnownCloudRevision : undefined;
-    const res = await callGasApi({ action: "sync_all", sinceRev: reqSinceRev }, 22000);
+    const res = await callGasApi({
+      action: "sync_all",
+      sinceRev: reqSinceRev,
+      sessionUserId: currentUser ? currentUser.id_usuario : "",
+      actor: currentUser ? currentUser.nombre : "",
+      appVersion: CURRENT_APP_VERSION,
+      deviceId: typeof getBauhausDeviceId === "function" ? getBauhausDeviceId() : ""
+    }, 22000);
     if (!res || !res.success || !res.data) return false;
 
     if (res.data.unchanged || res.data.busy) {
       hasSyncedFromCloudOnce = true;
       saveSyncMeta();
-      updateCloudSyncBadge("online", lastCloudSyncTime && lastCloudSyncTime !== "Conectado" ? `Sheets · ${lastCloudSyncTime}` : "Sheets Conectado");
+      updateCloudSyncBadge("online", lastCloudSyncTime && lastCloudSyncTime !== "Conectado" ? `Nube · ${lastCloudSyncTime}` : "Nube Conectada");
       return true;
     }
 
@@ -2169,7 +2210,7 @@ async function pullFromCloud(silent = true, opts = {}) {
 
     lastCloudSyncTime = new Date().toLocaleTimeString("es-VE", { hour: "2-digit", minute: "2-digit" });
     lastCloudSyncError = "";
-    updateCloudSyncBadge("online", `Sheets · ${lastCloudSyncTime}`);
+    updateCloudSyncBadge("online", `Nube · ${lastCloudSyncTime}`);
 
     if (currentUser) {
       const refreshedUser = (db.usuarios || []).find((u) => u.id_usuario === currentUser.id_usuario);
@@ -2225,7 +2266,12 @@ function checkAppVersionAndCache() {
   } catch (e) {}
 }
 
-async function forceAppRefresh(clearLocalDbCache = true) {
+async function forceAppRefresh(clearLocalDbCache = true, opts = {}) {
+  if (!opts.ignoreModalGuard && isAnyModalOpen()) {
+    pendingAutoAppRefreshVersion = pendingAutoAppRefreshVersion || "PENDING_REFRESH";
+    if (!opts.fromDeferredRemote) showToast("Cierra el formulario abierto para aplicar la actualización sin perder tus datos.", "warn");
+    return;
+  }
   try {
     if (GAS_API_URL && (hasUnsyncedLocalChanges || cloudPushInFlight || cloudPushPending || cloudPushDebounceTimer)) {
       showToast("Guardando últimos cambios en Google Sheets antes de recargar...", "ok");
@@ -2346,7 +2392,7 @@ function updateCloudSyncBadge(status, label) {
   if (text) text.textContent = label;
   if (floatPill) {
     if (status === "pending" || status === "syncing" || status === "error") {
-      floatPill.textContent = status === "error" ? "⚠️ Error nube (toca aquí)" : "☁️ Guardando en Sheets...";
+      floatPill.textContent = status === "error" ? "⚠️ Error nube (toca aquí)" : "☁️ Guardando en Nube...";
       floatPill.classList.remove("hidden");
     } else floatPill.classList.add("hidden");
   }
@@ -2584,7 +2630,8 @@ async function enterWorkspace(user, persist = true, isManualLogin = false) {
 
   activeTab = isManager(user) ? "inicio" : "mi_bandeja";
   updateTopbarRateLabel();
-  updateCloudSyncBadge(GAS_API_URL ? "online" : "local", GAS_API_URL ? "Sheets Conectado" : "Modo Local (Conectar)");
+  updateCloudSyncBadge(GAS_API_URL ? "online" : "local", GAS_API_URL ? (GAS_API_URL.includes("workers.dev") ? "Nube Cloudflare" : "Sheets Conectado") : "Modo Local (Conectar)");
+  if (typeof reportBauhausDeviceSession === "function") reportBauhausDeviceSession(user, isManualLogin);
 
   renderNavBars();
 
@@ -5315,9 +5362,10 @@ async function handleTempOrderMediaUpload(input, type) {
   for (const f of files) {
     try {
       if (type === "video") {
-        const b64 = await readVideoFileAsDataUrl(f);
         const ext = (f.name.split(".").pop() || "mp4").toLowerCase();
-        const up = await uploadMediaSmart(b64, "referencia", "vid", ext);
+        const up = GAS_API_URL && GAS_API_URL.includes("workers.dev")
+          ? await uploadMediaSmart(f, "referencia", "vid", ext)
+          : await uploadMediaSmart(await readVideoFileAsDataUrl(f), "referencia", "vid", ext);
         tempOrderVideosLinks.push({ tipo: "video", url: up.url, titulo: f.name });
       } else {
         const b64 = await compressImageFile(f);
@@ -6130,9 +6178,9 @@ function openOrderPhotosModal(orderId) {
                   <button type="button" onclick="deleteMediaFromOrder('${o.id_orden}','referencia',${idx})" style="position:absolute; top:-6px; right:-6px; width:22px; height:22px; border-radius:50%; border:none; background:#dc2626; color:#fff; cursor:pointer;">×</button>
                 </div>
               `).join("")}
-              ${vids.map((v, idx) => v.tipo === "video" && v.url.startsWith("data:video") ? `
+              ${vids.map((v, idx) => v.tipo === "video" && (v.url.startsWith("data:video") || /\/media\/|\.(mp4|mov|webm|3gp)(\?|$)/i.test(v.url)) ? `
                 <div style="position:relative;">
-                  <video src="${escapeHtml(v.url)}" controls style="width:160px; height:96px; border-radius:11px; background:#000;"></video>
+                  <video src="${escapeHtml(v.url)}" controls preload="metadata" style="width:160px; height:96px; border-radius:11px; background:#000;"></video>
                   <button type="button" onclick="deleteMediaFromOrder('${o.id_orden}','video',${idx})" style="position:absolute; top:-6px; right:-6px; width:22px; height:22px; border-radius:50%; border:none; background:#dc2626; color:#fff; cursor:pointer;">×</button>
                 </div>
               ` : `
@@ -6176,15 +6224,18 @@ async function uploadMediaDirectToOrder(orderId, folder, mediaType, input) {
   let lastImgUrl = "";
   for (const f of files) {
     try {
+      const ordMeta = { codigoOrden: o.codigo_orden, clienteNombre: o.nombre_cliente };
       if (mediaType === "video") {
-        const b64 = await readVideoFileAsDataUrl(f);
-        const up = await uploadMediaSmart(b64, "referencia", `${o.codigo_orden}_vid`, (f.name.split(".").pop() || "mp4").toLowerCase());
+        const ext = (f.name.split(".").pop() || "mp4").toLowerCase();
+        const up = GAS_API_URL && GAS_API_URL.includes("workers.dev")
+          ? await uploadMediaSmart(f, "referencia", `${o.codigo_orden}_vid`, ext, ordMeta)
+          : await uploadMediaSmart(await readVideoFileAsDataUrl(f), "referencia", `${o.codigo_orden}_vid`, ext, ordMeta);
         if (!Array.isArray(o.videos_enlaces)) o.videos_enlaces = [];
         o.videos_enlaces.push({ tipo: "video", url: up.url, titulo: f.name });
         uploadedCount++;
       } else {
         const b64 = await compressImageFile(f);
-        const up = await uploadMediaSmart(b64, folder, `${o.codigo_orden}_${folder}`, "jpg");
+        const up = await uploadMediaSmart(b64, folder, `${o.codigo_orden}_${folder}`, "jpg", ordMeta);
         if (folder === "final") { if (!Array.isArray(o.fotos_finales)) o.fotos_finales = []; o.fotos_finales.push(up.url); }
         else { if (!Array.isArray(o.fotos_referencia)) o.fotos_referencia = []; o.fotos_referencia.push(up.url); }
         uploadedCount++;
