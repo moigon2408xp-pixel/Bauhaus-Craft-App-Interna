@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bauhaus-craft-v4.7';
+const CACHE_NAME = 'bauhaus-craft-v5.0';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -57,7 +57,7 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
 
-  if (req.url.includes('script.google.com') || req.url.includes('dolarapi.com') || req.url.includes('er-api.com')) {
+  if (req.url.includes('workers.dev') || req.url.includes('script.google.com') || req.url.includes('dolarapi.com') || req.url.includes('er-api.com')) {
     event.respondWith(
       fetch(req).catch(() => new Response(JSON.stringify({ ok: false, offline: true }), {
         headers: { 'Content-Type': 'application/json' }
