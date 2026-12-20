@@ -2552,6 +2552,7 @@ function openCxpHistoryModal(cxpId) {
       </div>
     </div>
   `);
+  if (isCloudflareBackendUrl()) refreshCloudStorageInfoPanel();
 }
 
 function deleteCxp(cxpId) {
@@ -3403,7 +3404,99 @@ function printOrderBudgetPdf(orderId) {
   w.document.write(html);
   w.document.close();
   setTimeout(() => w.print(), 350);
-  if (GAS_API_URL) callGasApi({ action: "save_order_pdf", html, fileName: `${o.nombre_cliente}_Orden_${o.codigo_orden}`, orderDate: o.fecha_toma_pedido }).catch(() => {});
+  if (GAS_API_URL) callGasApi({ action: "save_order_pdf", html, orderId: o.id_orden, codigoOrden: o.codigo_orden, clienteNombre: o.nombre_cliente, fileName: `${o.nombre_cliente}_Orden_${o.codigo_orden}`, orderDate: o.fecha_toma_pedido }).catch(() => {});
+}
+
+function isCloudflareBackendUrl(url = GAS_API_URL) {
+  return String(url || "").toLowerCase().includes("workers.dev");
+}
+
+function getBauhausDeviceId() {
+  const key = "BAUHAUS_CRAFT_DEVICE_ID_V1";
+  try {
+    let id = localStorage.getItem(key);
+    if (!id) {
+      const ua = navigator.userAgent || "";
+      const plat = /iPhone|iPad/i.test(ua) ? "iOS" : (/Android/i.test(ua) ? "Android" : (/Windows/i.test(ua) ? "Windows" : "Web"));
+      id = `${plat}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+      localStorage.setItem(key, id);
+    }
+    return id;
+  } catch (e) {
+    return "Web-Client";
+  }
+}
+
+function reportBauhausDeviceSession(user, isManualLogin = false) {
+  if (!user || !user.id_usuario || !isCloudflareBackendUrl(GAS_API_URL)) return;
+  try {
+    const tokKey = "BAUHAUS_CRAFT_SESSION_TOKEN_V1";
+    let tok = sessionStorage.getItem(tokKey);
+    if (!tok || isManualLogin) {
+      tok = `BC-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      sessionStorage.setItem(tokKey, tok);
+    }
+    callGasApi({
+      action: "claim_user_session",
+      userId: user.id_usuario,
+      userName: user.nombre || "",
+      userRol: user.rol || "",
+      sessionToken: tok,
+      deviceId: getBauhausDeviceId(),
+      appVersion: CURRENT_APP_VERSION
+    }, 10000).catch(() => {});
+  } catch (e) {}
+}
+
+async function uploadMediaBinaryToCloudflare(file, opts = {}) {
+  if (!GAS_API_URL || !isCloudflareBackendUrl(GAS_API_URL)) return null;
+  if (file.size > 45 * 1024 * 1024) {
+    throw new Error("El archivo supera 45 MB. Comprime o recorta un poco el video.");
+  }
+  const base = GAS_API_URL.replace(/\/+$/, "");
+  const fd = new FormData();
+  const ext = opts.ext || (file.name && file.name.includes(".") ? file.name.split(".").pop().toLowerCase() : "bin");
+  const fileName = `${opts.prefix || "media"}_${Date.now()}.${ext}`;
+  fd.append("file", file, fileName);
+  fd.append("fileName", fileName);
+  fd.append("mimeType", file.type || (ext === "jpg" || ext === "jpeg" ? "image/jpeg" : "video/mp4"));
+  if (opts.subfolder) fd.append("subfolder", opts.subfolder);
+  if (opts.codigoOrden) fd.append("codigoOrden", String(opts.codigoOrden));
+  if (opts.clienteNombre) fd.append("clienteNombre", String(opts.clienteNombre));
+  if (opts.orderFolder) fd.append("orderFolder", String(opts.orderFolder));
+  const res = await fetch(`${base}/api/upload`, { method: "POST", body: fd });
+  const json = await res.json();
+  if (res.ok && json && json.success && json.data && json.data.url) {
+    return { url: json.data.url, storedInDrive: true, isVideo: Boolean(json.data.isVideo) };
+  }
+  throw new Error((json && json.error) || `Error subiendo archivo (HTTP ${res.status})`);
+}
+
+async function refreshCloudStorageInfoPanel() {
+  const el = document.getElementById("bc-cf-storage-panel");
+  if (!el || !GAS_API_URL || !isCloudflareBackendUrl(GAS_API_URL)) return;
+  try {
+    const res = await callGasApi({ action: "get_drive_info" }, 12000);
+    const d = res && res.success && res.data ? res.data : null;
+    if (!d) return;
+    const pct = Math.min(100, Number(d.storageUsedPct) || 0);
+    const barColor = pct >= 85 ? "#dc2626" : (pct >= 65 ? "#d97706" : "#16a34a");
+    el.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; font-size:12px;">
+        <strong><i class="fas fa-bolt" style="color:#92365e;"></i> Nube Cloudflare D1 + R2 (10 GB Gratis)</strong>
+        <span class="mono" style="font-weight:700; color:${barColor};">${Number(d.storageUsedGb || 0).toFixed(3)} GB / ${d.storageLimitGb || 10} GB (${pct.toFixed(2)}%)</span>
+      </div>
+      <div style="height:7px; background:var(--border-subtle); border-radius:99px; overflow:hidden; margin:6px 0;">
+        <div style="height:100%; width:${Math.max(pct, d.mediaFilesCount > 0 ? 1.5 : 0)}%; background:${barColor}; border-radius:99px;"></div>
+      </div>
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; font-size:11.5px; color:var(--text-muted);">
+        <span>📁 ${d.orderFoldersCount || 0} carpetas · 🖼️ ${d.mediaFilesCount || 0} archivos · 📄 ${d.pdfFilesCount || 0} PDFs · 🛡️ ${d.backupsCount || 0} respaldos</span>
+        <a href="${escapeHtml(d.rootFolderUrl || (GAS_API_URL.replace(/\/+$/, "") + "/explorer"))}" target="_blank" rel="noopener" class="btn btn--plum btn--xs" style="text-decoration:none;"><i class="fas fa-folder-open"></i> Explorador Visual</a>
+      </div>
+    `;
+  } catch (e) {
+    el.innerHTML = `<span style="font-size:11.5px; color:var(--text-muted);">Cloudflare R2 activo · <a href="${escapeHtml(GAS_API_URL.replace(/\/+$/, "") + "/explorer")}" target="_blank" rel="noopener">Abrir Explorador Visual</a></span>`;
+  }
 }
 
 function openCloudSyncModal() {
@@ -3420,12 +3513,13 @@ function openCloudSyncModal() {
   openModalHtml(`
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box modal-box--lg">
-        <div class="modal-header"><h3><i class="fas fa-cloud"></i> Google Sheets, Caché Remota, Correlativo y Respaldos</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
+        <div class="modal-header"><h3><i class="fas fa-cloud"></i> ${isCloudflareBackendUrl() ? "Nube Cloudflare D1 + R2" : "Google Sheets"}, Caché Remota, Correlativo y Respaldos</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <div class="modal-body">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
             ${syncStatusHtml}
             <span class="mono" style="font-size:11.5px; color:var(--text-muted);">Versión ${CURRENT_APP_VERSION}</span>
           </div>
+          ${isCloudflareBackendUrl() ? `<div id="bc-cf-storage-panel" class="mat-bom-box" style="margin-bottom:0; border-color:rgba(146,54,94,0.32);"><span style="font-size:12px; color:var(--text-muted);"><i class="fas fa-spinner fa-spin"></i> Consultando almacenamiento en Cloudflare R2...</span></div>` : ""}
 
           ${(localStorageQuotaDegraded || storageRep.totalKb > 3500) ? `
             <div class="alert-banner alert-banner--info" style="margin-bottom:0;">
@@ -3442,8 +3536,8 @@ function openCloudSyncModal() {
           `}
 
           <div class="mat-bom-box">
-            <strong style="color:var(--text-brand);"><i class="fas fa-link"></i> URL Google Apps Script (Code.gs)</strong>
-            <input id="gas-url-input" class="form-input mono" style="font-size:12px;" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(GAS_API_URL)}" />
+            <strong style="color:var(--text-brand);"><i class="fas fa-link"></i> URL del Servidor Nube (Cloudflare Worker o Apps Script)</strong>
+            <input id="gas-url-input" class="form-input mono" style="font-size:12px;" placeholder="https://bauhaus-api.bauhauscraft1.workers.dev" value="${escapeHtml(GAS_API_URL)}" />
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
               <button type="button" class="btn btn--berry btn--sm" onclick="saveAndTestGasUrl()"><i class="fas fa-plug"></i> Guardar y Conectar</button>
               ${GAS_API_URL ? `
@@ -3507,6 +3601,7 @@ function openCloudSyncModal() {
       </div>
     </div>
   `);
+  if (isCloudflareBackendUrl()) refreshCloudStorageInfoPanel();
 }
 
 async function manualPushAllFromModal() {
@@ -3624,10 +3719,12 @@ function saveCorrelativoSetting() {
 }
 
 async function saveAndTestGasUrl() {
-  const raw = (document.getElementById("gas-url-input")?.value || "").trim();
+  const raw = (document.getElementById("gas-url-input")?.value || "").trim().replace(/\/+$/, "");
   if (!raw) { GAS_API_URL = ""; safeStorageRemove(GAS_URL_KEY); updateCloudSyncBadge("local", "Modo Borrador"); openCloudSyncModal(); return; }
-  if (!raw.includes("script.google.com/macros/s/") || !raw.endsWith("/exec")) {
-    Swal.fire({ icon: "warning", title: "URL incompleta", text: "La URL debe ser la de Aplicación Web de Google Apps Script terminada en /exec.", confirmButtonColor: "#542b5e" });
+  const isValidGas = raw.includes("script.google.com/macros/s/") && raw.endsWith("/exec");
+  const isValidCloud = /^https:\/\/[a-z0-9.-]+/i.test(raw) && (raw.includes("workers.dev") || !raw.includes("script.google.com"));
+  if (!isValidGas && !isValidCloud) {
+    Swal.fire({ icon: "warning", title: "URL inválida", text: "Ingresa la URL de tu servidor Cloudflare (https://...workers.dev) o Google Apps Script terminada en /exec.", confirmButtonColor: "#542b5e" });
     return;
   }
   GAS_API_URL = raw; safeStorageSet(GAS_URL_KEY, raw);
@@ -3635,18 +3732,18 @@ async function saveAndTestGasUrl() {
   try {
     const res = await callGasApi({ action: "ping" }, 15000);
     if (res && res.success) {
-      updateCloudSyncBadge("online", "Sheets Conectado");
-      showToast("✅ ¡Conectado a Google Sheets y Drive!", "ok");
+      updateCloudSyncBadge("online", isCloudflareBackendUrl(raw) ? "Nube Cloudflare" : "Sheets Conectado");
+      showToast(isCloudflareBackendUrl(raw) ? "✅ ¡Conectado a Cloudflare D1 + R2!" : "✅ ¡Conectado a Google Sheets y Drive!", "ok");
       await pullFromCloud(false);
       openCloudSyncModal();
     } else {
-      throw new Error((res && res.error) || "Respuesta inválida del script");
+      throw new Error((res && res.error) || "Respuesta inválida del servidor");
     }
   } catch (err) {
     updateCloudSyncBadge("error", "Error Nube");
     Swal.fire({
       icon: "error",
-      title: "No se pudo conectar a Google Sheets",
+      title: "No se pudo conectar al servidor nube",
       html: `<p style="font-size:13px; text-align:left; line-height:1.5;">${escapeHtml(err.message || String(err))}</p>`,
       confirmButtonColor: "#542b5e"
     });
