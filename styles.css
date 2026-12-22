@@ -3818,3 +3818,150 @@ body {
 .client-picker-item--temp-new:hover {
   background: rgba(245, 158, 11, 0.18);
 }
+
+/* ============================================================================
+   v5.1.1 — FOTO FINAL OPCIONAL EN MODAL WHATSAPP ("LISTO P/ RETIRAR")
+   ============================================================================ */
+.wa-tab-photo-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 5px;
+  font-size: 10px;
+  color: #059669;
+  opacity: 0.95;
+}
+
+.pill-tab.active .wa-tab-photo-dot {
+  color: #a7f3d0;
+}
+
+.wa-ready-photo-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(5, 150, 105, 0.07), rgba(16, 185, 129, 0.04));
+  border: 1.5px solid rgba(5, 150, 105, 0.30);
+}
+
+[data-theme="dark"] .wa-ready-photo-box {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.12), rgba(5, 150, 105, 0.06));
+  border-color: rgba(52, 211, 153, 0.32);
+}
+
+.wa-ready-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  cursor: pointer;
+  font-weight: 800;
+  font-size: 12.5px;
+  color: var(--text-brand);
+}
+
+.wa-ready-toggle-label input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: #059669;
+  cursor: pointer;
+}
+
+.wa-ready-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1.5px dashed rgba(5, 150, 105, 0.35);
+  background: var(--bg-card);
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.38;
+}
+
+.wa-ready-preview-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1.5px solid rgba(5, 150, 105, 0.32);
+  background: var(--bg-card);
+  transition: opacity 0.18s ease, filter 0.18s ease, border-color 0.18s ease;
+}
+
+.wa-ready-preview-card.is-skipped {
+  opacity: 0.62;
+  filter: grayscale(0.45);
+  border-style: dashed;
+  border-color: var(--border-color);
+}
+
+.wa-ready-preview-card img {
+  width: 74px;
+  height: 74px;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 1.5px solid rgba(5, 150, 105, 0.45);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.wa-ready-thumbs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wa-ready-thumb-btn {
+  position: relative;
+  padding: 0;
+  border: 2px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-card);
+  width: 56px;
+  height: 56px;
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.wa-ready-thumb-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.wa-ready-thumb-btn.is-selected {
+  border-color: #059669;
+  box-shadow: 0 0 0 2px rgba(5, 150, 105, 0.25);
+}
+
+.wa-ready-thumb-btn:hover {
+  transform: scale(1.05);
+}
+
+.wa-ready-thumb-check {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  background: rgba(15, 23, 42, 0.65);
+  color: #ffffff;
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+}
+
+.wa-ready-thumb-btn.is-selected .wa-ready-thumb-check {
+  background: #059669;
+  border-color: #ffffff;
+}
