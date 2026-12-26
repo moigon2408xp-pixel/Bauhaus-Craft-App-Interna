@@ -2787,8 +2787,8 @@ function renderTeamScreen() {
               <div class="order-metric-cell"><small>Tiempo</small><strong>${formatDurationMin(minsTot)}</strong></div>
             </div>
             <div class="order-card-actions" style="justify-content:space-between;">
-              <span class="mono" style="font-size:11.5px; color:var(--text-muted);">PIN: ${isAdmin(currentUser) ? escapeHtml(u.pin) : "••••••"}</span>
-              <button type="button" class="btn btn--outline btn--xs" onclick="openUserModal('${u.id_usuario}')"><i class="fas fa-pen"></i> Editar</button>
+              <span class="mono" style="font-size:11.5px; color:var(--text-muted);">${u.has_pin !== false ? '<i class="fas fa-shield-halved" style="color:#059669;"></i> PIN cifrado' : "Sin PIN"}</span>
+              <button type="button" class="btn btn--outline btn--xs" onclick="openUserModal('${escapeHtml(u.id_usuario)}')"><i class="fas fa-pen"></i> Editar</button>
             </div>
           </div>
         `;
@@ -2803,18 +2803,18 @@ function openUserModal(uid = null) {
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
       <div class="modal-box modal-box--sm">
         <div class="modal-header"><h3><i class="fas fa-user-shield"></i> ${u ? "Editar Perfil" : "Nuevo Perfil"}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
-        <form id="usr-form" class="modal-body" onsubmit="saveUserModal(event, '${u ? u.id_usuario : ""}')">
+        <form id="usr-form" class="modal-body" onsubmit="saveUserModal(event, '${escapeHtml(u ? u.id_usuario : "")}')">
           <div class="form-field"><label>Nombre *</label><input id="u-nom" class="form-input" required value="${escapeHtml(u ? u.nombre : "")}" /></div>
           <div class="form-grid">
             <div class="form-field"><label>Rol</label><select id="u-rol" class="form-select"><option value="colaborador" ${(!u || u.rol === "colaborador") ? "selected" : ""}>Colaborador Taller</option><option value="jefe" ${(u && u.rol === "jefe") ? "selected" : ""}>Jefe / Dirección</option>${isAdmin(currentUser) ? `<option value="admin" ${(u && u.rol === "admin") ? "selected" : ""}>Administrador</option>` : ""}</select></div>
-            <div class="form-field"><label>PIN *</label><input id="u-pin" class="form-input mono" required value="${escapeHtml(u ? u.pin : "")}" /></div>
+            <div class="form-field"><label>${u ? "Nuevo PIN (opcional)" : "PIN *"}</label><input id="u-pin" type="password" inputmode="numeric" autocomplete="new-password" class="form-input mono" ${u ? "" : 'required minlength="4"'} value="" placeholder="${u ? "Dejar vacío para conservar" : "Mín. 4 dígitos"}" /></div>
           </div>
           <div class="form-field"><label>Cargo Visible</label><input id="u-label" class="form-input" value="${escapeHtml(u ? (u.rol_label || "") : "Colaborador Taller")}" /></div>
           <div class="form-field"><label>Especialidad</label><input id="u-esp" class="form-input" value="${escapeHtml(u ? (u.especialidad || "") : "")}" /></div>
           <label style="display:flex; gap:8px; font-size:13px; font-weight:700;"><input type="checkbox" id="u-activo" ${(!u || u.activo !== false) ? "checked" : ""} style="width:16px; height:16px;" /> Perfil activo</label>
         </form>
         <div class="modal-footer" style="justify-content:space-between;">
-          <div>${(u && u.id_usuario !== currentUser.id_usuario && isAdmin(currentUser)) ? `<button type="button" class="btn btn--danger btn--sm" onclick="deleteUserProfile('${u.id_usuario}')"><i class="fas fa-trash"></i></button>` : ""}</div>
+          <div>${(u && u.id_usuario !== currentUser.id_usuario && isAdmin(currentUser)) ? `<button type="button" class="btn btn--danger btn--sm" onclick="deleteUserProfile('${escapeHtml(u.id_usuario)}')"><i class="fas fa-trash"></i></button>` : ""}</div>
           <div style="display:flex; gap:8px;"><button type="button" class="btn btn--outline" onclick="closeModal()">Cancelar</button><button type="submit" form="usr-form" class="btn btn--berry">Guardar</button></div>
         </div>
       </div>
@@ -2825,10 +2825,33 @@ function openUserModal(uid = null) {
 function saveUserModal(e, uid) {
   e.preventDefault();
   const rol = document.getElementById("u-rol").value;
-  const obj = { nombre: document.getElementById("u-nom").value.trim(), rol, rol_label: document.getElementById("u-label").value.trim() || rol, pin: document.getElementById("u-pin").value.trim(), especialidad: document.getElementById("u-esp").value.trim(), activo: Boolean(document.getElementById("u-activo").checked) };
-  if (uid) { Object.assign(getUserById(uid) || {}, obj); if (currentUser && currentUser.id_usuario === uid) Object.assign(currentUser, obj); }
-  else db.usuarios.push({ id_usuario: "USR-" + Date.now(), telefono: "", fecha_ingreso: getTodayISO(), ...obj });
-  saveDatabase(true, `Perfil ${obj.nombre}`);
+  const enteredPin = document.getElementById("u-pin").value.trim();
+  if (!uid && enteredPin.length < 4) {
+    showToast("El PIN para un perfil nuevo debe tener mínimo 4 dígitos.", "warn");
+    return;
+  }
+  if (enteredPin && enteredPin.length < 4) {
+    showToast("El nuevo PIN debe tener mínimo 4 dígitos.", "warn");
+    return;
+  }
+  const obj = {
+    nombre: document.getElementById("u-nom").value.trim(),
+    rol,
+    rol_label: document.getElementById("u-label").value.trim() || rol,
+    especialidad: document.getElementById("u-esp").value.trim(),
+    activo: Boolean(document.getElementById("u-activo").checked),
+    has_pin: true
+  };
+  if (enteredPin) obj.pin = enteredPin;
+  else if (uid) obj.pin = "";
+
+  if (uid) {
+    Object.assign(getUserById(uid) || {}, obj);
+    if (currentUser && currentUser.id_usuario === uid) Object.assign(currentUser, { ...obj, pin: "" });
+  } else {
+    db.usuarios.push({ id_usuario: "USR-" + Date.now(), telefono: "", fecha_ingreso: getTodayISO(), ...obj });
+  }
+  saveDatabase(true, `Perfil ${obj.nombre}`, { immediate: Boolean(enteredPin), tabs: ["usuarios"] });
   closeModal();
   renderApp();
 }
@@ -2836,7 +2859,7 @@ function saveUserModal(e, uid) {
 function deleteUserProfile(uid) {
   const u = getUserById(uid);
   if (!u) return;
-  archiveToRecycleBin("usuario", u.id_usuario, u.nombre, u);
+  archiveToRecycleBin("usuario", u.id_usuario, u.nombre, { ...u, pin: "" });
   recordExplicitDelete("usuarios", u.id_usuario);
   db.usuarios = db.usuarios.filter((x) => x.id_usuario !== uid);
   saveDatabase(true, `Eliminar perfil ${u.nombre}`);
@@ -2851,7 +2874,8 @@ function openProfileModal() {
         <div class="modal-header"><h3><i class="fas fa-user-circle"></i> ${escapeHtml(currentUser.nombre)}</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="my-pin-form" class="modal-body" onsubmit="saveMyPinChange(event)">
           <div style="font-size:13px; color:var(--text-secondary);">Rol: <strong>${escapeHtml(currentUser.rol_label || currentUser.rol)}</strong></div>
-          <div class="form-field"><label>Cambiar mi PIN personal</label><input id="my-new-pin" type="password" inputmode="numeric" required class="form-input mono" placeholder="Nuevo PIN (4 a 6 dígitos)" /></div>
+          <div class="form-field"><label>PIN actual</label><input id="my-curr-pin" type="password" inputmode="numeric" autocomplete="current-password" required class="form-input mono" placeholder="Tu PIN actual" /></div>
+          <div class="form-field"><label>Cambiar mi PIN personal</label><input id="my-new-pin" type="password" inputmode="numeric" autocomplete="new-password" required minlength="4" class="form-input mono" placeholder="Nuevo PIN (4 a 6 dígitos)" /></div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button type="submit" class="btn btn--plum btn--sm"><i class="fas fa-key"></i> Actualizar PIN</button>
             <button type="button" class="btn btn--outline btn--sm" onclick="requestBrowserNotificationPermission(event)"><i class="fas fa-bell" style="color:#92365e;"></i> ${typeof Notification !== "undefined" && Notification.permission === "granted" ? "Probar Notificación" : "Activar Alertas en Dispositivo"}</button>
@@ -2866,16 +2890,19 @@ function openProfileModal() {
   `);
 }
 
-function saveMyPinChange(e) {
+async function saveMyPinChange(e) {
   e.preventDefault();
-  const np = document.getElementById("my-new-pin").value.trim();
+  const currPin = (document.getElementById("my-curr-pin")?.value || "").trim();
+  const np = (document.getElementById("my-new-pin")?.value || "").trim();
   if (np.length < 4) { showToast("Usa mínimo 4 dígitos.", "warn"); return; }
-  const u = getUserById(currentUser.id_usuario);
-  if (u) u.pin = np;
-  currentUser.pin = np;
-  saveDatabase(true, "Cambio PIN");
-  closeModal();
-  showToast("PIN actualizado.", "ok");
+  try {
+    const res = await callGasApi({ action: "auth_change_pin", currentPin: currPin, newPin: np }, 15000);
+    if (!res || !res.success) throw new Error((res && res.error) || "No se pudo actualizar el PIN.");
+    closeModal();
+    showToast("🔒 PIN actualizado y cifrado en el servidor.", "ok");
+  } catch (err) {
+    showToast((err && err.message) || "No se pudo actualizar el PIN.", "error");
+  }
 }
 
 /* ============================================================================
@@ -3969,6 +3996,81 @@ function isCloudflareBackendUrl(url = GAS_API_URL) {
   return String(url || "").toLowerCase().includes("workers.dev");
 }
 
+function getBauhausAuthToken() {
+  try {
+    return (sessionStorage.getItem(AUTH_TOKEN_KEY) || localStorage.getItem(AUTH_TOKEN_KEY) || "").trim();
+  } catch (e) {
+    return "";
+  }
+}
+
+function setBauhausAuthToken(token, persist = true) {
+  const clean = String(token || "").trim();
+  try {
+    if (!clean) {
+      clearBauhausAuthToken();
+      return;
+    }
+    sessionStorage.setItem(AUTH_TOKEN_KEY, clean);
+    if (persist) {
+      safeStorageSet(AUTH_TOKEN_KEY, clean);
+    } else {
+      safeStorageRemove(AUTH_TOKEN_KEY);
+    }
+  } catch (e) {}
+}
+
+function clearBauhausAuthToken() {
+  try { sessionStorage.removeItem(AUTH_TOKEN_KEY); } catch (e) {}
+  safeStorageRemove(AUTH_TOKEN_KEY);
+}
+
+let authExpiredPromptOpen = false;
+function handleExpiredAuthSession(reasonMsg) {
+  clearBauhausAuthToken();
+  const prevUserName = currentUser ? currentUser.nombre : "";
+  safeStorageRemove(SESSION_KEY);
+  currentUser = null;
+  knownBitacoraIdsSet = null;
+  clearInterval(liveTickerInterval);
+  clearInterval(cloudPollInterval);
+  clearTimeout(cloudRetryTimer);
+  dismissLiveActivityBanner();
+  renderLoginScreen();
+  if (prevUserName) prefillLoginUser(prevUserName);
+  loadPublicLoginProfiles();
+
+  if (!authExpiredPromptOpen) {
+    authExpiredPromptOpen = true;
+    const msg = hasUnsyncedLocalChanges
+      ? "Tu sesión expiró. Tus borradores y cambios locales están protegidos en este equipo; vuelve a ingresar tu PIN para sincronizar."
+      : (reasonMsg || "Tu sesión expiró o requiere verificación de seguridad. Vuelve a ingresar con tu PIN.");
+    Swal.fire({
+      icon: "info",
+      title: "Sesión cerrada por seguridad",
+      text: msg,
+      confirmButtonColor: "#542b5e",
+      confirmButtonText: "Iniciar sesión"
+    }).finally(() => { authExpiredPromptOpen = false; });
+  }
+}
+
+async function loadPublicLoginProfiles() {
+  if (!GAS_API_URL || !isCloudflareBackendUrl(GAS_API_URL)) return;
+  try {
+    const res = await callGasApi({ action: "get_login_profiles" }, 12000);
+    if (res && res.success && res.data && Array.isArray(res.data.profiles) && res.data.profiles.length > 0) {
+      window.__publicLoginProfiles = res.data.profiles.map((p) => ({
+        ...p,
+        pin: "",
+        has_pin: true,
+        activo: true
+      }));
+      if (!currentUser) renderLoginScreen();
+    }
+  } catch (e) {}
+}
+
 function getBauhausDeviceId() {
   const key = "BAUHAUS_CRAFT_DEVICE_ID_V1";
   try {
@@ -4008,8 +4110,15 @@ function reportBauhausDeviceSession(user, isManualLogin = false) {
 
 async function uploadMediaBinaryToCloudflare(file, opts = {}) {
   if (!GAS_API_URL || !isCloudflareBackendUrl(GAS_API_URL)) return null;
-  if (file.size > 45 * 1024 * 1024) {
-    throw new Error("El archivo supera 45 MB. Comprime o recorta un poco el video.");
+  const isVid = String(file.type || "").toLowerCase().startsWith("video/");
+  const maxBytes = isVid ? 50 * 1024 * 1024 : 15 * 1024 * 1024;
+  if (file.size > maxBytes) {
+    throw new Error(`El archivo supera el límite permitido (${isVid ? "50 MB" : "15 MB"}).`);
+  }
+  const token = getBauhausAuthToken();
+  if (!token) {
+    handleExpiredAuthSession("Inicia sesión con tu PIN para subir archivos.");
+    throw new Error("Sesión requerida para subir archivos.");
   }
   const base = GAS_API_URL.replace(/\/+$/, "");
   const fd = new FormData();
@@ -4022,8 +4131,17 @@ async function uploadMediaBinaryToCloudflare(file, opts = {}) {
   if (opts.codigoOrden) fd.append("codigoOrden", String(opts.codigoOrden));
   if (opts.clienteNombre) fd.append("clienteNombre", String(opts.clienteNombre));
   if (opts.orderFolder) fd.append("orderFolder", String(opts.orderFolder));
-  const res = await fetch(`${base}/api/upload`, { method: "POST", body: fd });
-  const json = await res.json();
+  const res = await fetch(`${base}/api/upload`, {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${token}` },
+    body: fd
+  });
+  let json = null;
+  try { json = await res.json(); } catch (e) {}
+  if (res.status === 401) {
+    handleExpiredAuthSession((json && json.error) || "Tu sesión expiró.");
+    throw new Error((json && json.error) || "Sesión expirada.");
+  }
   if (res.ok && json && json.success && json.data && json.data.url) {
     return { url: json.data.url, storedInDrive: true, isVideo: Boolean(json.data.isVideo) };
   }
@@ -5042,6 +5160,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       db = {
         ...init,
         ...idbDb,
+        usuarios: idbDb.usuarios.map((u) => ({ ...u, pin: "", has_pin: u && u.has_pin !== undefined ? Boolean(u.has_pin) : true })),
         config: { ...init.config, ...(idbDb.config || {}) }
       };
       (db.ordenes || []).forEach((o) => normalizeOrder(o));
@@ -5069,14 +5188,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     const idbSess = await idbGet(SESSION_KEY);
     savedSess = safeJsonParse(idbSess, null);
   }
-  if (savedSess && savedSess.id_usuario) {
+  if (!getBauhausAuthToken()) {
+    const idbTok = await idbGet(AUTH_TOKEN_KEY);
+    if (typeof idbTok === "string" && idbTok.trim()) {
+      try { sessionStorage.setItem(AUTH_TOKEN_KEY, idbTok.trim()); } catch (e) {}
+    }
+  }
+  const hasAuthToken = Boolean(getBauhausAuthToken());
+  if (savedSess && savedSess.id_usuario && (!isCloudflareBackendUrl(GAS_API_URL) || hasAuthToken)) {
     const found = (db.usuarios || []).find((u) => u.id_usuario === savedSess.id_usuario && u.activo !== false);
     if (found) { enterWorkspace(found, true, false); return; }
   }
   renderLoginScreen();
-  // En la pantalla de login, actualizar silenciosamente usuarios y config desde la nube
-  // (así nuevos perfiles como Jesús o cambios de PIN aparecen al instante en cualquier equipo).
-  if (GAS_API_URL && !hasUnsyncedLocalChanges) {
-    pullFromCloud(true, { forceRead: !hasSyncedFromCloudOnce, bypassModalGuard: true });
+  if (savedSess && savedSess.id_usuario && isCloudflareBackendUrl(GAS_API_URL) && !hasAuthToken) {
+    const prevU = (db.usuarios || []).find((u) => u.id_usuario === savedSess.id_usuario);
+    if (prevU) prefillLoginUser(prevU.nombre);
+    showToast("🔒 Seguridad v5.2.0 activa: ingresa tu PIN una vez para iniciar sesión segura.", "info");
   }
+  // En pantalla de login, cargar únicamente perfiles públicos mínimos (sin PINs ni datos privados)
+  loadPublicLoginProfiles();
 });
