@@ -12,6 +12,7 @@
 
 const STORAGE_KEY = "BAUHAUS_CRAFT_DB_V1";
 const SESSION_KEY = "BAUHAUS_CRAFT_SESSION_V1";
+const AUTH_TOKEN_KEY = "BAUHAUS_CRAFT_AUTH_TOKEN_V1";
 const DIRTY_FLAG_KEY = "BAUHAUS_CRAFT_DIRTY_V1";
 const CLOUD_REV_KEY = "BAUHAUS_CRAFT_CLOUD_REV_V1";
 const SYNC_META_KEY = "BAUHAUS_CRAFT_SYNC_META_V1";
@@ -34,7 +35,7 @@ let GAS_API_URL = (() => {
   }
   return stored;
 })();
-const CURRENT_APP_VERSION = "2026.12.21.v5.1.1";
+const CURRENT_APP_VERSION = "2026.12.25.v5.2.0";
 let pendingAutoAppRefreshVersion = "";
 const IDB_DB_NAME = "BauhausCraftStorage_V1";
 const IDB_STORE_NAME = "kv";
@@ -213,6 +214,12 @@ function escapeHtml(str) {
   return String(str === undefined || str === null ? "" : str)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function safeHttpUrl(raw) {
+  const s = String(raw || "").trim();
+  if (/^(https?:\/\/|\/media\/|blob:|data:image\/|data:video\/)/i.test(s)) return s;
+  return "#";
 }
 
 function safeJsonParse(raw, fallback) {
@@ -914,11 +921,11 @@ function getInitialDatabase() {
       ]
     },
     usuarios: [
-      { id_usuario: "USR-MOISES", nombre: "Moises Gonzalez", rol: "admin", rol_label: "Administrador", especialidad: "Administración del Sistema, Perfiles y Respaldos", pin: "240804", telefono: "", activo: true, fecha_ingreso: today },
-      { id_usuario: "USR-ANTONELA", nombre: "Antonela García", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Dirección Creativa, Órdenes, Inventario y Finanzas", pin: "123456", telefono: "", activo: true, fecha_ingreso: today },
-      { id_usuario: "USR-MILENA", nombre: "Milena Rísquez", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Dirección Operativa, Producción, Costos y Entregas", pin: "111111", telefono: "", activo: true, fecha_ingreso: today },
-      { id_usuario: "USR-JESUS", nombre: "Jesús", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Pruebas, Control Operativo, Inventario y Mejoras", pin: "333333", telefono: "", activo: true, fecha_ingreso: today },
-      { id_usuario: "USR-VALENTINA", nombre: "Valentina", rol: "colaborador", rol_label: "Colaboradora Taller", especialidad: "Diseño, Corte, Armado y Producción Creativa", pin: "222222", telefono: "", activo: true, fecha_ingreso: today }
+      { id_usuario: "USR-MOISES", nombre: "Moises Gonzalez", rol: "admin", rol_label: "Administrador", especialidad: "Administración del Sistema, Perfiles y Respaldos", pin: "", has_pin: true, telefono: "", activo: true, fecha_ingreso: today },
+      { id_usuario: "USR-ANTONELA", nombre: "Antonela García", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Dirección Creativa, Órdenes, Inventario y Finanzas", pin: "", has_pin: true, telefono: "", activo: true, fecha_ingreso: today },
+      { id_usuario: "USR-MILENA", nombre: "Milena Rísquez", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Dirección Operativa, Producción, Costos y Entregas", pin: "", has_pin: true, telefono: "", activo: true, fecha_ingreso: today },
+      { id_usuario: "USR-JESUS", nombre: "Jesús", rol: "jefe", rol_label: "Jefe / Dirección", especialidad: "Pruebas, Control Operativo, Inventario y Mejoras", pin: "", has_pin: true, telefono: "", activo: true, fecha_ingreso: today },
+      { id_usuario: "USR-VALENTINA", nombre: "Valentina", rol: "colaborador", rol_label: "Colaboradora Taller", especialidad: "Diseño, Corte, Armado y Producción Creativa", pin: "", has_pin: true, telefono: "", activo: true, fecha_ingreso: today }
     ],
     clientes: [],
     materiales: [],
@@ -1172,7 +1179,11 @@ function loadDatabase() {
   }
   db = {
     config: { ...init.config, ...(saved.config || {}) },
-    usuarios: Array.isArray(saved.usuarios) && saved.usuarios.length ? saved.usuarios : init.usuarios,
+    usuarios: (Array.isArray(saved.usuarios) && saved.usuarios.length ? saved.usuarios : init.usuarios).map((u) => ({
+      ...u,
+      pin: "",
+      has_pin: u && u.has_pin !== undefined ? Boolean(u.has_pin) : true
+    })),
     clientes: Array.isArray(saved.clientes) ? saved.clientes : [],
     materiales: Array.isArray(saved.materiales) ? saved.materiales : [],
     movimientos_materiales: Array.isArray(saved.movimientos_materiales) ? saved.movimientos_materiales : [],
@@ -1497,30 +1508,65 @@ const SYNC_COLLECTION_SPECS = [
 ];
 
 async function callGasApi(payloadObj, timeoutMs = 28000) {
-  if (!GAS_API_URL) throw new Error("URL de Google Apps Script no configurada.");
+  if (!GAS_API_URL) throw new Error("URL del servidor nube no configurada.");
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const isCf = GAS_API_URL.toLowerCase().includes("workers.dev");
+  const action = String((payloadObj && payloadObj.action) || "");
+  const isPublicAction = action === "ping" || action === "get_login_profiles" || action === "auth_login";
+  const token = !isPublicAction && typeof getBauhausAuthToken === "function" ? getBauhausAuthToken() : "";
+  const reqBody = token ? { ...payloadObj, authToken: token } : payloadObj;
+  const headers = { "Content-Type": isCf ? "application/json" : "text/plain;charset=utf-8" };
+  if (isCf && token) headers["Authorization"] = `Bearer ${token}`;
+
   try {
     const res = await fetch(GAS_API_URL, {
       method: "POST",
       redirect: "follow",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify(payloadObj),
+      headers,
+      body: JSON.stringify(reqBody),
       signal: ctrl.signal
     });
     const text = await res.text();
-    if (res.status === 401 || res.status === 403 || /^\s*<(!doctype\s+)?html/i.test(text)) {
-      throw new Error("Google bloqueó el acceso (401/Login). En Apps Script ve a Implementar → Gestionar implementaciones → Editar (✏️), pon 'Ejecutar como: Yo' y 'Quién tiene acceso: Cualquier persona'.");
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch (e) {}
+
+    if (res.status === 401 && isCf) {
+      if (action !== "auth_login" && typeof handleExpiredAuthSession === "function") {
+        handleExpiredAuthSession((parsed && parsed.error) || "Tu sesión expiró.");
+      }
+      const err = new Error((parsed && parsed.error) || "Sesión expirada o credenciales inválidas.");
+      err.status = 401;
+      err.code = (parsed && parsed.code) || "AUTH_REQUIRED";
+      throw err;
     }
-    try {
-      return JSON.parse(text);
-    } catch (parseErr) {
-      throw new Error("Respuesta no válida del servidor (verifica que la URL termine en /exec y hayas ejecutado setup()).");
+    if (res.status === 429) {
+      const err = new Error((parsed && parsed.error) || "Demasiados intentos fallidos. Espera unos minutos.");
+      err.status = 429;
+      err.retryAfter = parsed && parsed.retryAfter;
+      throw err;
     }
+    if (res.status === 403 && isCf) {
+      const err = new Error((parsed && parsed.error) || "No tienes permisos para realizar esta acción.");
+      err.status = 403;
+      throw err;
+    }
+    if ((res.status === 413 || res.status === 415) && isCf) {
+      const err = new Error((parsed && parsed.error) || "Archivo rechazado por tipo o tamaño no permitido.");
+      err.status = res.status;
+      throw err;
+    }
+    if (!isCf && (res.status === 401 || res.status === 403 || /^\s*<(!doctype\s+)?html/i.test(text))) {
+      throw new Error("Google bloqueó el acceso (401/Login). Verifica permisos de Apps Script.");
+    }
+    if (!parsed) {
+      throw new Error("Respuesta no válida del servidor.");
+    }
+    return parsed;
   } catch (err) {
-    if (err && err.name === "AbortError") throw new Error("Tiempo de espera agotado al contactar Google Sheets.");
+    if (err && err.name === "AbortError") throw new Error("Tiempo de espera agotado al contactar el servidor.");
     if (String(err && err.message || "").toLowerCase().includes("failed to fetch")) {
-      throw new Error("No se pudo conectar (CORS/Red). Verifica tu conexión y que en Apps Script 'Quién tiene acceso' sea 'Cualquier persona'.");
+      throw new Error("No se pudo conectar (CORS/Red). Verifica tu conexión a internet.");
     }
     throw err;
   } finally { clearTimeout(timer); }
@@ -1620,7 +1666,8 @@ function buildHydratedDbObject(remote, fallbackDb = null) {
   if (Array.isArray(remote.usuarios) && remote.usuarios.length) {
     base.usuarios = remote.usuarios.map((u) => ({
       ...u,
-      pin: String(u.pin !== undefined && u.pin !== null && u.pin !== "" ? u.pin : "123456").trim(),
+      pin: "",
+      has_pin: u.has_pin !== undefined ? Boolean(u.has_pin) : true,
       telefono: String(u.telefono || "").trim(),
       fecha_ingreso: cleanDateISO(u.fecha_ingreso || "", false),
       activo: u.activo !== false && String(u.activo).toLowerCase() !== "false"
@@ -1973,8 +2020,12 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
       const fullSerialized = serializeDbForSheets(db);
       const deltaPayload = {};
       const changedTabs = [];
+      const restrictedForColab = !isManager(currentUser)
+        ? new Set(["usuarios", "finanzas", "cuentas_por_pagar", "papelera_respaldo", "config_sistema"])
+        : null;
 
       Object.keys(fullSerialized).forEach((k) => {
+        if (restrictedForColab && restrictedForColab.has(k)) return;
         const h = quickStrHash(JSON.stringify(fullSerialized[k]));
         const tabIsDirty = dirtyTabsSet.has(k);
         const hashChanged = Object.keys(lastSyncedTabHashes).length > 0 && lastSyncedTabHashes[k] !== h;
@@ -2038,7 +2089,13 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
 
       lastKnownCloudRevision = Number(res.data.revision) || lastKnownCloudRevision;
       safeStorageSet(CLOUD_REV_KEY, String(lastKnownCloudRevision));
-      Object.keys(fullSerialized).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(fullSerialized[k])); });
+      // Nunca retener PINs en texto plano en memoria ni localStorage tras guardar en servidor
+      if (Array.isArray(db.usuarios) && db.usuarios.some((u) => u && u.pin)) {
+        db.usuarios.forEach((u) => { if (u) { u.pin = ""; u.has_pin = true; } });
+        persistDbLocalSafe(db);
+      }
+      const cleanSer = serializeDbForSheets(db);
+      Object.keys(cleanSer).forEach((k) => { lastSyncedTabHashes[k] = quickStrHash(JSON.stringify(cleanSer[k])); });
       baseRecordDigests = snapshotBaseDigestsFromDb(db);
       dirtyTabsSet.clear();
       explicitDeletedIds = {};
@@ -2061,8 +2118,12 @@ async function flushCloudPush(forceFull = false, reason = "Actualización") {
     }
   } catch (err) {
     lastCloudSyncError = String(err && err.message ? err.message : err);
-    updateCloudSyncBadge("error", "Error Nube (reintentando)");
-    scheduleCloudRetry();
+    if (err && (err.status === 401 || err.status === 403)) {
+      updateCloudSyncBadge("error", err.status === 401 ? "Sesión expirada" : "Sin permisos");
+    } else {
+      updateCloudSyncBadge("error", "Error Nube (reintentando)");
+      scheduleCloudRetry();
+    }
   } finally {
     cloudPushInFlight = false;
     if (cloudPushPending) {
@@ -2152,6 +2213,9 @@ function checkRemoteForcedUpdate(remoteData) {
 
 async function pullFromCloud(silent = true, opts = {}) {
   if (!GAS_API_URL || cloudPushInFlight) return false;
+  if (GAS_API_URL.toLowerCase().includes("workers.dev") && typeof getBauhausAuthToken === "function" && !getBauhausAuthToken()) {
+    return false;
+  }
   if (hasUnsyncedLocalChanges && !opts.ignoreDirty) {
     // Nunca dejar cambios locales pendientes trabados al recargar: disparar subida automática
     if (!cloudPushDebounceTimer) flushCloudPush(false, "Subida automática de pendientes");
@@ -2552,7 +2616,10 @@ function renderLoginScreen() {
   document.getElementById("bc-bot-fab")?.classList.add("hidden");
   document.getElementById("bc-bot-window")?.classList.add("hidden");
 
-  const activeUsers = (db.usuarios || []).filter((u) => u.activo !== false);
+  const srcUsers = Array.isArray(window.__publicLoginProfiles) && window.__publicLoginProfiles.length
+    ? window.__publicLoginProfiles
+    : (db.usuarios || []);
+  const activeUsers = srcUsers.filter((u) => u && u.activo !== false);
   const dl = document.getElementById("login-users-datalist");
   const quick = document.getElementById("login-quick-profiles");
   if (dl) dl.innerHTML = activeUsers.map((u) => `<option value="${escapeHtml(u.nombre)}"></option>`).join("");
@@ -2565,16 +2632,21 @@ function renderLoginScreen() {
     `).join("");
   }
   const savedSess = safeJsonParse(localStorage.getItem(SESSION_KEY), null);
+  const hasToken = typeof getBauhausAuthToken === "function" ? Boolean(getBauhausAuthToken()) : false;
   const banner = document.getElementById("login-resume-banner");
   const rName = document.getElementById("login-resume-name");
-  if (savedSess && savedSess.id_usuario) {
+  if (savedSess && savedSess.id_usuario && (!GAS_API_URL.toLowerCase().includes("workers.dev") || hasToken)) {
     const found = activeUsers.find((u) => u.id_usuario === savedSess.id_usuario);
     if (found && banner && rName) { rName.textContent = found.nombre; banner.classList.remove("hidden"); }
+    else if (banner) banner.classList.add("hidden");
   } else if (banner) banner.classList.add("hidden");
 }
 
 function prefillLoginUserById(uid) {
-  const u = getUserById(uid);
+  const list = Array.isArray(window.__publicLoginProfiles) && window.__publicLoginProfiles.length
+    ? window.__publicLoginProfiles
+    : (db.usuarios || []);
+  const u = list.find((x) => x && x.id_usuario === uid) || getUserById(uid);
   if (u) prefillLoginUser(u.nombre);
 }
 
@@ -2596,19 +2668,69 @@ function toggleLoginPinVisibility() {
   if (tx) tx.textContent = isPwd ? "Ocultar" : "Ver";
 }
 
-function handleManualLogin(e) {
+async function handleManualLogin(e) {
   if (e) e.preventDefault();
-  const normIn = normalizeText(document.getElementById("login-username-input")?.value || "");
+  const rawName = (document.getElementById("login-username-input")?.value || "").trim();
+  const normIn = normalizeText(rawName);
   const rawPin = (document.getElementById("login-pin-input")?.value || "").trim();
-  const remember = document.getElementById("login-remember-me")?.checked;
-  const user = (db.usuarios || []).find((u) => u.activo !== false && (normalizeText(u.nombre) === normIn || normalizeText(u.nombre).startsWith(normIn)));
-  if (!user) { Swal.fire({ icon: "error", title: "Usuario no encontrado", text: "Verifica el nombre o elige un perfil rápido." }); return; }
-  if (String(user.pin || "").trim() !== rawPin) { Swal.fire({ icon: "error", title: "PIN incorrecto", text: `PIN incorrecto para ${user.nombre}.` }); return; }
-  enterWorkspace(user, remember, true);
+  const remember = Boolean(document.getElementById("login-remember-me")?.checked);
+  if (!normIn || !rawPin) {
+    Swal.fire({ icon: "warning", title: "Campos requeridos", text: "Ingresa tu nombre de usuario y tu PIN personal." });
+    return;
+  }
+  const btn = document.querySelector("#login-form button[type='submit']");
+  if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Verificando...'; }
+  try {
+    if (!GAS_API_URL) {
+      Swal.fire({ icon: "error", title: "Servidor no configurado", text: "Conecta el servidor seguro de Bauhaus Craft para iniciar sesión." });
+      return;
+    }
+    const knownProfiles = Array.isArray(window.__publicLoginProfiles) && window.__publicLoginProfiles.length
+      ? window.__publicLoginProfiles
+      : (db.usuarios || []);
+    const candidate = knownProfiles.find((u) => u && u.activo !== false && (normalizeText(u.nombre) === normIn || normalizeText(u.nombre).startsWith(normIn)));
+    const res = await callGasApi({
+      action: "auth_login",
+      userId: candidate ? candidate.id_usuario : "",
+      username: rawName,
+      pin: rawPin,
+      deviceId: typeof getBauhausDeviceId === "function" ? getBauhausDeviceId() : "",
+      appVersion: CURRENT_APP_VERSION
+    }, 18000);
+    if (!res || !res.success || !res.data || !res.data.authToken || !res.data.user) {
+      throw new Error((res && res.error) || "Usuario o PIN incorrecto.");
+    }
+    if (typeof setBauhausAuthToken === "function") setBauhausAuthToken(res.data.authToken, remember);
+    const pinInp = document.getElementById("login-pin-input");
+    if (pinInp) pinInp.value = "";
+    const authUser = { ...res.data.user, pin: "", has_pin: true };
+    if (Array.isArray(db.usuarios)) {
+      const idx = db.usuarios.findIndex((x) => x && x.id_usuario === authUser.id_usuario);
+      if (idx >= 0) db.usuarios[idx] = { ...db.usuarios[idx], ...authUser, pin: "", has_pin: true };
+      else db.usuarios.push(authUser);
+    }
+    await enterWorkspace(authUser, remember, true);
+  } catch (err) {
+    const isRateLimit = err && err.status === 429;
+    Swal.fire({
+      icon: isRateLimit ? "warning" : "error",
+      title: isRateLimit ? "Acceso temporalmente bloqueado" : "Acceso denegado",
+      text: (err && err.message) || "Verifica tu usuario y PIN.",
+      confirmButtonColor: "#542b5e"
+    });
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-sign-in-alt"></i> Entrar al Taller'; }
+  }
 }
 
 function resumePreviousSession() {
   const saved = safeJsonParse(localStorage.getItem(SESSION_KEY), null);
+  const hasToken = typeof getBauhausAuthToken === "function" ? Boolean(getBauhausAuthToken()) : false;
+  if (GAS_API_URL.toLowerCase().includes("workers.dev") && !hasToken) {
+    showToast("Ingresa tu PIN para activar tu sesión segura.", "info");
+    if (saved && saved.nombre) prefillLoginUser(saved.nombre);
+    return;
+  }
   const user = saved && (db.usuarios || []).find((u) => u.id_usuario === saved.id_usuario && u.activo !== false);
   if (user) enterWorkspace(user, true, false);
 }
@@ -2619,7 +2741,7 @@ async function enterWorkspace(user, persist = true, isManualLogin = false) {
     lastManualLoginTs = Date.now();
     pendingLoginAbsorbForceLogout = true;
   }
-  if (persist) safeStorageSet(SESSION_KEY, JSON.stringify({ id_usuario: user.id_usuario, ts: Date.now() }));
+  if (persist) safeStorageSet(SESSION_KEY, JSON.stringify({ id_usuario: user.id_usuario, nombre: user.nombre, ts: Date.now() }));
   document.getElementById("login-view").classList.add("hidden");
   document.getElementById("workspace").classList.remove("hidden");
   document.getElementById("bc-bot-fab")?.classList.remove("hidden");
@@ -2670,14 +2792,20 @@ async function enterWorkspace(user, persist = true, isManualLogin = false) {
 }
 
 function logout() {
+  const hadTok = typeof getBauhausAuthToken === "function" ? getBauhausAuthToken() : "";
+  if (hadTok && GAS_API_URL && GAS_API_URL.toLowerCase().includes("workers.dev")) {
+    callGasApi({ action: "auth_logout", sessionToken: sessionStorage.getItem("BAUHAUS_CRAFT_SESSION_TOKEN_V1") || "" }, 5000).catch(() => {});
+  }
   currentUser = null;
   knownBitacoraIdsSet = null;
   safeStorageRemove(SESSION_KEY);
+  if (typeof clearBauhausAuthToken === "function") clearBauhausAuthToken();
   clearInterval(liveTickerInterval);
   clearInterval(cloudPollInterval);
   clearTimeout(cloudRetryTimer);
   dismissLiveActivityBanner();
   renderLoginScreen();
+  if (typeof loadPublicLoginProfiles === "function") loadPublicLoginProfiles();
 }
 
 function getAllowedTabsForUser(user) {
@@ -3950,7 +4078,7 @@ function openOrderModal(orderId = null, prefillObj = null) {
               <div style="display:flex; gap:6px; flex-wrap:wrap;">
                 <select id="ord-add-catalog-select" class="form-select" style="width:auto; padding:6px 10px; font-size:12px;" onchange="addCatalogWorkToOrderModal(this.value); this.value='';">
                   <option value="">+ Agregar del Catálogo...</option>
-                  ${db.plantillas_productos.filter((p) => p.activo !== false).map((p) => `<option value="${p.id_plantilla}">${escapeHtml(p.nombre)} · ${p.por_cantidad ? `Por ${p.unidad_etiqueta || "und"}` : "Unificado"} (${fmtUsd(p.precio_sugerido)})</option>`).join("")}
+                  ${db.plantillas_productos.filter((p) => p.activo !== false).map((p) => `<option value="${escapeHtml(p.id_plantilla)}">${escapeHtml(p.nombre)} · ${p.por_cantidad ? `Por ${escapeHtml(p.unidad_etiqueta || "und")}` : "Unificado"} (${fmtUsd(p.precio_sugerido)})</option>`).join("")}
                 </select>
                 <button type="button" class="btn btn--plum btn--xs" onclick="addFreeWorkItemToOrderModal()"><i class="fas fa-plus"></i> Trabajo Libre</button>
                 <button type="button" class="btn btn--outline btn--xs" onclick="openQuickSaveTemplateFromOrderModal(-1)" title="Guardar este trabajo al Catálogo para futuras órdenes"><i class="fas fa-star" style="color:#d97706;"></i> Guardar en Catálogo</button>
@@ -5441,7 +5569,7 @@ function renderTempOrderMediaPreview() {
   const vidHtml = tempOrderVideosLinks.map((v, i) => `
     <div style="display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border-radius:10px; background:var(--bg-card); border:1px solid var(--border-color); font-size:12px;">
       <i class="fas ${v.tipo === "video" ? "fa-video" : "fa-link"}" style="color:var(--text-accent);"></i>
-      <a href="${escapeHtml(v.url)}" target="_blank" style="color:var(--text-brand); font-weight:700; text-decoration:none;">${escapeHtml(v.titulo || "Referencia")}</a>
+      <a href="${escapeHtml(safeHttpUrl(v.url))}" target="_blank" rel="noopener noreferrer" style="color:var(--text-brand); font-weight:700; text-decoration:none;">${escapeHtml(v.titulo || "Referencia")}</a>
       <button type="button" onclick="tempOrderVideosLinks.splice(${i},1); renderTempOrderMediaPreview();" style="border:none; background:none; color:#dc2626; font-weight:800; cursor:pointer;">×</button>
     </div>
   `).join("");
@@ -6211,7 +6339,7 @@ function openOrderPhotosModal(orderId) {
               ` : `
                 <div style="display:inline-flex; align-items:center; gap:7px; padding:8px 12px; border-radius:10px; background:var(--bg-card); border:1px solid var(--border-color);">
                   <i class="fas ${v.tipo === "video" ? "fa-video" : "fa-link"}" style="color:var(--text-accent);"></i>
-                  <a href="${escapeHtml(v.url)}" target="_blank" style="color:var(--text-brand); font-weight:700; font-size:12.5px; text-decoration:none;">${escapeHtml(v.titulo || "Abrir referencia")}</a>
+                  <a href="${escapeHtml(safeHttpUrl(v.url))}" target="_blank" rel="noopener noreferrer" style="color:var(--text-brand); font-weight:700; font-size:12.5px; text-decoration:none;">${escapeHtml(v.titulo || "Abrir referencia")}</a>
                   <button type="button" onclick="deleteMediaFromOrder('${o.id_orden}','video',${idx})" style="border:none; background:none; color:#dc2626; cursor:pointer;">×</button>
                 </div>
               `).join("")}
@@ -8863,7 +8991,7 @@ function openMaterialRestockModal(preselectId = "") {
       <div class="modal-box modal-box--sm">
         <div class="modal-header"><h3><i class="fas fa-cart-plus"></i> Comprar / Reponer Material</h3><button type="button" class="modal-close-btn" onclick="closeModal()">×</button></div>
         <form id="restock-form" class="modal-body" onsubmit="confirmMaterialRestock(event)">
-          <div class="form-field"><label>Material (A–Z) *</label><select id="res-mat" class="form-select" onchange="updateRestockCycleHint()">${mats.map((m) => `<option value="${m.id_material}" ${m.id_material === preselectId ? "selected" : ""}>${escapeHtml(formatMaterialPickerLabel(m))} (${m.stock_actual} ${m.unidad})</option>`).join("")}</select></div>
+          <div class="form-field"><label>Material (A–Z) *</label><select id="res-mat" class="form-select" onchange="updateRestockCycleHint()">${mats.map((m) => `<option value="${escapeHtml(m.id_material)}" ${m.id_material === preselectId ? "selected" : ""}>${escapeHtml(formatMaterialPickerLabel(m))} (${m.stock_actual} ${escapeHtml(m.unidad)})</option>`).join("")}</select></div>
           <div class="form-grid">
             <div class="form-field"><label>Cantidad *</label><input id="res-qty" type="number" min="0.05" step="0.05" required class="form-input mono" value="1" /></div>
             <div class="form-field"><label>Total Pagado ($) *</label><input id="res-total" type="number" min="0" step="0.01" required class="form-input mono" /></div>
